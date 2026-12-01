@@ -17,6 +17,8 @@ mod replicated_proposal;
 mod replicated_response;
 mod standalone;
 
+pub(crate) const MAX_COMMAND_SESSIONS: usize = 4_096;
+
 pub use cluster_raft::{
     ClusterRaftConfig, ClusterRaftConsensusAdapter, ClusterRaftObserver, ClusterRaftProgress,
     ClusterRaftReadiness, ClusterRaftReadinessStatus,

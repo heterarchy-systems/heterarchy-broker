@@ -18,7 +18,7 @@ pub struct CommandSessionOwnerRecord {
 pub struct CommandSessionOwnerStatus {
     /// Committed owner record, or `None` when the session has never been committed.
     pub owner: Option<CommandSessionOwnerRecord>,
-    /// Replicated log index the state machine had applied when the read was confirmed. It is a
-    /// monotonic committed-state revision of the replicated log for comparing two reads.
+    /// Replicated applied index, or the standalone durable commit position, at the confirmed read
+    /// point. It is monotonic across every state-changing durable transition and can compare reads.
     pub applied_index: u64,
 }

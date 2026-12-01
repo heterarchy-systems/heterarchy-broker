@@ -19,14 +19,16 @@ use serde::{Deserialize, Serialize};
 use crate::raft_observation::RaftBrokerObservation;
 use crate::raft_persistence::RedbRaftPersistence;
 use crate::raft_type_config::{AgentBrokerRaftNodeId, AgentBrokerRaftTypeConfig};
-use crate::{ReplicatedBrokerCommandV1, ReplicatedBrokerProposalV1, ReplicatedBrokerResponseV1};
+use crate::{
+    MAX_COMMAND_SESSIONS, ReplicatedBrokerCommandV1, ReplicatedBrokerProposalV1,
+    ReplicatedBrokerResponseV1,
+};
 
 const SNAPSHOT_META_KEY: &str = "snapshot_meta_v1";
 const SNAPSHOT_DATA_KEY: &str = "snapshot_data_v1";
 const CONSENSUS_SNAPSHOT_MAGIC: &[u8; 8] = b"ABCSNP01";
 const CONSENSUS_SNAPSHOT_VERSION: u32 = 1;
 const CONSENSUS_SNAPSHOT_HEADER_BYTES: usize = 8 + 4 + 8 + 8;
-const MAX_COMMAND_SESSIONS: usize = 4_096;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct CommandSessionRecord {

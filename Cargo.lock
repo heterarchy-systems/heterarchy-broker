@@ -33,6 +33,7 @@ dependencies = [
  "openraft",
  "rcgen",
  "redb",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

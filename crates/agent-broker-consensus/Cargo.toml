@@ -12,6 +12,7 @@ agent-broker-domain = { path = "../agent-broker-domain" }
 agent-broker-storage = { path = "../agent-broker-storage" }
 openraft.workspace = true
 redb.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 serde.workspace = true
