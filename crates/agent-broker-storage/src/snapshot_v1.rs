@@ -1,15 +1,16 @@
 use agent_broker_domain::{
     AuthorityFence, AuthorityFenceCheckpoint, AuthorityFenceKey, AuthorityId, AuthorityOwnerId,
-    AuthorityRevision, BrokerCheckpoint, BrokerStateMachine, Capabilities, ConsumerGroupCheckpoint,
-    ConsumerGroupId, ConsumerId, Generation, LeaseEpoch, LeaseId, MemberCheckpoint,
-    NamespaceCheckpoint, NamespaceId, Revision, TaskCheckpoint, TaskCheckpointState, TaskId,
-    TaskObjective, TaskResult, Term, TimestampMs,
+    AuthorityRevision, BrokerCheckpoint, BrokerStateMachine, Capabilities,
+    CommandSessionOwnerCheckpoint, ConsumerGroupCheckpoint, ConsumerGroupId, ConsumerId,
+    Generation, LeaseEpoch, LeaseId, MemberCheckpoint, NamespaceCheckpoint, NamespaceId, Revision,
+    TaskCheckpoint, TaskCheckpointState, TaskId, TaskObjective, TaskResult, Term, TimestampMs,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
 
 pub(crate) const SCHEMA_VERSION: u64 = 1;
+pub(crate) const SESSION_OWNER_SCHEMA_VERSION: u64 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SnapshotWire {
@@ -18,9 +19,15 @@ pub(crate) struct SnapshotWire {
     /// snapshots without the field remain valid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) authority_fences: Vec<AuthorityFenceWire>,
+    /// Present in schema-v2 snapshots so schema-v1 readers reject owner-bearing state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) command_session_owners: Option<Vec<CommandSessionOwnerWire>>,
     pub(crate) groups: Vec<GroupWire>,
     pub(crate) namespaces: Vec<NamespaceWire>,
     pub(crate) revision: u64,
+    /// Added in schema v2; includes owner transitions absent from the task/domain revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) standalone_commit_position: Option<u64>,
     pub(crate) schema_version: u64,
     pub(crate) tasks: Vec<TaskWire>,
     pub(crate) term: u64,
@@ -32,6 +39,14 @@ pub(crate) struct AuthorityFenceWire {
     pub(crate) key: String,
     pub(crate) owner_instance_id: Option<String>,
     pub(crate) revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CommandSessionOwnerWire {
+    pub(crate) owner_epoch: u64,
+    pub(crate) owner_instance_id: String,
+    pub(crate) session_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +102,7 @@ pub(crate) struct TaskWire {
 ///
 /// Returns [`StorageError`] only when JSON serialization fails.
 pub fn encode_snapshot(checkpoint: &BrokerCheckpoint) -> Result<Vec<u8>, StorageError> {
+    validate_standalone_commit_position(checkpoint)?;
     let wire = checkpoint_to_wire(checkpoint);
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
     let mut buffer = Vec::new();
@@ -134,24 +150,76 @@ pub(crate) fn checkpoint_to_wire(checkpoint: &BrokerCheckpoint) -> SnapshotWire 
         .map(group_to_wire)
         .collect::<Vec<_>>();
     groups.sort_by(|left, right| left.group_id.cmp(&right.group_id));
+    let mut command_session_owners = checkpoint
+        .command_session_owners
+        .iter()
+        .map(command_session_owner_to_wire)
+        .collect::<Vec<_>>();
+    command_session_owners.sort_by(|left, right| left.session_id.cmp(&right.session_id));
     SnapshotWire {
         authority_fences,
+        command_session_owners: (!command_session_owners.is_empty())
+            .then_some(command_session_owners),
         groups,
         namespaces,
         revision: checkpoint.revision.get(),
-        schema_version: SCHEMA_VERSION,
+        standalone_commit_position: (!checkpoint.command_session_owners.is_empty())
+            .then_some(checkpoint.standalone_commit_position),
+        schema_version: if checkpoint.command_session_owners.is_empty() {
+            SCHEMA_VERSION
+        } else {
+            SESSION_OWNER_SCHEMA_VERSION
+        },
         tasks,
         term: checkpoint.term.get(),
     }
 }
 
 pub(crate) fn snapshot_from_wire(wire: SnapshotWire) -> Result<BrokerCheckpoint, StorageError> {
-    if wire.schema_version != SCHEMA_VERSION {
+    if !matches!(
+        wire.schema_version,
+        SCHEMA_VERSION | SESSION_OWNER_SCHEMA_VERSION
+    ) {
         return Err(StorageError::UnsupportedSchemaVersion(wire.schema_version));
     }
+    let (command_session_owners, standalone_commit_position) = match (
+        wire.schema_version,
+        wire.command_session_owners,
+        wire.standalone_commit_position,
+    ) {
+        (SCHEMA_VERSION, None, None) => (Vec::new(), wire.revision),
+        (SCHEMA_VERSION, Some(_), _) => {
+            return Err(invalid_format(
+                "schema-v1 snapshot cannot contain command-session owner records",
+            ));
+        }
+        (SCHEMA_VERSION, None, Some(_)) => {
+            return Err(invalid_format(
+                "schema-v1 snapshot cannot contain a standalone commit position",
+            ));
+        }
+        (SESSION_OWNER_SCHEMA_VERSION, Some(owners), Some(commit_position))
+            if !owners.is_empty() && commit_position >= wire.revision =>
+        {
+            (
+                owners
+                    .into_iter()
+                    .map(command_session_owner_from_wire)
+                    .collect::<Result<Vec<_>, _>>()?,
+                commit_position,
+            )
+        }
+        (SESSION_OWNER_SCHEMA_VERSION, _, _) => {
+            return Err(invalid_format(
+                "schema-v2 snapshot requires owner records and a valid commit position",
+            ));
+        }
+        _ => return Err(StorageError::UnsupportedSchemaVersion(wire.schema_version)),
+    };
     let checkpoint = BrokerCheckpoint {
         term: Term::new(wire.term).map_err(invalid_value("term"))?,
         revision: Revision::new(wire.revision),
+        standalone_commit_position,
         namespaces: wire
             .namespaces
             .into_iter()
@@ -172,9 +240,89 @@ pub(crate) fn snapshot_from_wire(wire: SnapshotWire) -> Result<BrokerCheckpoint,
             .into_iter()
             .map(authority_fence_from_wire)
             .collect::<Result<_, _>>()?,
+        command_session_owners,
     };
-    BrokerStateMachine::from_checkpoint(checkpoint.clone())?;
+    let mut domain_checkpoint = checkpoint.clone();
+    domain_checkpoint.command_session_owners.clear();
+    BrokerStateMachine::from_checkpoint(domain_checkpoint)?;
+    validate_command_session_owners(&checkpoint.command_session_owners)?;
+    validate_standalone_commit_position(&checkpoint)?;
     Ok(checkpoint)
+}
+
+pub(crate) fn command_session_owner_to_wire(
+    owner: &CommandSessionOwnerCheckpoint,
+) -> CommandSessionOwnerWire {
+    CommandSessionOwnerWire {
+        owner_epoch: owner.owner_epoch,
+        owner_instance_id: owner.owner_instance_id.clone(),
+        session_id: owner.session_id.clone(),
+    }
+}
+
+pub(crate) fn command_session_owner_from_wire(
+    wire: CommandSessionOwnerWire,
+) -> Result<CommandSessionOwnerCheckpoint, StorageError> {
+    if wire.owner_epoch == 0 {
+        return Err(invalid_format(
+            "command-session owner epoch must be greater than zero",
+        ));
+    }
+    AuthorityFenceKey::new(wire.session_id.clone())
+        .map_err(invalid_value("command_session_owners.session_id"))?;
+    AuthorityOwnerId::new(wire.owner_instance_id.clone())
+        .map_err(invalid_value("command_session_owners.owner_instance_id"))?;
+    Ok(CommandSessionOwnerCheckpoint {
+        session_id: wire.session_id,
+        owner_epoch: wire.owner_epoch,
+        owner_instance_id: wire.owner_instance_id,
+    })
+}
+
+fn validate_command_session_owners(
+    owners: &[CommandSessionOwnerCheckpoint],
+) -> Result<(), StorageError> {
+    let mut sessions = std::collections::BTreeSet::new();
+    for owner in owners {
+        if owner.owner_epoch == 0 {
+            return Err(invalid_format(
+                "command-session owner epoch must be greater than zero",
+            ));
+        }
+        AuthorityFenceKey::new(owner.session_id.clone())
+            .map_err(invalid_value("command_session_owners.session_id"))?;
+        AuthorityOwnerId::new(owner.owner_instance_id.clone())
+            .map_err(invalid_value("command_session_owners.owner_instance_id"))?;
+        if !sessions.insert(owner.session_id.as_str()) {
+            return Err(invalid_format(
+                "snapshot contains duplicate command-session owner records",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_standalone_commit_position(checkpoint: &BrokerCheckpoint) -> Result<(), StorageError> {
+    if checkpoint.standalone_commit_position < checkpoint.revision.get() {
+        return Err(invalid_format(
+            "standalone commit position cannot precede the domain revision",
+        ));
+    }
+    if checkpoint.command_session_owners.is_empty()
+        && checkpoint.standalone_commit_position != checkpoint.revision.get()
+    {
+        return Err(invalid_format(
+            "an advanced standalone commit position requires typed command-session owners",
+        ));
+    }
+    let minimum_owner_transitions = u64::try_from(checkpoint.command_session_owners.len())
+        .map_err(|_| invalid_format("command-session owner count does not fit u64"))?;
+    if checkpoint.standalone_commit_position < minimum_owner_transitions {
+        return Err(invalid_format(
+            "standalone commit position cannot precede retained command-session owners",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn authority_fence_to_wire(fence: &AuthorityFenceCheckpoint) -> AuthorityFenceWire {

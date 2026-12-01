@@ -18,8 +18,9 @@ pub use authority::{
     release_authority_fence,
 };
 pub use checkpoint::{
-    AuthorityFenceCheckpoint, BrokerCheckpoint, CheckpointError, ConsumerGroupCheckpoint,
-    MemberCheckpoint, NamespaceCheckpoint, TaskCheckpoint, TaskCheckpointState,
+    AuthorityFenceCheckpoint, BrokerCheckpoint, CheckpointError, CommandSessionOwnerCheckpoint,
+    ConsumerGroupCheckpoint, MemberCheckpoint, NamespaceCheckpoint, TaskCheckpoint,
+    TaskCheckpointState,
 };
 pub use fencing::{AuthorityRevision, FencingValueError, Generation, LeaseEpoch, Revision, Term};
 pub use group::{

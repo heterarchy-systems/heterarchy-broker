@@ -7,9 +7,9 @@ use agent_broker_domain::commands::{
 use agent_broker_domain::results::BrokerMutationResult;
 use agent_broker_domain::{
     AuthorityFence, AuthorityFenceCheckpoint, AuthorityFenceKey, AuthorityId, AuthorityOwnerId,
-    AuthorityRevision, BrokerCheckpoint, BrokerStateMachine, Capabilities, ConsumerGroupId,
-    ConsumerId, Generation, LeaseId, NamespaceId, Revision, TaskId, TaskObjective, TaskResult,
-    Term, TimestampMs,
+    AuthorityRevision, BrokerCheckpoint, BrokerStateMachine, Capabilities,
+    CommandSessionOwnerCheckpoint, ConsumerGroupId, ConsumerId, Generation, LeaseId, NamespaceId,
+    Revision, TaskId, TaskObjective, TaskResult, Term, TimestampMs,
 };
 use agent_broker_storage::{
     JournalMutation, StorageError, apply_journal_mutation, decode_journal_mutation,
@@ -200,10 +200,12 @@ fn empty_checkpoint() -> BrokerCheckpoint {
     BrokerCheckpoint {
         term: Term::INITIAL,
         revision: Revision::new(0),
+        standalone_commit_position: 0,
         namespaces: Vec::new(),
         tasks: Vec::new(),
         groups: Vec::new(),
         authority_fences: Vec::new(),
+        command_session_owners: Vec::new(),
     }
 }
 
@@ -242,11 +244,13 @@ fn authority_mutation(
     JournalMutation {
         term: Term::INITIAL,
         revision,
+        standalone_commit_position: None,
         namespaces: Vec::new(),
         tasks: Vec::new(),
         deleted_tasks: Vec::new(),
         groups: Vec::new(),
         authority_fences,
+        command_session_owner_transition: None,
     }
 }
 
@@ -507,6 +511,87 @@ fn snapshot_decoder_rejects_invalid_task_type_state_and_journal_unknown_fields()
     let invalid_journal = br#"{"deleted_tasks":[],"groups":[],"namespaces":[],"revision":1,"schema_version":1,"tasks":[],"term":1,"unexpected":true}\n"#;
     assert!(matches!(
         decode_journal_mutation(invalid_journal),
+        Err(StorageError::InvalidFormat(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn typed_command_session_owner_snapshot_uses_schema_v2_and_rejects_downgrade()
+-> Result<(), Box<dyn Error>> {
+    let mut checkpoint = empty_checkpoint();
+    checkpoint.standalone_commit_position = 1;
+    checkpoint
+        .command_session_owners
+        .push(CommandSessionOwnerCheckpoint {
+            session_id: "owner-session-v2".to_owned(),
+            owner_epoch: 2,
+            owner_instance_id: "owner-current".to_owned(),
+        });
+    let encoded = encode_snapshot(&checkpoint)?;
+    let mut wire: Value = serde_json::from_slice(&encoded)?;
+    assert_eq!(wire["schema_version"], 2);
+    assert_eq!(
+        decode_snapshot(&encoded)?.command_session_owners,
+        checkpoint.command_session_owners
+    );
+
+    wire["schema_version"] = Value::from(1);
+    let downgraded = serde_json::to_vec(&wire)?;
+    assert!(matches!(
+        decode_snapshot(&downgraded),
+        Err(StorageError::InvalidFormat(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn schema_v1_journal_cannot_downgrade_after_typed_owner_commit() {
+    let mut checkpoint = empty_checkpoint();
+    checkpoint.standalone_commit_position = 1;
+    checkpoint
+        .command_session_owners
+        .push(CommandSessionOwnerCheckpoint {
+            session_id: "owner-session-v2".to_owned(),
+            owner_epoch: 1,
+            owner_instance_id: "owner-current".to_owned(),
+        });
+    let mutation = JournalMutation {
+        term: checkpoint.term,
+        revision: Revision::new(1),
+        standalone_commit_position: None,
+        namespaces: Vec::new(),
+        tasks: Vec::new(),
+        deleted_tasks: Vec::new(),
+        groups: Vec::new(),
+        authority_fences: Vec::new(),
+        command_session_owner_transition: None,
+    };
+    let before = checkpoint.clone();
+    assert!(matches!(
+        apply_journal_mutation(&mut checkpoint, mutation),
+        Err(StorageError::InvalidFormat(_))
+    ));
+    assert_eq!(checkpoint, before);
+}
+
+#[test]
+fn schema_v2_snapshot_cannot_claim_an_owner_before_any_commit_position()
+-> Result<(), Box<dyn Error>> {
+    let mut checkpoint = empty_checkpoint();
+    checkpoint.standalone_commit_position = 1;
+    checkpoint
+        .command_session_owners
+        .push(CommandSessionOwnerCheckpoint {
+            session_id: "owner-position-corruption".to_owned(),
+            owner_epoch: 1,
+            owner_instance_id: "owner-position-corruption-instance".to_owned(),
+        });
+    let mut wire: Value = serde_json::from_slice(&encode_snapshot(&checkpoint)?)?;
+    assert_eq!(wire["revision"], 0);
+    wire["standalone_commit_position"] = Value::from(0);
+    assert!(matches!(
+        decode_snapshot(&serde_json::to_vec(&wire)?),
         Err(StorageError::InvalidFormat(_))
     ));
     Ok(())

@@ -188,6 +188,7 @@ impl BrokerState {
         BrokerCheckpoint {
             term: self.term,
             revision: self.revision,
+            standalone_commit_position: self.revision.get(),
             namespaces: self
                 .namespaces
                 .values()
@@ -207,6 +208,7 @@ impl BrokerState {
                     fence: fence.clone(),
                 })
                 .collect(),
+            command_session_owners: Vec::new(),
         }
     }
 }
@@ -440,6 +442,9 @@ impl BrokerStateMachine {
     /// Returns [`CheckpointError`] for duplicate records, zero entity revisions, unknown namespace
     /// references, or duplicate active lease identities that cannot be represented safely.
     pub fn from_checkpoint(checkpoint: BrokerCheckpoint) -> Result<Self, CheckpointError> {
+        if !checkpoint.command_session_owners.is_empty() {
+            return Err(CheckpointError::CommandSessionOwnersRequireConsensusAdapter);
+        }
         let state = Self::restore_state(checkpoint)?;
         let indexes = Self::rebuild_indexes(&state)?;
         Ok(Self {
@@ -463,10 +468,12 @@ impl BrokerStateMachine {
         let BrokerCheckpoint {
             term,
             revision,
+            standalone_commit_position: _,
             namespaces,
             tasks,
             groups,
             authority_fences,
+            command_session_owners: _,
         } = checkpoint;
         let mut state = BrokerState {
             term,

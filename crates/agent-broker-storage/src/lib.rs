@@ -13,7 +13,8 @@ mod snapshot_v1;
 
 pub use error::{RepositoryError, StorageError};
 pub use journal_v1::{
-    JournalMutation, apply_journal_mutation, decode_journal_mutation, encode_journal_mutation,
+    CommandSessionOwnerTransition, JournalMutation, apply_journal_mutation,
+    decode_journal_mutation, encode_journal_mutation,
 };
 pub use repository::{
     BrokerStateRepository, JournalCompactionPolicy, JournaledBrokerStateRepository,

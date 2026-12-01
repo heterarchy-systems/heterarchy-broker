@@ -5,14 +5,21 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use agent_broker_domain::results::StateChangeSet;
-use agent_broker_domain::{BrokerCheckpoint, BrokerState, Revision, Term};
+use agent_broker_domain::{
+    BrokerCheckpoint, BrokerState, CommandSessionOwnerCheckpoint, Revision, Term,
+};
 
 use crate::filesystem_durability::{
     append_synced, fsync_compatible, truncate_synced, write_snapshot_atomic,
 };
+use crate::journal_v1::{
+    CommandSessionOwnerTransition, JournalMutation, encode_command_session_owner_transition,
+    encode_journal_mutation_with_schema_version,
+};
+use crate::snapshot_v1::{SCHEMA_VERSION, SESSION_OWNER_SCHEMA_VERSION};
 use crate::{
     RepositoryError, StorageError, apply_journal_mutation, decode_journal_mutation,
-    decode_snapshot, encode_journal_mutation, encode_snapshot,
+    decode_snapshot, encode_snapshot,
 };
 
 const DEFAULT_COMPACT_EVERY: u64 = 4_096;
@@ -79,6 +86,30 @@ pub trait BrokerStateRepository {
         state: &BrokerState,
         changes: &StateChangeSet,
     ) -> Result<(), RepositoryError>;
+
+    /// Durably compare-and-swap one command-session owner record.
+    ///
+    /// The exact prior typed owner or legacy generic fence is supplied as transition evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError`] when owner persistence is unsupported, the expected persisted
+    /// owner does not match, or the owner journal cannot be durably committed.
+    fn commit_command_session_owner_transition(
+        &mut self,
+        _state: &BrokerState,
+        _transition: &CommandSessionOwnerTransition,
+    ) -> Result<(), RepositoryError> {
+        Err(RepositoryError::InvalidConfiguration(
+            "command-session owner persistence is not supported by this repository",
+        ))
+    }
+
+    /// Return the durable standalone commit position after the most recent committed mutation.
+    #[must_use]
+    fn standalone_commit_position(&self) -> u64 {
+        0
+    }
 }
 
 /// Incremental fsync journal with crash-safe periodic snapshot compaction.
@@ -90,6 +121,8 @@ pub struct JournaledBrokerStateRepository {
     commits_since_compaction: u64,
     journal_bytes: u64,
     compaction_deferred: bool,
+    command_session_owners: Vec<CommandSessionOwnerCheckpoint>,
+    commit_position: u64,
 }
 
 impl JournaledBrokerStateRepository {
@@ -109,6 +142,8 @@ impl JournaledBrokerStateRepository {
             commits_since_compaction: 0,
             journal_bytes: 0,
             compaction_deferred: false,
+            command_session_owners: Vec::new(),
+            commit_position: 0,
         }
     }
 
@@ -136,7 +171,21 @@ impl JournaledBrokerStateRepository {
     }
 
     fn compact(&mut self, state: &BrokerState) -> Result<(), RepositoryError> {
-        let payload = encode_snapshot(&state.checkpoint())?;
+        let owners = self.command_session_owners.clone();
+        self.compact_with_owner_state(state, &owners, self.commit_position)
+    }
+
+    fn compact_with_owner_state(
+        &mut self,
+        state: &BrokerState,
+        owners: &[CommandSessionOwnerCheckpoint],
+        commit_position: u64,
+    ) -> Result<(), RepositoryError> {
+        let mut checkpoint = state.checkpoint();
+        checkpoint.command_session_owners.clear();
+        checkpoint.command_session_owners.extend_from_slice(owners);
+        checkpoint.standalone_commit_position = commit_position;
+        let payload = encode_snapshot(&checkpoint)?;
         write_snapshot_atomic(&self.snapshot_path, &payload)?;
         truncate_synced(&self.journal_path)?;
         self.commits_since_compaction = 0;
@@ -144,7 +193,7 @@ impl JournaledBrokerStateRepository {
         Ok(())
     }
 
-    fn replay_journal(&self, checkpoint: &mut BrokerCheckpoint) -> Result<(), RepositoryError> {
+    fn replay_journal(&self, checkpoint: &mut BrokerCheckpoint) -> Result<u64, RepositoryError> {
         let mut journal = OpenOptions::new()
             .read(true)
             .write(true)
@@ -159,6 +208,7 @@ impl JournaledBrokerStateRepository {
             .map_err(|error| RepositoryError::io("journal replay handle clone failed", error))?;
         let mut reader = BufReader::new(reader_file);
         let mut offset = 0_u64;
+        let mut applied_records = 0_u64;
         let mut line = Vec::new();
 
         while offset < size {
@@ -181,7 +231,7 @@ impl JournaledBrokerStateRepository {
             if !line.ends_with(b"\n") {
                 if is_final {
                     truncate_torn_tail(&mut journal, offset)?;
-                    return Ok(());
+                    return Ok(applied_records);
                 }
                 return Err(StorageError::InvalidFormat(
                     "journal contains a torn record before its tail".to_owned(),
@@ -191,7 +241,7 @@ impl JournaledBrokerStateRepository {
             if serde_json::from_slice::<serde_json::Value>(&line).is_err() {
                 if is_final {
                     truncate_torn_tail(&mut journal, offset)?;
-                    return Ok(());
+                    return Ok(applied_records);
                 }
                 return Err(StorageError::InvalidFormat(
                     "journal contains invalid JSON before its tail".to_owned(),
@@ -199,33 +249,40 @@ impl JournaledBrokerStateRepository {
                 .into());
             }
             let mutation = decode_journal_mutation(&line)?;
-            apply_journal_mutation(checkpoint, mutation)?;
+            if apply_journal_mutation(checkpoint, mutation)? {
+                applied_records = applied_records.checked_add(1).ok_or_else(|| {
+                    RepositoryError::Storage(StorageError::InvalidFormat(
+                        "journal commit accounting overflowed".to_owned(),
+                    ))
+                })?;
+            }
             offset = next_offset;
         }
-        Ok(())
+        Ok(applied_records)
     }
 }
 
 impl BrokerStateRepository for JournaledBrokerStateRepository {
     fn load(&mut self) -> Result<BrokerCheckpoint, RepositoryError> {
         let mut checkpoint = load_snapshot(&self.snapshot_path)?;
-        let snapshot_revision = checkpoint.revision;
+        self.journal_bytes = 0;
+        let mut replayed_commits = 0;
         if self
             .journal_path
             .try_exists()
             .map_err(|error| RepositoryError::io("journal existence check failed", error))?
         {
-            self.replay_journal(&mut checkpoint)?;
+            replayed_commits = self.replay_journal(&mut checkpoint)?;
             self.journal_bytes = self
                 .journal_path
                 .metadata()
                 .map_err(|error| RepositoryError::io("journal size read failed", error))?
                 .len();
         }
-        self.commits_since_compaction = checkpoint
-            .revision
-            .get()
-            .saturating_sub(snapshot_revision.get());
+        self.command_session_owners
+            .clone_from(&checkpoint.command_session_owners);
+        self.commit_position = checkpoint.standalone_commit_position;
+        self.commits_since_compaction = replayed_commits;
         self.compaction_deferred = false;
         Ok(checkpoint)
     }
@@ -236,13 +293,40 @@ impl BrokerStateRepository for JournaledBrokerStateRepository {
         changes: &StateChangeSet,
     ) -> Result<(), RepositoryError> {
         if self.compaction_deferred {
-            self.compact(state)?;
+            let next_commit_position = self.commit_position.checked_add(1).ok_or_else(|| {
+                StorageError::InvalidFormat("standalone commit position is exhausted".to_owned())
+            })?;
+            let owners = self.command_session_owners.clone();
+            self.compact_with_owner_state(state, &owners, next_commit_position)?;
+            self.commit_position = next_commit_position;
             self.compaction_deferred = false;
             return Ok(());
         }
 
-        let payload = encode_journal_mutation(state, changes)?;
+        let schema_version = if self.command_session_owners.is_empty() {
+            SCHEMA_VERSION
+        } else {
+            SESSION_OWNER_SCHEMA_VERSION
+        };
+        let next_commit_position = self.commit_position.checked_add(1).ok_or_else(|| {
+            StorageError::InvalidFormat("standalone commit position is exhausted".to_owned())
+        })?;
+        if schema_version == SCHEMA_VERSION && next_commit_position != state.revision().get() {
+            return Err(StorageError::InvalidFormat(
+                "legacy schema cannot preserve an advanced standalone commit position".to_owned(),
+            )
+            .into());
+        }
+        let commit_position =
+            (schema_version == SESSION_OWNER_SCHEMA_VERSION).then_some(next_commit_position);
+        let payload = encode_journal_mutation_with_schema_version(
+            state,
+            changes,
+            schema_version,
+            commit_position,
+        )?;
         append_synced(&self.journal_path, &payload)?;
+        self.commit_position = next_commit_position;
         let payload_len = u64::try_from(payload.len()).map_err(|_| {
             RepositoryError::Storage(StorageError::InvalidFormat(
                 "journal payload length does not fit u64".to_owned(),
@@ -267,6 +351,77 @@ impl BrokerStateRepository for JournaledBrokerStateRepository {
         }
         Ok(())
     }
+
+    fn commit_command_session_owner_transition(
+        &mut self,
+        state: &BrokerState,
+        transition: &CommandSessionOwnerTransition,
+    ) -> Result<(), RepositoryError> {
+        let mut candidate = state.checkpoint();
+        candidate
+            .command_session_owners
+            .clone_from(&self.command_session_owners);
+        candidate.standalone_commit_position = self.commit_position;
+        let next_commit_position = self.commit_position.checked_add(1).ok_or_else(|| {
+            StorageError::InvalidFormat("standalone commit position is exhausted".to_owned())
+        })?;
+        let mutation = JournalMutation {
+            term: state.term(),
+            revision: state.revision(),
+            standalone_commit_position: Some(next_commit_position),
+            namespaces: Vec::new(),
+            tasks: Vec::new(),
+            deleted_tasks: Vec::new(),
+            groups: Vec::new(),
+            authority_fences: Vec::new(),
+            command_session_owner_transition: Some(transition.clone()),
+        };
+        if !apply_journal_mutation(&mut candidate, mutation)? {
+            return Ok(());
+        }
+        if self.compaction_deferred {
+            self.compact_with_owner_state(
+                state,
+                &candidate.command_session_owners,
+                next_commit_position,
+            )?;
+            self.command_session_owners = candidate.command_session_owners;
+            self.commit_position = next_commit_position;
+            self.compaction_deferred = false;
+            return Ok(());
+        }
+        let payload =
+            encode_command_session_owner_transition(state, transition, next_commit_position)?;
+        append_synced(&self.journal_path, &payload)?;
+        self.command_session_owners = candidate.command_session_owners;
+        self.commit_position = next_commit_position;
+        let payload_len = u64::try_from(payload.len()).map_err(|_| {
+            RepositoryError::Storage(StorageError::InvalidFormat(
+                "journal payload length does not fit u64".to_owned(),
+            ))
+        })?;
+        self.journal_bytes = self.journal_bytes.checked_add(payload_len).ok_or_else(|| {
+            RepositoryError::Storage(StorageError::InvalidFormat(
+                "journal byte accounting overflowed".to_owned(),
+            ))
+        })?;
+        self.commits_since_compaction =
+            self.commits_since_compaction
+                .checked_add(1)
+                .ok_or_else(|| {
+                    RepositoryError::Storage(StorageError::InvalidFormat(
+                        "journal commit accounting overflowed".to_owned(),
+                    ))
+                })?;
+        if self.should_compact() && self.compact(state).is_err() {
+            self.compaction_deferred = true;
+        }
+        Ok(())
+    }
+
+    fn standalone_commit_position(&self) -> u64 {
+        self.commit_position
+    }
 }
 
 fn load_snapshot(path: &Path) -> Result<BrokerCheckpoint, RepositoryError> {
@@ -285,10 +440,12 @@ fn empty_checkpoint() -> BrokerCheckpoint {
     BrokerCheckpoint {
         term: Term::INITIAL,
         revision: Revision::new(0),
+        standalone_commit_position: 0,
         namespaces: Vec::new(),
         tasks: Vec::new(),
         groups: Vec::new(),
         authority_fences: Vec::new(),
+        command_session_owners: Vec::new(),
     }
 }
 

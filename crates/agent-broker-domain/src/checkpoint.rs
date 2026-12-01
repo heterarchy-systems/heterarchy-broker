@@ -15,11 +15,34 @@ use crate::{
 pub struct BrokerCheckpoint {
     pub term: Term,
     pub revision: Revision,
+    /// Standalone durable commit position, including command-session owner transitions.
+    ///
+    /// This is operational persistence metadata and is not restored into domain task state.
+    pub standalone_commit_position: u64,
     pub namespaces: Vec<NamespaceCheckpoint>,
     pub tasks: Vec<TaskCheckpoint>,
     pub groups: Vec<ConsumerGroupCheckpoint>,
     /// Generic authority fence records; additive field defaulting to empty for older images.
     pub authority_fences: Vec<AuthorityFenceCheckpoint>,
+    /// Broker-authoritative owner records for command sessions.
+    ///
+    /// These records are persisted beside domain state but are consumed by the consensus adapter,
+    /// not restored into [`BrokerStateMachine`](crate::BrokerStateMachine).
+    pub command_session_owners: Vec<CommandSessionOwnerCheckpoint>,
+}
+
+/// Persisted representation of one command-session owner record.
+///
+/// String and integer fields are converted to the validated application newtypes when the
+/// consensus adapter loads the checkpoint.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CommandSessionOwnerCheckpoint {
+    /// Stable logical command-session identifier.
+    pub session_id: String,
+    /// Non-zero broker-authoritative owner epoch.
+    pub owner_epoch: u64,
+    /// Concrete process/incarnation that acquired this epoch.
+    pub owner_instance_id: String,
 }
 
 /// Authority fence record carried by a logical Broker checkpoint.
@@ -106,6 +129,7 @@ pub enum CheckpointError {
     DuplicateMember(ConsumerId),
     DuplicateActiveLease(LeaseId),
     DuplicateAuthorityFence(AuthorityFenceKey),
+    CommandSessionOwnersRequireConsensusAdapter,
     UnknownNamespace {
         entity: &'static str,
         namespace_id: NamespaceId,
@@ -132,6 +156,8 @@ impl fmt::Display for CheckpointError {
             Self::DuplicateAuthorityFence(key) => {
                 write!(formatter, "duplicate authority fence {key} in checkpoint")
             }
+            Self::CommandSessionOwnersRequireConsensusAdapter => formatter
+                .write_str("command-session owner records must be loaded by the consensus adapter"),
             Self::UnknownNamespace {
                 entity,
                 namespace_id,

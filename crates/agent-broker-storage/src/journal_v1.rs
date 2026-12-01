@@ -2,15 +2,17 @@ use std::collections::BTreeSet;
 
 use agent_broker_domain::results::StateChangeSet;
 use agent_broker_domain::{
-    AuthorityFenceCheckpoint, BrokerCheckpoint, BrokerState, BrokerStateMachine,
-    ConsumerGroupCheckpoint, NamespaceCheckpoint, Revision, TaskCheckpoint, TaskId, Term,
+    AuthorityFence, AuthorityFenceCheckpoint, BrokerCheckpoint, BrokerState, BrokerStateMachine,
+    CommandSessionOwnerCheckpoint, ConsumerGroupCheckpoint, NamespaceCheckpoint, Revision,
+    TaskCheckpoint, TaskId, Term,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
 use crate::snapshot_v1::{
-    AuthorityFenceWire, GroupWire, NamespaceWire, SCHEMA_VERSION, TaskWire,
-    authority_fence_from_wire, authority_fence_to_wire, group_from_wire, group_to_wire,
+    AuthorityFenceWire, CommandSessionOwnerWire, GroupWire, NamespaceWire, SCHEMA_VERSION,
+    SESSION_OWNER_SCHEMA_VERSION, TaskWire, authority_fence_from_wire, authority_fence_to_wire,
+    command_session_owner_from_wire, command_session_owner_to_wire, group_from_wire, group_to_wire,
     namespace_from_wire, namespace_to_wire, task_from_wire, task_to_wire,
 };
 
@@ -19,12 +21,27 @@ use crate::snapshot_v1::{
 pub struct JournalMutation {
     pub term: Term,
     pub revision: Revision,
+    /// Standalone durable commit position present on schema-v2 records.
+    pub standalone_commit_position: Option<u64>,
     pub namespaces: Vec<NamespaceCheckpoint>,
     pub tasks: Vec<TaskCheckpoint>,
     pub deleted_tasks: Vec<TaskId>,
     pub groups: Vec<ConsumerGroupCheckpoint>,
     /// Additive authority fence upserts; empty for records written before the extension.
     pub authority_fences: Vec<AuthorityFenceCheckpoint>,
+    /// Optional owner compare-and-swap committed by a schema-v2 journal record.
+    pub command_session_owner_transition: Option<CommandSessionOwnerTransition>,
+}
+
+/// One durable typed owner compare-and-swap, including exact legacy promotion evidence when used.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CommandSessionOwnerTransition {
+    /// Typed owner observed before the transition, if already promoted.
+    pub expected_owner: Option<CommandSessionOwnerCheckpoint>,
+    /// Exact generic authority fence being promoted, when this is a legacy migration.
+    pub legacy_authority_fence: Option<AuthorityFenceCheckpoint>,
+    /// Committed owner after the transition.
+    pub next_owner: CommandSessionOwnerCheckpoint,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,14 +51,28 @@ struct JournalMutationWire {
     /// Python-reference journal bytes, and defaulted on decode for older records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     authority_fences: Vec<AuthorityFenceWire>,
+    /// Present only on one schema-v2 owner acquisition journal record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command_session_owner_transition: Option<CommandSessionOwnerTransitionWire>,
     #[serde(default)]
     deleted_tasks: Vec<String>,
     groups: Vec<GroupWire>,
     namespaces: Vec<NamespaceWire>,
     revision: u64,
+    /// Present in schema v2 and incremented for every durable state transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    standalone_commit_position: Option<u64>,
     schema_version: u64,
     tasks: Vec<TaskWire>,
     term: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandSessionOwnerTransitionWire {
+    expected_owner: Option<CommandSessionOwnerWire>,
+    legacy_authority_fence: Option<AuthorityFenceWire>,
+    next_owner: CommandSessionOwnerWire,
 }
 
 /// Encode one state-machine change set using the Python journal schema-v1 NDJSON representation.
@@ -54,6 +85,28 @@ pub fn encode_journal_mutation(
     state: &BrokerState,
     changes: &StateChangeSet,
 ) -> Result<Vec<u8>, StorageError> {
+    encode_journal_mutation_with_schema_version(state, changes, SCHEMA_VERSION, None)
+}
+
+pub(crate) fn encode_journal_mutation_with_schema_version(
+    state: &BrokerState,
+    changes: &StateChangeSet,
+    schema_version: u64,
+    standalone_commit_position: Option<u64>,
+) -> Result<Vec<u8>, StorageError> {
+    if !matches!(
+        schema_version,
+        SCHEMA_VERSION | SESSION_OWNER_SCHEMA_VERSION
+    ) {
+        return Err(StorageError::UnsupportedSchemaVersion(schema_version));
+    }
+    if (schema_version == SCHEMA_VERSION && standalone_commit_position.is_some())
+        || (schema_version == SESSION_OWNER_SCHEMA_VERSION && standalone_commit_position.is_none())
+    {
+        return Err(invalid_format(
+            "journal schema and standalone commit position do not match",
+        ));
+    }
     let updated_tasks = changes.tasks.iter().cloned().collect::<BTreeSet<_>>();
     if changes
         .deleted_tasks
@@ -130,12 +183,47 @@ pub fn encode_journal_mutation(
 
     let wire = JournalMutationWire {
         authority_fences,
+        command_session_owner_transition: None,
         deleted_tasks,
         groups,
         namespaces,
         revision: state.revision().get(),
-        schema_version: SCHEMA_VERSION,
+        standalone_commit_position,
+        schema_version,
         tasks,
+        term: state.term().get(),
+    };
+    let mut encoded = serde_json::to_vec(&wire)
+        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    encoded.push(b'\n');
+    Ok(encoded)
+}
+
+pub(crate) fn encode_command_session_owner_transition(
+    state: &BrokerState,
+    transition: &CommandSessionOwnerTransition,
+    standalone_commit_position: u64,
+) -> Result<Vec<u8>, StorageError> {
+    let wire = JournalMutationWire {
+        authority_fences: Vec::new(),
+        command_session_owner_transition: Some(CommandSessionOwnerTransitionWire {
+            expected_owner: transition
+                .expected_owner
+                .as_ref()
+                .map(command_session_owner_to_wire),
+            legacy_authority_fence: transition
+                .legacy_authority_fence
+                .as_ref()
+                .map(authority_fence_to_wire),
+            next_owner: command_session_owner_to_wire(&transition.next_owner),
+        }),
+        deleted_tasks: Vec::new(),
+        groups: Vec::new(),
+        namespaces: Vec::new(),
+        revision: state.revision().get(),
+        standalone_commit_position: Some(standalone_commit_position),
+        schema_version: SESSION_OWNER_SCHEMA_VERSION,
+        tasks: Vec::new(),
         term: state.term().get(),
     };
     let mut encoded = serde_json::to_vec(&wire)
@@ -154,10 +242,47 @@ pub fn decode_journal_mutation(bytes: &[u8]) -> Result<JournalMutation, StorageE
     let wire: JournalMutationWire = serde_json::from_slice(bytes).map_err(|error| {
         StorageError::InvalidFormat(format!("invalid journal record JSON: {error}"))
     })?;
-    if wire.schema_version != SCHEMA_VERSION {
+    if !matches!(
+        wire.schema_version,
+        SCHEMA_VERSION | SESSION_OWNER_SCHEMA_VERSION
+    ) {
         return Err(StorageError::UnsupportedSchemaVersion(wire.schema_version));
     }
-    if wire.revision == 0 {
+    let standalone_commit_position = match (wire.schema_version, wire.standalone_commit_position) {
+        (SCHEMA_VERSION, None) => None,
+        (SESSION_OWNER_SCHEMA_VERSION, Some(position)) if position > 0 => Some(position),
+        (SCHEMA_VERSION, Some(_)) => {
+            return Err(invalid_format(
+                "schema-v1 journal record cannot contain a standalone commit position",
+            ));
+        }
+        (SESSION_OWNER_SCHEMA_VERSION, _) => {
+            return Err(invalid_format(
+                "schema-v2 journal record requires a positive standalone commit position",
+            ));
+        }
+        _ => return Err(StorageError::UnsupportedSchemaVersion(wire.schema_version)),
+    };
+    let command_session_owner_transition = wire
+        .command_session_owner_transition
+        .map(command_session_owner_transition_from_wire)
+        .transpose()?;
+    if wire.schema_version == SCHEMA_VERSION && command_session_owner_transition.is_some() {
+        return Err(invalid_format(
+            "schema-v1 journal record cannot contain a command-session owner transition",
+        ));
+    }
+    let has_domain_changes = !wire.namespaces.is_empty()
+        || !wire.tasks.is_empty()
+        || !wire.deleted_tasks.is_empty()
+        || !wire.groups.is_empty()
+        || !wire.authority_fences.is_empty();
+    if command_session_owner_transition.is_some() && has_domain_changes {
+        return Err(invalid_format(
+            "command-session owner transition cannot share a domain mutation record",
+        ));
+    }
+    if wire.revision == 0 && (command_session_owner_transition.is_none() || has_domain_changes) {
         return Err(StorageError::InvalidFormat(
             "journal revision must be positive".to_owned(),
         ));
@@ -192,6 +317,7 @@ pub fn decode_journal_mutation(bytes: &[u8]) -> Result<JournalMutation, StorageE
         term: Term::new(wire.term)
             .map_err(|error| StorageError::InvalidFormat(format!("term is invalid: {error}")))?,
         revision: Revision::new(wire.revision),
+        standalone_commit_position,
         namespaces: wire
             .namespaces
             .into_iter()
@@ -209,6 +335,23 @@ pub fn decode_journal_mutation(bytes: &[u8]) -> Result<JournalMutation, StorageE
             .into_iter()
             .map(authority_fence_from_wire)
             .collect::<Result<Vec<_>, _>>()?,
+        command_session_owner_transition,
+    })
+}
+
+fn command_session_owner_transition_from_wire(
+    wire: CommandSessionOwnerTransitionWire,
+) -> Result<CommandSessionOwnerTransition, StorageError> {
+    Ok(CommandSessionOwnerTransition {
+        expected_owner: wire
+            .expected_owner
+            .map(command_session_owner_from_wire)
+            .transpose()?,
+        legacy_authority_fence: wire
+            .legacy_authority_fence
+            .map(authority_fence_from_wire)
+            .transpose()?,
+        next_owner: command_session_owner_from_wire(wire.next_owner)?,
     })
 }
 
@@ -225,6 +368,25 @@ pub fn apply_journal_mutation(
     checkpoint: &mut BrokerCheckpoint,
     mutation: JournalMutation,
 ) -> Result<bool, StorageError> {
+    if let Some(transition) = mutation.command_session_owner_transition {
+        if !mutation.namespaces.is_empty()
+            || !mutation.tasks.is_empty()
+            || !mutation.deleted_tasks.is_empty()
+            || !mutation.groups.is_empty()
+            || !mutation.authority_fences.is_empty()
+        {
+            return Err(invalid_format(
+                "command-session owner transition cannot share a domain mutation record",
+            ));
+        }
+        return apply_command_session_owner_transition(
+            checkpoint,
+            mutation.term,
+            mutation.revision,
+            mutation.standalone_commit_position,
+            transition,
+        );
+    }
     if mutation.revision <= checkpoint.revision {
         return Ok(false);
     }
@@ -244,6 +406,19 @@ pub fn apply_journal_mutation(
             incoming: mutation.term,
         });
     }
+    let next_commit_position = checkpoint
+        .standalone_commit_position
+        .checked_add(1)
+        .ok_or_else(|| invalid_format("standalone commit position is exhausted"))?;
+    let standalone_commit_position = match mutation.standalone_commit_position {
+        Some(position) if position == next_commit_position => position,
+        None if next_commit_position == mutation.revision.get() => next_commit_position,
+        _ => {
+            return Err(invalid_format(
+                "journal commit position is not the next durable state transition",
+            ));
+        }
+    };
 
     let mut authority_fence_keys = BTreeSet::new();
     for fence in &mutation.authority_fences {
@@ -273,10 +448,216 @@ pub fn apply_journal_mutation(
         .retain(|task| !deleted.contains(&task.task_id));
     candidate.term = mutation.term;
     candidate.revision = mutation.revision;
+    candidate.standalone_commit_position = standalone_commit_position;
     sort_checkpoint(&mut candidate);
-    BrokerStateMachine::from_checkpoint(candidate.clone())?;
+    let mut domain_checkpoint = candidate.clone();
+    domain_checkpoint.command_session_owners.clear();
+    BrokerStateMachine::from_checkpoint(domain_checkpoint)?;
     *checkpoint = candidate;
     Ok(true)
+}
+
+fn apply_command_session_owner_transition(
+    checkpoint: &mut BrokerCheckpoint,
+    term: Term,
+    revision: Revision,
+    standalone_commit_position: Option<u64>,
+    transition: CommandSessionOwnerTransition,
+) -> Result<bool, StorageError> {
+    let session_id = &transition.next_owner.session_id;
+    let current_index = checkpoint
+        .command_session_owners
+        .iter()
+        .position(|owner| owner.session_id == *session_id);
+    let current = current_index.map(|index| &checkpoint.command_session_owners[index]);
+    if owner_transition_is_stale(
+        checkpoint,
+        revision,
+        standalone_commit_position,
+        current,
+        &transition.next_owner,
+    ) {
+        return Ok(false);
+    }
+    let next_commit_position = validate_owner_transition_context(
+        checkpoint,
+        term,
+        revision,
+        standalone_commit_position,
+        current,
+        &transition,
+    )?;
+    validate_owner_transition_shape(checkpoint, current, &transition)?;
+
+    let mut candidate = checkpoint.clone();
+    if let Some(index) = current_index {
+        candidate.command_session_owners[index] = transition.next_owner;
+    } else {
+        candidate.command_session_owners.push(transition.next_owner);
+    }
+    candidate
+        .command_session_owners
+        .sort_by(|left, right| left.session_id.cmp(&right.session_id));
+    candidate.standalone_commit_position = next_commit_position;
+    let mut domain_checkpoint = candidate.clone();
+    domain_checkpoint.command_session_owners.clear();
+    BrokerStateMachine::from_checkpoint(domain_checkpoint)?;
+    *checkpoint = candidate;
+    Ok(true)
+}
+
+fn owner_transition_is_stale(
+    checkpoint: &BrokerCheckpoint,
+    revision: Revision,
+    standalone_commit_position: Option<u64>,
+    current: Option<&CommandSessionOwnerCheckpoint>,
+    next: &CommandSessionOwnerCheckpoint,
+) -> bool {
+    current.is_some_and(|current| {
+        (current.owner_epoch > next.owner_epoch
+            || (current.owner_epoch == next.owner_epoch
+                && current.owner_instance_id == next.owner_instance_id))
+            && revision <= checkpoint.revision
+            && standalone_commit_position
+                .is_some_and(|position| position <= checkpoint.standalone_commit_position)
+    })
+}
+
+fn validate_owner_transition_context(
+    checkpoint: &BrokerCheckpoint,
+    term: Term,
+    revision: Revision,
+    standalone_commit_position: Option<u64>,
+    current: Option<&CommandSessionOwnerCheckpoint>,
+    transition: &CommandSessionOwnerTransition,
+) -> Result<u64, StorageError> {
+    if term < checkpoint.term {
+        return Err(StorageError::BackwardTerm {
+            current: checkpoint.term,
+            incoming: term,
+        });
+    }
+    if term != checkpoint.term {
+        return Err(invalid_format(
+            "command-session owner transition cannot change Broker term",
+        ));
+    }
+    if transition
+        .expected_owner
+        .as_ref()
+        .is_some_and(|owner| owner.session_id != transition.next_owner.session_id)
+    {
+        return Err(invalid_format(
+            "owner transition expected owner belongs to another command session",
+        ));
+    }
+    if revision != checkpoint.revision {
+        return Err(invalid_format(
+            "command-session owner transition revision must match the current checkpoint",
+        ));
+    }
+    if current != transition.expected_owner.as_ref() {
+        return Err(invalid_format(
+            "command-session owner transition compare-and-swap did not match",
+        ));
+    }
+    let next_commit_position = checkpoint
+        .standalone_commit_position
+        .checked_add(1)
+        .ok_or_else(|| invalid_format("standalone commit position is exhausted"))?;
+    if standalone_commit_position != Some(next_commit_position) {
+        return Err(invalid_format(
+            "owner transition commit position is not the next durable state transition",
+        ));
+    }
+    Ok(next_commit_position)
+}
+
+fn validate_owner_transition_shape(
+    checkpoint: &BrokerCheckpoint,
+    current: Option<&CommandSessionOwnerCheckpoint>,
+    transition: &CommandSessionOwnerTransition,
+) -> Result<(), StorageError> {
+    match (current, transition.legacy_authority_fence.as_ref()) {
+        (Some(current), None) => {
+            let next_epoch = current
+                .owner_epoch
+                .checked_add(1)
+                .ok_or_else(|| invalid_format("command-session owner epoch is exhausted"))?;
+            if transition.next_owner.owner_epoch != next_epoch
+                || transition.next_owner.owner_instance_id == current.owner_instance_id
+            {
+                return Err(invalid_format(
+                    "typed owner transition must advance exactly one epoch to a different owner",
+                ));
+            }
+        }
+        (None, Some(legacy_fence)) => {
+            validate_legacy_owner_promotion(checkpoint, legacy_fence, &transition.next_owner)?;
+        }
+        (None, None) => {
+            if transition.next_owner.owner_epoch != 1
+                || checkpoint
+                    .authority_fences
+                    .iter()
+                    .any(|fence| fence.key.as_str() == transition.next_owner.session_id)
+            {
+                return Err(invalid_format(
+                    "new command-session owner must begin at epoch 1 without a generic fence",
+                ));
+            }
+        }
+        (Some(_), Some(_)) => {
+            return Err(invalid_format(
+                "typed command-session owner cannot be promoted from a generic authority fence",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_legacy_owner_promotion(
+    checkpoint: &BrokerCheckpoint,
+    legacy_fence: &AuthorityFenceCheckpoint,
+    next_owner: &CommandSessionOwnerCheckpoint,
+) -> Result<(), StorageError> {
+    if legacy_fence.key.as_str() != next_owner.session_id {
+        return Err(invalid_format(
+            "legacy authority fence key does not match command session",
+        ));
+    }
+    let AuthorityFence::Record {
+        revision: legacy_revision,
+        owner_instance_id: legacy_owner,
+        ..
+    } = &legacy_fence.fence
+    else {
+        return Err(invalid_format(
+            "released generic authority fence cannot become a command-session owner",
+        ));
+    };
+    let existing_fence = checkpoint
+        .authority_fences
+        .iter()
+        .find(|fence| fence.key == legacy_fence.key);
+    if existing_fence != Some(legacy_fence) {
+        return Err(invalid_format(
+            "legacy authority fence changed before owner promotion",
+        ));
+    }
+    let same_owner_epoch = next_owner.owner_epoch == legacy_revision.get()
+        && next_owner.owner_instance_id == legacy_owner.as_str();
+    let takeover_epoch = legacy_revision
+        .get()
+        .checked_add(1)
+        .is_some_and(|epoch| next_owner.owner_epoch == epoch)
+        && next_owner.owner_instance_id != legacy_owner.as_str();
+    if !same_owner_epoch && !takeover_epoch {
+        return Err(invalid_format(
+            "legacy owner promotion must verify the same instance or advance one epoch",
+        ));
+    }
+    Ok(())
 }
 
 fn upsert_namespace(
@@ -433,6 +814,9 @@ fn sort_checkpoint(checkpoint: &mut BrokerCheckpoint) {
     checkpoint
         .groups
         .sort_by(|left, right| left.group_id.cmp(&right.group_id));
+    checkpoint
+        .command_session_owners
+        .sort_by(|left, right| left.session_id.cmp(&right.session_id));
     for group in &mut checkpoint.groups {
         group
             .members
@@ -444,4 +828,8 @@ fn missing_changed_entity(entity: &'static str) -> StorageError {
     StorageError::InvalidFormat(format!(
         "changed {entity} is absent from authoritative state"
     ))
+}
+
+fn invalid_format(message: impl Into<String>) -> StorageError {
+    StorageError::InvalidFormat(message.into())
 }
