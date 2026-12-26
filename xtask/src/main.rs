@@ -59,6 +59,8 @@ const REQUIRED_SKILLS: &[&str] = &[
 ];
 
 const CHECK_ARGS: &[&str] = &["check", "--locked", "--workspace", "--all-targets"];
+// Test targets turn on dev-dependency features such as `test-support`; only this run compiles what ships.
+const PRODUCTION_CHECK_ARGS: &[&str] = &["check", "--locked", "--workspace"];
 const CLIPPY_ARGS: &[&str] = &["clippy", "--locked", "--workspace", "--all-targets"];
 const TEST_ARGS: &[&str] = &["test", "--locked", "--workspace", "--all-targets"];
 const DOC_TEST_ARGS: &[&str] = &["test", "--locked", "--workspace", "--doc"];
@@ -816,6 +818,10 @@ fn check() -> Result<(), String> {
     command.args(CHECK_ARGS).current_dir(&root);
     status(&mut command, "cargo check")?;
 
+    let mut command = cargo_command(&root)?;
+    command.args(PRODUCTION_CHECK_ARGS).current_dir(&root);
+    status(&mut command, "cargo check (production features)")?;
+
     clippy()
 }
 
@@ -1064,7 +1070,13 @@ mod tests {
 
     #[test]
     fn verification_argv_keeps_lock_and_cargo_lint_authority() {
-        for args in [CHECK_ARGS, CLIPPY_ARGS, TEST_ARGS, DOC_TEST_ARGS] {
+        for args in [
+            CHECK_ARGS,
+            PRODUCTION_CHECK_ARGS,
+            CLIPPY_ARGS,
+            TEST_ARGS,
+            DOC_TEST_ARGS,
+        ] {
             assert!(args.contains(&"--locked"));
             assert!(!args.contains(&"-D"));
             assert!(!args.contains(&"warnings"));
