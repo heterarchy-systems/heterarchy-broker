@@ -11,9 +11,12 @@ fuzz_target!(|data: &[u8]| {
     let mut checkpoint = BrokerCheckpoint {
         term: Term::INITIAL,
         revision: Revision::new(0),
+        standalone_commit_position: 0,
         namespaces: Vec::new(),
         tasks: Vec::new(),
         groups: Vec::new(),
+        authority_fences: Vec::new(),
+        command_session_owners: Vec::new(),
     };
     let _ = apply_journal_mutation(&mut checkpoint, mutation);
 });
