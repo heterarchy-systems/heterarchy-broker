@@ -505,259 +505,97 @@ fn u64_to_usize(value: u64, field: &'static str) -> Result<usize, ReplicatedComm
 mod tests {
     use super::ReplicatedBrokerCommandV1 as Command;
 
-    fn assert_equivalent<const N: usize>(pairs: [(Command, Command); N]) {
-        for (first, retry) in pairs {
-            assert!(first.same_identified_request(&retry));
-            assert!(retry.same_identified_request(&first));
+    /// Every identified mutation, with its server-chosen fields taken from the arguments.
+    fn mutations(now_ms: u64, capacity: u64) -> [Command; 9] {
+        let id = str::to_owned;
+        [
+            Command::EnsureNamespace {
+                namespace_id: id("ns"),
+                max_namespaces: capacity,
+            },
+            Command::PublishTask {
+                namespace_id: id("ns"),
+                task_id: id("task"),
+                objective: id("objective"),
+                created_at_ms: now_ms,
+                max_namespace_tasks: capacity,
+            },
+            Command::EnsureConsumerGroup {
+                namespace_id: id("ns"),
+                group_id: id("group"),
+                max_namespace_groups: capacity,
+            },
+            Command::JoinConsumerGroup {
+                group_id: id("group"),
+                member_id: id("member"),
+                capabilities: vec![id("cap")],
+                now_ms,
+                max_group_members: capacity,
+            },
+            Command::Heartbeat {
+                group_id: id("group"),
+                member_id: id("member"),
+                expected_generation: 2,
+                now_ms,
+            },
+            Command::LeaveConsumerGroup {
+                group_id: id("group"),
+                member_id: id("member"),
+                expected_generation: 2,
+            },
+            Command::ClaimTask {
+                group_id: id("group"),
+                member_id: id("member"),
+                expected_term: 3,
+                expected_generation: 2,
+                lease_id: id("lease"),
+                now_ms,
+                lease_duration_ms: 500,
+            },
+            Command::RenewTaskLease {
+                task_id: id("task"),
+                group_id: id("group"),
+                member_id: id("member"),
+                expected_term: 3,
+                expected_generation: 2,
+                expected_lease_epoch: 4,
+                lease_id: id("lease"),
+                now_ms,
+                lease_duration_ms: 500,
+            },
+            Command::CompleteTask {
+                task_id: id("task"),
+                group_id: id("group"),
+                member_id: id("member"),
+                expected_term: 3,
+                expected_generation: 2,
+                expected_lease_epoch: 4,
+                lease_id: id("lease"),
+                result: id("done"),
+                completed_at_ms: now_ms,
+            },
+        ]
+    }
+
+    #[test]
+    fn identified_retry_ignores_only_server_chosen_fields() {
+        for (first, retry) in mutations(10, 1).iter().zip(&mutations(99, 999)) {
+            assert!(first.same_identified_request(retry), "{first:?}");
         }
-    }
 
-    #[test]
-    fn identified_retry_ignores_server_capacity_fields() {
-        assert_equivalent([
-            (
-                Command::EnsureNamespace {
-                    namespace_id: "ns".to_owned(),
-                    max_namespaces: 1,
-                },
-                Command::EnsureNamespace {
-                    namespace_id: "ns".to_owned(),
-                    max_namespaces: 999,
-                },
-            ),
-            (
-                Command::PublishTask {
-                    namespace_id: "ns".to_owned(),
-                    task_id: "task".to_owned(),
-                    objective: "objective".to_owned(),
-                    created_at_ms: 10,
-                    max_namespace_tasks: 1,
-                },
-                Command::PublishTask {
-                    namespace_id: "ns".to_owned(),
-                    task_id: "task".to_owned(),
-                    objective: "objective".to_owned(),
-                    created_at_ms: 10,
-                    max_namespace_tasks: 999,
-                },
-            ),
-            (
-                Command::EnsureConsumerGroup {
-                    namespace_id: "ns".to_owned(),
-                    group_id: "group".to_owned(),
-                    max_namespace_groups: 1,
-                },
-                Command::EnsureConsumerGroup {
-                    namespace_id: "ns".to_owned(),
-                    group_id: "group".to_owned(),
-                    max_namespace_groups: 999,
-                },
-            ),
-            (
-                Command::JoinConsumerGroup {
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    capabilities: vec!["cap".to_owned()],
-                    now_ms: 10,
-                    max_group_members: 1,
-                },
-                Command::JoinConsumerGroup {
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    capabilities: vec!["cap".to_owned()],
-                    now_ms: 10,
-                    max_group_members: 999,
-                },
-            ),
-        ]);
-    }
-
-    #[test]
-    fn identified_retry_ignores_server_observed_coordination_timestamps() {
-        assert_equivalent([
-            (
-                Command::PublishTask {
-                    namespace_id: "ns".to_owned(),
-                    task_id: "task".to_owned(),
-                    objective: "objective".to_owned(),
-                    created_at_ms: 10,
-                    max_namespace_tasks: 8,
-                },
-                Command::PublishTask {
-                    namespace_id: "ns".to_owned(),
-                    task_id: "task".to_owned(),
-                    objective: "objective".to_owned(),
-                    created_at_ms: 99,
-                    max_namespace_tasks: 8,
-                },
-            ),
-            (
-                Command::JoinConsumerGroup {
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    capabilities: vec!["cap".to_owned()],
-                    now_ms: 10,
-                    max_group_members: 8,
-                },
-                Command::JoinConsumerGroup {
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    capabilities: vec!["cap".to_owned()],
-                    now_ms: 99,
-                    max_group_members: 8,
-                },
-            ),
-            (
-                Command::Heartbeat {
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    expected_generation: 2,
-                    now_ms: 10,
-                },
-                Command::Heartbeat {
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    expected_generation: 2,
-                    now_ms: 99,
-                },
-            ),
-        ]);
-    }
-
-    #[test]
-    fn identified_retry_ignores_server_observed_task_timestamps() {
-        assert_equivalent([
-            (
+        let mut changed = mutations(99, 999);
+        for command in &mut changed {
+            match command {
+                Command::PublishTask { task_id, .. } => task_id.push('2'),
                 Command::ClaimTask {
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    expected_term: 3,
-                    expected_generation: 2,
-                    lease_id: "lease".to_owned(),
-                    now_ms: 10,
-                    lease_duration_ms: 500,
-                },
-                Command::ClaimTask {
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    expected_term: 3,
-                    expected_generation: 2,
-                    lease_id: "lease".to_owned(),
-                    now_ms: 99,
-                    lease_duration_ms: 500,
-                },
-            ),
-            (
-                Command::RenewTaskLease {
-                    task_id: "task".to_owned(),
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    expected_term: 3,
-                    expected_generation: 2,
-                    expected_lease_epoch: 4,
-                    lease_id: "lease".to_owned(),
-                    now_ms: 10,
-                    lease_duration_ms: 500,
-                },
-                Command::RenewTaskLease {
-                    task_id: "task".to_owned(),
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    expected_term: 3,
-                    expected_generation: 2,
-                    expected_lease_epoch: 4,
-                    lease_id: "lease".to_owned(),
-                    now_ms: 99,
-                    lease_duration_ms: 500,
-                },
-            ),
-            (
-                Command::CompleteTask {
-                    task_id: "task".to_owned(),
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    expected_term: 3,
-                    expected_generation: 2,
-                    expected_lease_epoch: 4,
-                    lease_id: "lease".to_owned(),
-                    result: "done".to_owned(),
-                    completed_at_ms: 10,
-                },
-                Command::CompleteTask {
-                    task_id: "task".to_owned(),
-                    group_id: "group".to_owned(),
-                    member_id: "member".to_owned(),
-                    expected_term: 3,
-                    expected_generation: 2,
-                    expected_lease_epoch: 4,
-                    lease_id: "lease".to_owned(),
-                    result: "done".to_owned(),
-                    completed_at_ms: 99,
-                },
-            ),
-        ]);
-    }
-
-    #[test]
-    fn identified_retry_rejects_changed_client_semantics() {
-        let base = Command::PublishTask {
-            namespace_id: "ns".to_owned(),
-            task_id: "task".to_owned(),
-            objective: "objective".to_owned(),
-            created_at_ms: 10,
-            max_namespace_tasks: 1,
-        };
-        let changed = Command::PublishTask {
-            namespace_id: "ns".to_owned(),
-            task_id: "task-other".to_owned(),
-            objective: "objective".to_owned(),
-            created_at_ms: 99,
-            max_namespace_tasks: 999,
-        };
-        assert!(!base.same_identified_request(&changed));
-
-        let base = Command::ClaimTask {
-            group_id: "group".to_owned(),
-            member_id: "member".to_owned(),
-            expected_term: 3,
-            expected_generation: 2,
-            lease_id: "lease".to_owned(),
-            now_ms: 10,
-            lease_duration_ms: 500,
-        };
-        let changed = Command::ClaimTask {
-            group_id: "group".to_owned(),
-            member_id: "member".to_owned(),
-            expected_term: 3,
-            expected_generation: 2,
-            lease_id: "lease".to_owned(),
-            now_ms: 99,
-            lease_duration_ms: 501,
-        };
-        assert!(!base.same_identified_request(&changed));
-
-        let base = Command::CompleteTask {
-            task_id: "task".to_owned(),
-            group_id: "group".to_owned(),
-            member_id: "member".to_owned(),
-            expected_term: 3,
-            expected_generation: 2,
-            expected_lease_epoch: 4,
-            lease_id: "lease".to_owned(),
-            result: "done".to_owned(),
-            completed_at_ms: 10,
-        };
-        let changed = Command::CompleteTask {
-            task_id: "task".to_owned(),
-            group_id: "group".to_owned(),
-            member_id: "member".to_owned(),
-            expected_term: 3,
-            expected_generation: 2,
-            expected_lease_epoch: 4,
-            lease_id: "lease".to_owned(),
-            result: "different".to_owned(),
-            completed_at_ms: 99,
-        };
-        assert!(!base.same_identified_request(&changed));
+                    lease_duration_ms, ..
+                } => *lease_duration_ms += 1,
+                Command::CompleteTask { result, .. } => result.push('2'),
+                _ => {}
+            }
+        }
+        for index in [1, 6, 8] {
+            assert!(!mutations(10, 1)[index].same_identified_request(&changed[index]));
+        }
     }
 }

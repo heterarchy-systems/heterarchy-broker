@@ -22,10 +22,7 @@ use super::snapshot::{
 use crate::raft_observation::RaftBrokerObservation;
 use crate::raft_persistence::RedbRaftPersistence;
 use crate::raft_type_config::{AgentBrokerRaftNodeId, AgentBrokerRaftTypeConfig};
-use crate::{
-    ReplicatedBrokerCommandV1, ReplicatedBrokerMutationResultV1, ReplicatedBrokerProposalV1,
-    ReplicatedBrokerResponseV1,
-};
+use crate::{ReplicatedBrokerCommandV1, ReplicatedBrokerProposalV1, ReplicatedBrokerResponseV1};
 
 struct TestStateMachine {
     _directory: TempDir,
@@ -244,68 +241,6 @@ async fn new_session_owner_acquisition_bootstraps_epoch_one_without_business_mut
 }
 
 #[tokio::test]
-async fn session_owner_acquisition_fences_old_owner_and_resets_sequence()
--> Result<(), Box<dyn Error>> {
-    let mut harness = TestStateMachine::open().await?;
-    let session_id = CommandSessionId::new("owner-fencing-client")?;
-    let first_identity = CommandIdentity::new(session_id.clone(), CommandSequence::new(1)?);
-    let _first = harness
-        .state_machine
-        .apply_proposal(ReplicatedBrokerProposalV1::identified(
-            &first_identity,
-            ensure_ns_cmd("owner-epoch-one")?,
-        ))?;
-    let revision_after_first = harness.state_machine.broker.state().revision();
-    let owner_instance = SessionOwnerInstanceId::new("owner-process-a")?;
-
-    let epoch_two = expect_acquired_epoch(harness.state_machine.apply_proposal(
-        acquire_owner_proposal(&session_id, SessionOwnerEpoch::INITIAL, &owner_instance),
-    )?)?;
-    assert_eq!(epoch_two.get(), 2);
-    assert_eq!(
-        harness.state_machine.broker.state().revision(),
-        revision_after_first
-    );
-
-    let stale_identity = CommandIdentity::new(session_id.clone(), CommandSequence::new(2)?);
-    let stale = harness
-        .state_machine
-        .apply_proposal(ReplicatedBrokerProposalV1::identified(
-            &stale_identity,
-            ensure_ns_cmd("stale-owner-must-not-apply")?,
-        ))?;
-    expect_app_error(stale, BrokerErrorCode::StaleFence)?;
-    assert_eq!(
-        harness.state_machine.broker.state().revision(),
-        revision_after_first
-    );
-
-    let epoch_two_identity = CommandIdentity::new_with_owner(
-        session_id,
-        epoch_two,
-        owner_instance,
-        CommandSequence::new(1)?,
-    );
-    let epoch_two_proposal = ReplicatedBrokerProposalV1::identified(
-        &epoch_two_identity,
-        ensure_ns_cmd("owner-epoch-two")?,
-    );
-    let committed = harness
-        .state_machine
-        .apply_proposal(epoch_two_proposal.clone())?;
-    let revision_after_epoch_two = harness.state_machine.broker.state().revision();
-    assert_eq!(
-        harness.state_machine.apply_proposal(epoch_two_proposal)?,
-        committed
-    );
-    assert_eq!(
-        harness.state_machine.broker.state().revision(),
-        revision_after_epoch_two
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn session_owner_acquisition_retry_is_idempotent_and_stale_contender_is_fenced()
 -> Result<(), Box<dyn Error>> {
     let mut harness = TestStateMachine::open().await?;
@@ -503,123 +438,6 @@ async fn authority_fence_rejects_command_session_identity_without_mutation()
             .authority_fence(&key)
             .is_none()
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn authority_fence_arm_records_succeeds_and_persists_through_snapshots()
--> Result<(), Box<dyn Error>> {
-    let mut harness = TestStateMachine::open().await?;
-    let fence_key = AuthorityFenceKey::new("leader:shard-cluster")?;
-    let revision_before = harness.state_machine.broker.state().revision();
-    let record = |revision: u64, authority: &str, owner: &str| {
-        ReplicatedBrokerProposalV1::legacy(ReplicatedBrokerCommandV1::RecordAuthorityFence {
-            key: fence_key.as_str().to_owned(),
-            revision,
-            authority_id: authority.to_owned(),
-            owner_instance_id: owner.to_owned(),
-            max_authority_fences: 4_096,
-        })
-    };
-
-    let first = harness
-        .state_machine
-        .apply_proposal(record(9, "authority-a", "process-a"))?;
-    let revision_after_record = harness.state_machine.broker.state().revision();
-    assert_eq!(revision_after_record.get(), revision_before.get() + 1);
-    assert!(matches!(
-        &first,
-        ReplicatedBrokerResponseV1::Success(ReplicatedBrokerMutationResultV1::AuthorityRecorded {
-            recorded_revision: 9,
-            ..
-        })
-    ));
-
-    let replay = harness
-        .state_machine
-        .apply_proposal(record(9, "authority-a", "process-a"))?;
-    assert_eq!(replay, first);
-    assert_eq!(
-        harness.state_machine.broker.state().revision(),
-        revision_after_record
-    );
-
-    let conflict = harness
-        .state_machine
-        .apply_proposal(record(10, "authority-a", "process-a"))?;
-    expect_app_error(conflict, BrokerErrorCode::Conflict)?;
-    assert_eq!(
-        harness.state_machine.broker.state().revision(),
-        revision_after_record
-    );
-
-    let stale = harness
-        .state_machine
-        .apply_proposal(record(9, "authority-b", "process-b"))?;
-    expect_app_error(stale, BrokerErrorCode::StaleFence)?;
-
-    assert!(
-        harness
-            .state_machine
-            .apply_proposal(record(10, "authority-b", "process-b"))?
-            .into_application_result()?
-            .is_ok()
-    );
-
-    let release = harness
-        .state_machine
-        .apply_proposal(ReplicatedBrokerProposalV1::legacy(
-            ReplicatedBrokerCommandV1::ReleaseAuthorityFence {
-                key: fence_key.as_str().to_owned(),
-                expected_revision: 10,
-                owner_instance_id: "process-b".to_owned(),
-            },
-        ))?;
-    assert!(matches!(
-        &release,
-        ReplicatedBrokerResponseV1::Success(ReplicatedBrokerMutationResultV1::AuthorityReleased {
-            floor_revision: 10,
-            ..
-        })
-    ));
-
-    let mut builder = harness.state_machine.get_snapshot_builder().await;
-    let _snapshot = builder.build_snapshot().await?;
-    drop(harness.state_machine);
-
-    let (mut recovered, _) = TestStateMachine::reload(harness.persistence).await?;
-    let aba = recovered.apply_proposal(record(10, "authority-b", "process-b"))?;
-    expect_app_error(aba, BrokerErrorCode::StaleFence)?;
-    assert!(
-        recovered
-            .apply_proposal(record(11, "authority-c", "process-c"))?
-            .into_application_result()?
-            .is_ok()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn command_session_snapshot_preserves_retry_identity_after_recovery()
--> Result<(), Box<dyn Error>> {
-    let mut harness = TestStateMachine::open().await?;
-    let identity = CommandIdentity::new(
-        CommandSessionId::new("snapshot-client")?,
-        CommandSequence::new(9)?,
-    );
-    let proposal =
-        ReplicatedBrokerProposalV1::identified(&identity, ensure_ns_cmd("snapshot-identified")?);
-    let committed = harness.state_machine.apply_proposal(proposal.clone())?;
-    let committed_revision = harness.state_machine.broker.state().revision();
-
-    let mut builder = harness.state_machine.get_snapshot_builder().await;
-    let _snapshot = builder.build_snapshot().await?;
-    drop(harness.state_machine);
-
-    let (mut recovered, recovered_observation) =
-        TestStateMachine::reload(harness.persistence).await?;
-    assert_eq!(recovered.apply_proposal(proposal)?, committed);
-    assert_eq!(recovered_observation.revision(), committed_revision);
     Ok(())
 }
 

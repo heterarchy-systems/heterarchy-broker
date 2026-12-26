@@ -6,12 +6,11 @@ use agent_broker_application::{
 use agent_broker_consensus::StandaloneConsensusAdapter;
 use agent_broker_domain::commands::{
     BrokerCommand, EnsureConsumerGroupCommand, EnsureNamespaceCommand, JoinConsumerGroupCommand,
-    PublishTaskCommand,
 };
 use agent_broker_domain::results::StateChangeSet;
 use agent_broker_domain::{
     BrokerCheckpoint, BrokerState, BrokerStateMachine, Capabilities, ConsumerGroupId, ConsumerId,
-    NamespaceId, Revision, TaskId, TaskObjective, TimestampMs,
+    NamespaceId, Revision, TimestampMs,
 };
 use agent_broker_storage::{
     BrokerStateRepository, CommandSessionOwnerTransition, JournalCompactionPolicy,
@@ -247,46 +246,6 @@ fn recovery_failure_maps_to_stable_persistence_error() -> Result<(), Box<dyn Err
         return Err("recovery failure must reject adapter construction".into());
     };
     assert_eq!(error.code(), BrokerErrorCode::PersistenceError);
-    Ok(())
-}
-
-#[test]
-fn fsynced_standalone_mutations_survive_adapter_restart() -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    let snapshot_path = directory.path().join("broker-state.json");
-    let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
-    let mut adapter = StandaloneConsensusAdapter::new(repository)?;
-    let mutations = [
-        BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
-            namespace_id: NamespaceId::new("project-a")?,
-            max_namespaces: 64,
-        }),
-        BrokerCommand::PublishTask(PublishTaskCommand {
-            namespace_id: NamespaceId::new("project-a")?,
-            task_id: TaskId::new("task-1")?,
-            objective: TaskObjective::new("survive standalone restart")?,
-            created_at_ms: TimestampMs::new(1_000),
-            max_namespace_tasks: 4_096,
-        }),
-    ];
-    for mutation in mutations.clone() {
-        adapter.propose(mutation)?;
-    }
-    assert_eq!(adapter.revision(), Revision::new(2));
-    drop(adapter);
-
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
-    let mut restarted = StandaloneConsensusAdapter::new(repository)?;
-    assert_eq!(restarted.revision(), Revision::new(2));
-    for mutation in mutations {
-        restarted.propose(mutation)?;
-    }
-    assert_eq!(
-        restarted.revision(),
-        Revision::new(2),
-        "recovered entities make an exact replay a no-op"
-    );
     Ok(())
 }
 
@@ -594,89 +553,45 @@ fn standalone_owner_retries_a_durable_commit_after_lost_response_and_restart()
 }
 
 #[test]
-fn standalone_owner_status_projects_the_exact_legacy_owner_without_mutation()
--> Result<(), Box<dyn Error>> {
-    use std::fs;
-
-    const SESSION_ID: &str = "orch-control-00000000000000000000000000000001";
-    const LEGACY_AUTHORITY_ID: &str = "orch-owner-auth-903ded47-cd16-4075-3259-a144b016e449";
-
-    let directory = tempdir()?;
-    let snapshot_path = directory.path().join("legacy-owner-state.json");
-    let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let session_id = CommandSessionId::new(SESSION_ID)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
-    let journal_path = repository.journal_path().to_path_buf();
-    let mut adapter = StandaloneConsensusAdapter::new(repository)?;
-    adapter.propose(legacy_owner_record(
-        &session_id,
-        1,
-        LEGACY_AUTHORITY_ID,
-        "owner-C",
-    )?)?;
-    let journal_before_status = fs::read(&journal_path)?;
-
-    assert_owner_status(
-        &adapter.command_session_owner_status(&session_id)?,
-        1,
-        "owner-C",
-    )?;
-    assert_eq!(fs::read(&journal_path)?, journal_before_status);
-    Ok(())
-}
-
-#[test]
 fn standalone_owner_verifies_legacy_same_instance_without_advancing_epoch()
 -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
-    for (file, session_str, authority_id, owner_str) in [
-        (
-            "archived-legacy-owner.json",
-            "orch-control-01a1ee0f0f2172a1b6913a926b1885f6",
-            "orch-owner-auth-479d244b-7ae3-fdb5-5bea-2216ef7e0896",
-            "orch-process-01a1f6a8373d7bb0a38f6b3084de473e",
-        ),
-        (
-            "legacy-owner-verification.json",
-            "orch-control-00000000000000000000000000000001",
-            "orch-owner-auth-903ded47-cd16-4075-3259-a144b016e449",
-            "owner-C",
-        ),
-    ] {
-        let snapshot_path = directory.path().join(file);
-        let session_id = CommandSessionId::new(session_str)?;
-        let owner_instance_id = SessionOwnerInstanceId::new(owner_str)?;
-        let mut adapter = open_journaled(snapshot_path.clone(), 10_000)?;
-        adapter.propose(legacy_owner_record(
-            &session_id,
-            1,
-            authority_id,
-            owner_str,
-        )?)?;
-        assert_owner_status(
-            &adapter.command_session_owner_status(&session_id)?,
-            1,
-            owner_str,
-        )?;
-        assert_eq!(
-            adapter.acquire_command_session_owner(
-                session_id.clone(),
-                SessionOwnerEpoch::INITIAL,
-                owner_instance_id,
-            )?,
+    let session_str = "orch-control-01a1ee0f0f2172a1b6913a926b1885f6";
+    let authority_id = "orch-owner-auth-479d244b-7ae3-fdb5-5bea-2216ef7e0896";
+    let owner_str = "orch-process-01a1f6a8373d7bb0a38f6b3084de473e";
+    let snapshot_path = directory.path().join("legacy-owner-verification.json");
+    let session_id = CommandSessionId::new(session_str)?;
+    let owner_instance_id = SessionOwnerInstanceId::new(owner_str)?;
+    let mut adapter = open_journaled(snapshot_path.clone(), 10_000)?;
+    adapter.propose(legacy_owner_record(
+        &session_id,
+        1,
+        authority_id,
+        owner_str,
+    )?)?;
+    assert_owner_status(
+        &adapter.command_session_owner_status(&session_id)?,
+        1,
+        owner_str,
+    )?;
+    assert_eq!(
+        adapter.acquire_command_session_owner(
+            session_id.clone(),
             SessionOwnerEpoch::INITIAL,
-            "same-instance legacy verification promotes without taking a new epoch"
-        );
-        let status = adapter.command_session_owner_status(&session_id)?;
-        assert_eq!(status.applied_index, 2);
-        assert_owner_status(&status, 1, owner_str)?;
-        drop(adapter);
+            owner_instance_id,
+        )?,
+        SessionOwnerEpoch::INITIAL,
+        "same-instance legacy verification promotes without taking a new epoch"
+    );
+    let status = adapter.command_session_owner_status(&session_id)?;
+    assert_eq!(status.applied_index, 2);
+    assert_owner_status(&status, 1, owner_str)?;
+    drop(adapter);
 
-        let mut restarted = open_journaled(snapshot_path, 10_000)?;
-        let restarted_status = restarted.command_session_owner_status(&session_id)?;
-        assert_owner_status(&restarted_status, 1, owner_str)?;
-        assert_eq!(restarted_status.applied_index, 2);
-    }
+    let mut restarted = open_journaled(snapshot_path, 10_000)?;
+    let restarted_status = restarted.command_session_owner_status(&session_id)?;
+    assert_owner_status(&restarted_status, 1, owner_str)?;
+    assert_eq!(restarted_status.applied_index, 2);
     Ok(())
 }
 

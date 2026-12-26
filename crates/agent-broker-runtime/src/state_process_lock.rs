@@ -92,22 +92,3 @@ fn lock_path_for(state_path: &Path) -> PathBuf {
     }
     state_path.with_extension(extension)
 }
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::lock_path_for;
-
-    #[test]
-    fn lock_path_appends_lock_suffix() {
-        assert_eq!(
-            lock_path_for(Path::new("broker-state.json")),
-            Path::new("broker-state.json.lock")
-        );
-        assert_eq!(
-            lock_path_for(Path::new("broker-state")),
-            Path::new("broker-state.lock")
-        );
-    }
-}

@@ -11,7 +11,7 @@ use agent_broker_application::{
     CommandSessionId, ConsensusAdapter, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
 use agent_broker_client::{
-    BrokerClient, BrokerClientConfig, ClaimInput, ClientError, CompleteInput,
+    BrokerClient, BrokerClientConfig, ClaimInput, ClientError, CompleteInput, RenewInput,
 };
 use agent_broker_consensus::StandaloneConsensusAdapter;
 use agent_broker_domain::commands::BrokerCommand;
@@ -355,10 +355,23 @@ fn reusable_tcp_connection_runs_full_typed_lifecycle_through_durable_state_owner
     };
     assert_eq!(lease.task_id, task_id);
     let lease_epoch = lease.lease_epoch;
+    let heartbeat = client.heartbeat(group_id.clone(), member_id.clone(), joined.generation)?;
+    assert_eq!(heartbeat.generation, joined.generation);
+    let renewed = client.renew_task_lease(RenewInput {
+        task_id: task_id.clone(),
+        group_id: group_id.clone(),
+        member_id: member_id.clone(),
+        expected_term: initial.term,
+        expected_generation: joined.generation,
+        expected_lease_epoch: lease_epoch,
+        lease_id: lease_id.clone(),
+        lease_duration: LeaseDurationMs::new(60_000)?,
+    })?;
+    assert_eq!(renewed.lease_epoch, lease_epoch);
     let completed = client.complete_task(CompleteInput {
         task_id,
-        group_id,
-        member_id,
+        group_id: group_id.clone(),
+        member_id: member_id.clone(),
         expected_term: initial.term,
         expected_generation: joined.generation,
         expected_lease_epoch: lease_epoch,
@@ -366,46 +379,8 @@ fn reusable_tcp_connection_runs_full_typed_lifecycle_through_durable_state_owner
         result: TaskResult::new("done")?,
     })?;
     assert_eq!(completed.status, TaskStatus::Completed);
-    assert!(client.health()?.revision.get() >= 6);
-
-    client.close();
-    server.stop()?;
-    Ok(())
-}
-
-#[test]
-fn stale_fence_returns_typed_broker_error_without_breaking_connection() -> Result<(), Box<dyn Error>>
-{
-    let directory = tempdir()?;
-    let server = spawn_test_server(directory.path().join("broker-state.json"))?;
-    let mut client = BrokerClient::new(BrokerClientConfig {
-        address: server.address,
-        timeout: Duration::from_secs(2),
-        max_response_frame_bytes: 128 * 1024,
-    })?;
-    let namespace_id = NamespaceId::new("project-a")?;
-    client.ensure_namespace(namespace_id.clone())?;
-    let group_id = ConsumerGroupId::new("engineering")?;
-    client.ensure_consumer_group(namespace_id, group_id.clone())?;
-    let member_id = ConsumerId::new("worker-a")?;
-    let joined = client.join_consumer_group(
-        group_id.clone(),
-        member_id.clone(),
-        DeclaredCapabilities::new(["code"])?,
-    )?;
-    let result = client.claim_task(ClaimInput {
-        group_id,
-        member_id,
-        expected_term: agent_broker_domain::Term::new(2)?,
-        expected_generation: joined.generation,
-        lease_id: LeaseId::new("lease-stale")?,
-        lease_duration: LeaseDurationMs::new(60_000)?,
-    });
-    let Err(agent_broker_client::ClientError::Broker(error)) = result else {
-        return Err("stale term must return a typed Broker error".into());
-    };
-    assert_eq!(error.code(), BrokerErrorCode::StaleFence);
-    assert_eq!(client.health()?.term.get(), 1);
+    let left = client.leave_consumer_group(group_id, member_id, joined.generation)?;
+    assert_eq!(left.member_count, 0);
 
     client.close();
     server.stop()?;

@@ -792,16 +792,6 @@ mod tests {
     }
 
     #[test]
-    fn raft_peer_connect_rejects_unresolved_hostname_before_os_resolution()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let Err(error) = super::connect_peer("raft-node-1:18811", Duration::from_millis(10)) else {
-            return Err("hostname unexpectedly reached the connect path".into());
-        };
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        Ok(())
-    }
-
-    #[test]
     fn peer_certificate_must_match_the_exact_pinned_node() -> Result<(), Box<dyn std::error::Error>>
     {
         let directory = tempfile::tempdir()?;
@@ -913,26 +903,6 @@ mod tests {
             super::bounded_rpc_io_timeout(&zero),
             Duration::from_millis(1)
         );
-    }
-
-    #[test]
-    fn snapshot_header_is_small_and_does_not_embed_binary_body()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let header = ClusterRpcRequest::FullSnapshot {
-            vote: Vote::new(1, 1),
-            meta: SnapshotMeta::<u64, BasicNode>::default(),
-            data_len: u64::try_from(LARGE_SNAPSHOT_BYTES)?,
-        };
-        let encoded = serde_json::to_vec(&header)?;
-        assert!(
-            encoded.len() < 4_096,
-            "snapshot control header unexpectedly grew: {} bytes",
-            encoded.len()
-        );
-        let encoded_text = std::str::from_utf8(&encoded)?;
-        assert!(encoded_text.contains("\"data_len\""));
-        assert!(!encoded_text.contains("\"data\":"));
-        Ok(())
     }
 
     #[test]

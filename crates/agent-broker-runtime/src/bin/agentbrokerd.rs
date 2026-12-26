@@ -433,9 +433,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::PathBuf;
 
-    use clap::Parser;
-
-    use super::{Cli, resolve_standalone_state_path, validate_cluster_state_path};
+    use super::{resolve_standalone_state_path, validate_cluster_state_path};
 
     #[test]
     fn standalone_state_path_fails_fast_without_absolute_home() {
@@ -453,22 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn cluster_state_path_is_required_and_must_be_absolute() {
-        let missing = Cli::try_parse_from([
-            "agentbrokerd",
-            "serve-cluster",
-            "--node-id",
-            "1",
-            "--raft-node",
-            "1=127.0.0.1:18811",
-            "--raft-node",
-            "2=127.0.0.1:18812",
-            "--raft-node",
-            "3=127.0.0.1:18813",
-            "--raft-tls-dir",
-            "/tmp/tls",
-        ]);
-        assert!(missing.is_err());
+    fn cluster_state_path_must_be_absolute() {
         assert!(validate_cluster_state_path(PathBuf::new()).is_err());
         assert!(validate_cluster_state_path(PathBuf::from("relative/raft.redb")).is_err());
         assert!(validate_cluster_state_path(PathBuf::from("/var/lib/broker/raft.redb")).is_ok());

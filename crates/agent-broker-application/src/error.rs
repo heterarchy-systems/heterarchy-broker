@@ -206,6 +206,7 @@ mod tests {
             max: 1,
         });
         assert_eq!(capacity.code(), BrokerErrorCode::CapacityExceeded);
+        assert_eq!(capacity.code().as_str(), "CAPACITY_EXCEEDED");
 
         let stale_group = BrokerError::from(StateMachineError::ConsumerGroupTransition(
             ConsumerGroupError::StaleGeneration {

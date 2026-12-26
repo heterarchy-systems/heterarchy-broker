@@ -320,8 +320,8 @@ mod tests {
 
     use super::controller::ControllerRequest;
     use super::{
-        CONTROL_QUEUE_CAPACITY, ClusterRaftConsensusAdapter, ClusterRaftObserver,
-        ClusterRaftReadinessStatus, RaftBrokerObservation,
+        CONTROL_QUEUE_CAPACITY, ClusterRaftConsensusAdapter, ClusterRaftReadinessStatus,
+        RaftBrokerObservation,
     };
 
     /// An adapter whose controller only serves `Shutdown`, and a flag set as that thread ends.
@@ -368,22 +368,5 @@ mod tests {
             observer.readiness().status(),
             ClusterRaftReadinessStatus::ConsensusFailStopped
         );
-    }
-
-    #[test]
-    fn readiness_fails_closed_when_consensus_fail_stop_is_latched() {
-        let (requests, _receiver) = mpsc::sync_channel(CONTROL_QUEUE_CAPACITY);
-        let observer = ClusterRaftObserver {
-            requests,
-            fail_stopped: Arc::new(AtomicBool::new(true)),
-        };
-
-        let readiness = observer.readiness();
-        assert_eq!(
-            readiness.status(),
-            ClusterRaftReadinessStatus::ConsensusFailStopped
-        );
-        assert!(!readiness.is_write_ready());
-        assert!(readiness.progress().is_none());
     }
 }

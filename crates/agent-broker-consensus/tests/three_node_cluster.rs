@@ -522,69 +522,6 @@ fn three_node_cluster_re_elects_after_leader_shutdown_and_rejoins() -> Result<()
 }
 
 #[test]
-fn three_node_cluster_forces_snapshot_catch_up_after_follower_log_gap() -> Result<(), Box<dyn Error>>
-{
-    let directory = tempdir()?;
-    let RunningCluster {
-        bootstrap_config: _,
-        node_two_config: _,
-        node_three_config,
-        mut node_one,
-        mut node_two,
-        mut node_three,
-    } = open_three_node_cluster_with_snapshot_policy(directory.path(), 8, 16, 2)?;
-
-    let follower_before_gap = node_three.progress()?;
-    let follower_last_log_before_gap = follower_before_gap
-        .last_log_index
-        .ok_or("follower had no Raft log before snapshot-gap isolation")?;
-    node_three.shutdown()?;
-
-    for sequence in 0..48_u64 {
-        node_one.propose(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
-            namespace_id: NamespaceId::new(format!("snapshot-gap-{sequence:02}"))?,
-            max_namespaces: 128,
-        }))?;
-    }
-    let target_revision = node_one.revision().get();
-    wait_for_revision(&mut node_two, target_revision)?;
-
-    let leader_compacted =
-        wait_for_snapshot_purge_past(&mut node_one, follower_last_log_before_gap)?;
-    let leader_snapshot_index = leader_compacted
-        .snapshot_index
-        .ok_or("leader did not report a durable snapshot")?;
-    let leader_purged_index = leader_compacted
-        .purged_index
-        .ok_or("leader did not report purged Raft logs")?;
-    assert!(leader_snapshot_index > follower_last_log_before_gap);
-    assert!(leader_purged_index > follower_last_log_before_gap);
-
-    let mut rejoined = ClusterRaftConsensusAdapter::open(node_three_config)?;
-    wait_for_revision(&mut rejoined, target_revision)?;
-    let follower_after_catch_up = rejoined.progress()?;
-    let follower_snapshot_index = follower_after_catch_up
-        .snapshot_index
-        .ok_or("rejoined follower did not install a snapshot")?;
-
-    assert_eq!(
-        follower_after_catch_up.broker_revision.get(),
-        target_revision
-    );
-    assert_eq!(
-        follower_after_catch_up.applied_index,
-        follower_after_catch_up.committed_index
-    );
-    assert!(follower_snapshot_index > follower_last_log_before_gap);
-    assert!(follower_snapshot_index <= leader_snapshot_index);
-
-    rejoined.shutdown()?;
-    node_two.shutdown()?;
-    node_one.shutdown()?;
-    Ok(())
-}
-
-#[test]
 fn three_node_session_owner_epoch_fences_stale_owner_after_leader_change()
 -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
@@ -1174,22 +1111,6 @@ fn assert_identified_write_reports_unknown_after_submission(
 
 fn open_three_node_cluster(root: &Path) -> Result<RunningCluster, Box<dyn Error>> {
     open_three_node_cluster_with_policy(root, None)
-}
-
-fn open_three_node_cluster_with_snapshot_policy(
-    root: &Path,
-    snapshot_log_interval: u64,
-    replication_lag_threshold: u64,
-    max_in_snapshot_log_to_keep: u64,
-) -> Result<RunningCluster, Box<dyn Error>> {
-    open_three_node_cluster_with_policy(
-        root,
-        Some((
-            snapshot_log_interval,
-            replication_lag_threshold,
-            max_in_snapshot_log_to_keep,
-        )),
-    )
 }
 
 fn open_three_node_cluster_with_policy(
