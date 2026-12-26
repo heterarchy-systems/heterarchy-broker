@@ -379,8 +379,9 @@ fn command_session_owner_transition_from_wire(
 
 /// Apply one decoded journal record transactionally to a logical checkpoint.
 ///
-/// Stale pre-compaction records at or below the snapshot revision are ignored. A forward revision gap, backward term, local entity revision rollback, or invalid
-/// resulting checkpoint fails closed without mutating the caller's checkpoint.
+/// Stale pre-compaction records at or below the snapshot revision are ignored. A forward revision
+/// gap, backward term, local entity revision rollback, or invalid resulting checkpoint fails closed
+/// without mutating the caller's checkpoint.
 ///
 /// # Errors
 ///
@@ -530,10 +531,7 @@ fn apply_command_session_owner_transition(
     )?;
     validate_owner_transition_shape(checkpoint, current, &transition)?;
 
-    let mut domain_checkpoint = checkpoint.clone();
-    domain_checkpoint.command_session_owners.clear();
-    domain_checkpoint.standalone_commit_position = next_commit_position;
-    BrokerStateMachine::from_checkpoint(domain_checkpoint)?;
+    // Owner transitions touch no domain entity, so the already validated domain state is not rebuilt.
     if let Some(index) = current_index {
         checkpoint.command_session_owners[index] = transition.next_owner;
     } else {

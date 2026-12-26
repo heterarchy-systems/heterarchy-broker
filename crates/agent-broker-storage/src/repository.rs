@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 
 use agent_broker_domain::results::StateChangeSet;
 use agent_broker_domain::{
-    BrokerCheckpoint, BrokerState, CommandSessionOwnerCheckpoint, Revision, Term,
+    AuthorityFenceCheckpoint, AuthorityFenceKey, BrokerCheckpoint, BrokerState,
+    CommandSessionOwnerCheckpoint, Revision, Term,
 };
+use serde::de::IgnoredAny;
 
 use crate::filesystem_durability::{
     append_synced, fsync_compatible, truncate_synced, write_snapshot_atomic,
@@ -16,7 +18,7 @@ use crate::journal_v1::{
     CommandSessionOwnerTransition, JournalRecord, OwnerTransitionJournalRecord,
     encode_command_session_owner_transition, encode_journal_mutation,
 };
-use crate::snapshot_v1::invalid_format;
+use crate::snapshot_v1::{invalid_format, invalid_value};
 use crate::{
     RepositoryError, apply_journal_mutation, decode_journal_mutation, decode_snapshot,
     encode_snapshot,
@@ -240,14 +242,20 @@ impl JournaledBrokerStateRepository {
                     invalid_format("journal contains a torn record before its tail").into(),
                 );
             }
-            if serde_json::from_slice::<serde_json::Value>(&line).is_err() {
-                if is_final {
-                    truncate_torn_tail(&journal, offset)?;
-                    return Ok(applied_records);
+            let mutation = match decode_journal_mutation(&line) {
+                Ok(mutation) => mutation,
+                // Only a record that is not JSON at all can be a torn tail.
+                Err(_) if serde_json::from_slice::<IgnoredAny>(&line).is_err() => {
+                    if is_final {
+                        truncate_torn_tail(&journal, offset)?;
+                        return Ok(applied_records);
+                    }
+                    return Err(
+                        invalid_format("journal contains invalid JSON before its tail").into(),
+                    );
                 }
-                return Err(invalid_format("journal contains invalid JSON before its tail").into());
-            }
-            let mutation = decode_journal_mutation(&line)?;
+                Err(error) => return Err(error.into()),
+            };
             if apply_journal_mutation(checkpoint, mutation)? {
                 applied_records = applied_records
                     .checked_add(1)
@@ -320,11 +328,24 @@ impl BrokerStateRepository for JournaledBrokerStateRepository {
         state: &BrokerState,
         transition: &CommandSessionOwnerTransition,
     ) -> Result<(), RepositoryError> {
-        let mut candidate = state.checkpoint();
-        candidate
-            .command_session_owners
-            .clone_from(&self.command_session_owners);
-        candidate.standalone_commit_position = self.commit_position;
+        let session_id = transition.next_owner.session_id.as_str();
+        let key = AuthorityFenceKey::new(session_id).map_err(invalid_value("session owner key"))?;
+        // An owner transition is checked only against the owners and this session's generic fence.
+        let mut candidate = BrokerCheckpoint {
+            term: state.term(),
+            revision: state.revision(),
+            standalone_commit_position: self.commit_position,
+            authority_fences: state
+                .authority_fence(&key)
+                .map(|fence| AuthorityFenceCheckpoint {
+                    key: key.clone(),
+                    fence: fence.clone(),
+                })
+                .into_iter()
+                .collect(),
+            command_session_owners: self.command_session_owners.clone(),
+            ..empty_checkpoint()
+        };
         let next_commit_position = self.next_commit_position()?;
         let record = JournalRecord::CommandSessionOwner(OwnerTransitionJournalRecord {
             term: state.term(),

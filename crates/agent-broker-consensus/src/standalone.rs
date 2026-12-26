@@ -116,10 +116,8 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
         self.ensure_available()?;
 
         if let Some(key) = generic_authority_key(&command)
-            && self
-                .command_session_owners
-                .keys()
-                .any(|session_id| session_id.as_str() == key)
+            && let Ok(session_id) = CommandSessionId::new(key)
+            && self.command_session_owners.contains_key(&session_id)
         {
             return Err(BrokerError::new(
                 BrokerErrorCode::StaleFence,
