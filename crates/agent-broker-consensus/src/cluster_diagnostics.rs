@@ -34,8 +34,13 @@ impl Record {
     }
 }
 
+enum SinkState {
+    Active(SyncSender<Record>),
+    Disabled { reason: &'static str },
+}
+
 struct Output {
-    sender: Option<SyncSender<Record>>,
+    sink: SinkState,
     dropped: Arc<AtomicU64>,
 }
 
@@ -55,20 +60,33 @@ impl Output {
                     writeln!(stderr, "{record}")
                 });
             });
-        Self {
-            sender: worker.ok().map(|_process_lifetime_worker| sender),
-            dropped,
-        }
+        let sink = match worker {
+            Ok(_process_lifetime_worker) => SinkState::Active(sender),
+            Err(error) => {
+                let sink = SinkState::Disabled {
+                    reason: "thread_spawn_failed",
+                };
+                if let SinkState::Disabled { reason } = &sink {
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(
+                        stderr,
+                        "agentbrokerd: cluster diagnostics disabled ({reason}): {error}"
+                    );
+                }
+                sink
+            }
+        };
+        Self { sink, dropped }
     }
 
     fn push(&self, record: Record) -> bool {
-        if let Some(sender) = &self.sender
-            && sender.try_send(record).is_ok()
-        {
-            return true;
+        match &self.sink {
+            SinkState::Active(sender) if sender.try_send(record).is_ok() => true,
+            SinkState::Active(_) | SinkState::Disabled { .. } => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
         }
-        self.dropped.fetch_add(1, Ordering::Relaxed);
-        false
     }
 }
 
@@ -199,18 +217,19 @@ impl Diagnostics {
         readiness: &ClusterRaftReadiness,
         output: &mut impl FnMut(Record) -> bool,
     ) {
-        if let Some(progress) = &readiness.progress {
+        if let Some(progress) = readiness.progress() {
             self.progress(progress, output);
         }
-        if self.last_readiness == Some(readiness.status) {
+        let status = readiness.status();
+        if self.last_readiness == Some(status) {
             return;
         }
         if self.emit(
             "broker_consensus_readiness_changed",
-            json!({"status": readiness.status.as_str()}),
+            json!({"status": status.as_str()}),
             output,
         ) {
-            self.last_readiness = Some(readiness.status);
+            self.last_readiness = Some(status);
         }
     }
 
@@ -275,10 +294,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut diagnostics = Diagnostics::new(1);
         let mut records = Vec::new();
-        let mut observation = ClusterRaftReadiness {
-            status: ClusterRaftReadinessStatus::Ready,
-            progress: Some(progress()?),
-        };
+        let mut current_progress = progress()?;
+        let observation = ClusterRaftReadiness::Ready(current_progress.clone());
         let mut capture = |record: Record| {
             records.push(record.value(0));
             true
@@ -287,18 +304,15 @@ mod tests {
         for _ in 0..100 {
             diagnostics.readiness(&observation, &mut capture);
         }
-        if let Some(progress) = &mut observation.progress {
-            progress.committed_index = Some(5);
-            progress.applied_index = Some(5);
-        }
+        current_progress.committed_index = Some(5);
+        current_progress.applied_index = Some(5);
+        let observation = ClusterRaftReadiness::Ready(current_progress.clone());
         diagnostics.readiness(&observation, &mut capture);
-        observation.status = ClusterRaftReadinessStatus::QuorumUnavailable;
+        let observation = ClusterRaftReadiness::QuorumUnavailable(current_progress.clone());
         diagnostics.readiness(&observation, &mut capture);
-        if let Some(progress) = &mut observation.progress {
-            progress.raft_term = 3;
-            progress.current_leader = Some(2);
-        }
-        observation.status = ClusterRaftReadinessStatus::Follower;
+        current_progress.raft_term = 3;
+        current_progress.current_leader = Some(2);
+        let observation = ClusterRaftReadiness::Follower(current_progress);
         diagnostics.readiness(&observation, &mut capture);
         assert_eq!(records.len(), 5);
         assert_eq!(records[2]["fields"]["status"], "quorum_unavailable");
@@ -314,7 +328,7 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(1);
         let dropped = Arc::new(AtomicU64::new(0));
         let output = Output {
-            sender: Some(sender),
+            sink: SinkState::Active(sender),
             dropped: Arc::clone(&dropped),
         };
         let mut diagnostics = Diagnostics::new(1);

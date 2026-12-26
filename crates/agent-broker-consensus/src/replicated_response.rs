@@ -3,7 +3,7 @@ use std::fmt;
 
 use agent_broker_application::{BrokerError, BrokerErrorCode, BrokerErrorDisposition};
 use agent_broker_domain::results::{
-    AuthorityRecordedResult, AuthorityReleasedResult, BrokerMutationResult,
+    AuthorityRecordedResult, AuthorityReleasedResult, BrokerMutationResult, ClaimedTaskLease,
     CompletedTasksPrunedResult, ConsumerGroupResult, HeartbeatResult, MutationMetadata,
     NamespaceResult, StaleMembersReapedResult, TaskClaimResult, TaskCompletedResult,
     TaskLeaseRenewedResult, TaskPublishedResult, TermAdvancedResult,
@@ -201,9 +201,95 @@ impl From<ReplicatedBrokerErrorCodeV1> for BrokerErrorCode {
     }
 }
 
+/// Complete replicated lease payload for a successful `TaskClaim` response.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ReplicatedClaimedTaskLeaseV1 {
+    pub task_id: String,
+    pub objective: String,
+    pub task_revision: u64,
+    pub lease_id: String,
+    pub lease_epoch: u64,
+    pub lease_expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    try_from = "ReplicatedBrokerMutationResultWireV1",
+    into = "ReplicatedBrokerMutationResultWireV1"
+)]
+pub enum ReplicatedBrokerMutationResultV1 {
+    Namespace {
+        metadata: ReplicatedMutationMetadataV1,
+        namespace_id: String,
+        namespace_revision: u64,
+    },
+    TaskPublished {
+        metadata: ReplicatedMutationMetadataV1,
+        task_id: String,
+        task_revision: u64,
+        status: ReplicatedTaskStatusV1,
+    },
+    ConsumerGroup {
+        metadata: ReplicatedMutationMetadataV1,
+        group_id: String,
+        generation: u64,
+        group_revision: u64,
+        member_count: u64,
+    },
+    Heartbeat {
+        metadata: ReplicatedMutationMetadataV1,
+        group_id: String,
+        member_id: String,
+        generation: u64,
+        member_revision: u64,
+    },
+    StaleMembersReaped {
+        metadata: ReplicatedMutationMetadataV1,
+        reaped_count: u64,
+        affected_group_count: u64,
+    },
+    TaskClaim {
+        metadata: ReplicatedMutationMetadataV1,
+        claimed: Option<ReplicatedClaimedTaskLeaseV1>,
+        generation: u64,
+    },
+    TaskLeaseRenewed {
+        metadata: ReplicatedMutationMetadataV1,
+        task_id: String,
+        task_revision: u64,
+        lease_id: String,
+        lease_epoch: u64,
+        lease_expires_at_ms: u64,
+        generation: u64,
+    },
+    TaskCompleted {
+        metadata: ReplicatedMutationMetadataV1,
+        task_id: String,
+        task_revision: u64,
+        status: ReplicatedTaskStatusV1,
+    },
+    CompletedTasksPruned {
+        metadata: ReplicatedMutationMetadataV1,
+        pruned_count: u64,
+    },
+    TermAdvanced {
+        metadata: ReplicatedMutationMetadataV1,
+    },
+    AuthorityRecorded {
+        metadata: ReplicatedMutationMetadataV1,
+        key: String,
+        recorded_revision: u64,
+    },
+    AuthorityReleased {
+        metadata: ReplicatedMutationMetadataV1,
+        key: String,
+        floor_revision: u64,
+    },
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result_type", rename_all = "snake_case")]
-pub enum ReplicatedBrokerMutationResultV1 {
+enum ReplicatedBrokerMutationResultWireV1 {
     Namespace {
         metadata: ReplicatedMutationMetadataV1,
         namespace_id: String,
@@ -276,6 +362,377 @@ pub enum ReplicatedBrokerMutationResultV1 {
         key: String,
         floor_revision: u64,
     },
+}
+
+impl From<ReplicatedBrokerMutationResultV1> for ReplicatedBrokerMutationResultWireV1 {
+    fn from(value: ReplicatedBrokerMutationResultV1) -> Self {
+        match value {
+            value @ (ReplicatedBrokerMutationResultV1::Namespace { .. }
+            | ReplicatedBrokerMutationResultV1::TaskPublished { .. }
+            | ReplicatedBrokerMutationResultV1::ConsumerGroup { .. }
+            | ReplicatedBrokerMutationResultV1::Heartbeat { .. }
+            | ReplicatedBrokerMutationResultV1::StaleMembersReaped { .. }) => {
+                coordination_to_wire(value)
+            }
+            ReplicatedBrokerMutationResultV1::TaskClaim {
+                metadata,
+                claimed,
+                generation,
+            } => task_claim_to_wire(metadata, claimed, generation),
+            ReplicatedBrokerMutationResultV1::TaskLeaseRenewed {
+                metadata,
+                task_id,
+                task_revision,
+                lease_id,
+                lease_epoch,
+                lease_expires_at_ms,
+                generation,
+            } => Self::TaskLeaseRenewed {
+                metadata,
+                task_id,
+                task_revision,
+                lease_id,
+                lease_epoch,
+                lease_expires_at_ms,
+                generation,
+            },
+            ReplicatedBrokerMutationResultV1::TaskCompleted {
+                metadata,
+                task_id,
+                task_revision,
+                status,
+            } => Self::TaskCompleted {
+                metadata,
+                task_id,
+                task_revision,
+                status,
+            },
+            ReplicatedBrokerMutationResultV1::CompletedTasksPruned {
+                metadata,
+                pruned_count,
+            } => Self::CompletedTasksPruned {
+                metadata,
+                pruned_count,
+            },
+            ReplicatedBrokerMutationResultV1::TermAdvanced { metadata } => {
+                Self::TermAdvanced { metadata }
+            }
+            ReplicatedBrokerMutationResultV1::AuthorityRecorded {
+                metadata,
+                key,
+                recorded_revision,
+            } => Self::AuthorityRecorded {
+                metadata,
+                key,
+                recorded_revision,
+            },
+            ReplicatedBrokerMutationResultV1::AuthorityReleased {
+                metadata,
+                key,
+                floor_revision,
+            } => Self::AuthorityReleased {
+                metadata,
+                key,
+                floor_revision,
+            },
+        }
+    }
+}
+
+fn coordination_to_wire(
+    value: ReplicatedBrokerMutationResultV1,
+) -> ReplicatedBrokerMutationResultWireV1 {
+    match value {
+        ReplicatedBrokerMutationResultV1::Namespace {
+            metadata,
+            namespace_id,
+            namespace_revision,
+        } => ReplicatedBrokerMutationResultWireV1::Namespace {
+            metadata,
+            namespace_id,
+            namespace_revision,
+        },
+        ReplicatedBrokerMutationResultV1::TaskPublished {
+            metadata,
+            task_id,
+            task_revision,
+            status,
+        } => ReplicatedBrokerMutationResultWireV1::TaskPublished {
+            metadata,
+            task_id,
+            task_revision,
+            status,
+        },
+        ReplicatedBrokerMutationResultV1::ConsumerGroup {
+            metadata,
+            group_id,
+            generation,
+            group_revision,
+            member_count,
+        } => ReplicatedBrokerMutationResultWireV1::ConsumerGroup {
+            metadata,
+            group_id,
+            generation,
+            group_revision,
+            member_count,
+        },
+        ReplicatedBrokerMutationResultV1::Heartbeat {
+            metadata,
+            group_id,
+            member_id,
+            generation,
+            member_revision,
+        } => ReplicatedBrokerMutationResultWireV1::Heartbeat {
+            metadata,
+            group_id,
+            member_id,
+            generation,
+            member_revision,
+        },
+        ReplicatedBrokerMutationResultV1::StaleMembersReaped {
+            metadata,
+            reaped_count,
+            affected_group_count,
+        } => ReplicatedBrokerMutationResultWireV1::StaleMembersReaped {
+            metadata,
+            reaped_count,
+            affected_group_count,
+        },
+        other => other.into(),
+    }
+}
+
+fn task_claim_to_wire(
+    metadata: ReplicatedMutationMetadataV1,
+    claimed: Option<ReplicatedClaimedTaskLeaseV1>,
+    generation: u64,
+) -> ReplicatedBrokerMutationResultWireV1 {
+    match claimed {
+        Some(lease) => ReplicatedBrokerMutationResultWireV1::TaskClaim {
+            metadata,
+            task_id: Some(lease.task_id),
+            objective: Some(lease.objective),
+            task_revision: Some(lease.task_revision),
+            lease_id: Some(lease.lease_id),
+            lease_epoch: Some(lease.lease_epoch),
+            lease_expires_at_ms: Some(lease.lease_expires_at_ms),
+            generation,
+        },
+        None => ReplicatedBrokerMutationResultWireV1::TaskClaim {
+            metadata,
+            task_id: None,
+            objective: None,
+            task_revision: None,
+            lease_id: None,
+            lease_epoch: None,
+            lease_expires_at_ms: None,
+            generation,
+        },
+    }
+}
+
+impl TryFrom<ReplicatedBrokerMutationResultWireV1> for ReplicatedBrokerMutationResultV1 {
+    type Error = ReplicatedResponseError;
+
+    fn try_from(value: ReplicatedBrokerMutationResultWireV1) -> Result<Self, Self::Error> {
+        Ok(match value {
+            value @ (ReplicatedBrokerMutationResultWireV1::Namespace { .. }
+            | ReplicatedBrokerMutationResultWireV1::TaskPublished { .. }
+            | ReplicatedBrokerMutationResultWireV1::ConsumerGroup { .. }
+            | ReplicatedBrokerMutationResultWireV1::Heartbeat { .. }
+            | ReplicatedBrokerMutationResultWireV1::StaleMembersReaped { .. }) => {
+                coordination_from_wire(value)?
+            }
+            ReplicatedBrokerMutationResultWireV1::TaskClaim {
+                metadata,
+                task_id,
+                objective,
+                task_revision,
+                lease_id,
+                lease_epoch,
+                lease_expires_at_ms,
+                generation,
+            } => task_claim_from_wire(
+                metadata,
+                task_id,
+                objective,
+                task_revision,
+                lease_id,
+                lease_epoch,
+                lease_expires_at_ms,
+                generation,
+            )?,
+            ReplicatedBrokerMutationResultWireV1::TaskLeaseRenewed {
+                metadata,
+                task_id,
+                task_revision,
+                lease_id,
+                lease_epoch,
+                lease_expires_at_ms,
+                generation,
+            } => Self::TaskLeaseRenewed {
+                metadata,
+                task_id,
+                task_revision,
+                lease_id,
+                lease_epoch,
+                lease_expires_at_ms,
+                generation,
+            },
+            ReplicatedBrokerMutationResultWireV1::TaskCompleted {
+                metadata,
+                task_id,
+                task_revision,
+                status,
+            } => Self::TaskCompleted {
+                metadata,
+                task_id,
+                task_revision,
+                status,
+            },
+            ReplicatedBrokerMutationResultWireV1::CompletedTasksPruned {
+                metadata,
+                pruned_count,
+            } => Self::CompletedTasksPruned {
+                metadata,
+                pruned_count,
+            },
+            ReplicatedBrokerMutationResultWireV1::TermAdvanced { metadata } => {
+                Self::TermAdvanced { metadata }
+            }
+            ReplicatedBrokerMutationResultWireV1::AuthorityRecorded {
+                metadata,
+                key,
+                recorded_revision,
+            } => Self::AuthorityRecorded {
+                metadata,
+                key,
+                recorded_revision,
+            },
+            ReplicatedBrokerMutationResultWireV1::AuthorityReleased {
+                metadata,
+                key,
+                floor_revision,
+            } => Self::AuthorityReleased {
+                metadata,
+                key,
+                floor_revision,
+            },
+        })
+    }
+}
+
+fn coordination_from_wire(
+    value: ReplicatedBrokerMutationResultWireV1,
+) -> Result<ReplicatedBrokerMutationResultV1, ReplicatedResponseError> {
+    match value {
+        ReplicatedBrokerMutationResultWireV1::Namespace {
+            metadata,
+            namespace_id,
+            namespace_revision,
+        } => Ok(ReplicatedBrokerMutationResultV1::Namespace {
+            metadata,
+            namespace_id,
+            namespace_revision,
+        }),
+        ReplicatedBrokerMutationResultWireV1::TaskPublished {
+            metadata,
+            task_id,
+            task_revision,
+            status,
+        } => Ok(ReplicatedBrokerMutationResultV1::TaskPublished {
+            metadata,
+            task_id,
+            task_revision,
+            status,
+        }),
+        ReplicatedBrokerMutationResultWireV1::ConsumerGroup {
+            metadata,
+            group_id,
+            generation,
+            group_revision,
+            member_count,
+        } => Ok(ReplicatedBrokerMutationResultV1::ConsumerGroup {
+            metadata,
+            group_id,
+            generation,
+            group_revision,
+            member_count,
+        }),
+        ReplicatedBrokerMutationResultWireV1::Heartbeat {
+            metadata,
+            group_id,
+            member_id,
+            generation,
+            member_revision,
+        } => Ok(ReplicatedBrokerMutationResultV1::Heartbeat {
+            metadata,
+            group_id,
+            member_id,
+            generation,
+            member_revision,
+        }),
+        ReplicatedBrokerMutationResultWireV1::StaleMembersReaped {
+            metadata,
+            reaped_count,
+            affected_group_count,
+        } => Ok(ReplicatedBrokerMutationResultV1::StaleMembersReaped {
+            metadata,
+            reaped_count,
+            affected_group_count,
+        }),
+        _ => Err(ReplicatedResponseError(
+            "replicated Broker wire response was routed to the wrong conversion family".to_owned(),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn task_claim_from_wire(
+    metadata: ReplicatedMutationMetadataV1,
+    task_id: Option<String>,
+    objective: Option<String>,
+    task_revision: Option<u64>,
+    lease_id: Option<String>,
+    lease_epoch: Option<u64>,
+    lease_expires_at_ms: Option<u64>,
+    generation: u64,
+) -> Result<ReplicatedBrokerMutationResultV1, ReplicatedResponseError> {
+    let claimed = match (
+        task_id,
+        objective,
+        task_revision,
+        lease_id,
+        lease_epoch,
+        lease_expires_at_ms,
+    ) {
+        (None, None, None, None, None, None) => None,
+        (
+            Some(task_id),
+            Some(objective),
+            Some(task_revision),
+            Some(lease_id),
+            Some(lease_epoch),
+            Some(lease_expires_at_ms),
+        ) => Some(ReplicatedClaimedTaskLeaseV1 {
+            task_id,
+            objective,
+            task_revision,
+            lease_id,
+            lease_epoch,
+            lease_expires_at_ms,
+        }),
+        _ => {
+            return Err(ReplicatedResponseError(
+                "replicated TaskClaim response contains a partial lease payload".to_owned(),
+            ));
+        }
+    };
+    Ok(ReplicatedBrokerMutationResultV1::TaskClaim {
+        metadata,
+        claimed,
+        generation,
+    })
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -372,12 +829,14 @@ impl TryFrom<BrokerMutationResult> for ReplicatedBrokerMutationResultV1 {
             }),
             BrokerMutationResult::TaskClaim(result) => Ok(Self::TaskClaim {
                 metadata: result.metadata.into(),
-                task_id: result.task_id.map(|value| value.as_str().to_owned()),
-                objective: result.objective.map(|value| value.as_str().to_owned()),
-                task_revision: result.task_revision.map(Revision::get),
-                lease_id: result.lease_id.map(|value| value.as_str().to_owned()),
-                lease_epoch: result.lease_epoch.map(LeaseEpoch::get),
-                lease_expires_at_ms: result.lease_expires_at_ms.map(TimestampMs::get),
+                claimed: result.claimed.map(|lease| ReplicatedClaimedTaskLeaseV1 {
+                    task_id: lease.task_id.as_str().to_owned(),
+                    objective: lease.objective.as_str().to_owned(),
+                    task_revision: lease.task_revision.get(),
+                    lease_id: lease.lease_id.as_str().to_owned(),
+                    lease_epoch: lease.lease_epoch.get(),
+                    lease_expires_at_ms: lease.lease_expires_at_ms.get(),
+                }),
                 generation: result.generation.get(),
             }),
             BrokerMutationResult::TaskLeaseRenewed(result) => Ok(Self::TaskLeaseRenewed {
@@ -426,39 +885,25 @@ impl TryFrom<ReplicatedBrokerMutationResultV1> for BrokerMutationResult {
             }
             ReplicatedBrokerMutationResultV1::TaskClaim {
                 metadata,
-                task_id,
-                objective,
-                task_revision,
-                lease_id,
-                lease_epoch,
-                lease_expires_at_ms,
+                claimed,
                 generation,
             } => {
-                validate_claim_option_shape(
-                    task_id.as_deref(),
-                    objective.as_deref(),
-                    task_revision,
-                    lease_id.as_deref(),
-                    lease_epoch,
-                    lease_expires_at_ms,
-                )?;
+                let claimed = claimed
+                    .map(|lease| {
+                        Ok::<_, ReplicatedResponseError>(ClaimedTaskLease {
+                            task_id: TaskId::new(lease.task_id).map_err(validation_error)?,
+                            objective: TaskObjective::new(lease.objective)
+                                .map_err(validation_error)?,
+                            task_revision: Revision::new(lease.task_revision),
+                            lease_id: LeaseId::new(lease.lease_id).map_err(validation_error)?,
+                            lease_epoch: LeaseEpoch::new(lease.lease_epoch),
+                            lease_expires_at_ms: TimestampMs::new(lease.lease_expires_at_ms),
+                        })
+                    })
+                    .transpose()?;
                 Ok(Self::TaskClaim(TaskClaimResult {
                     metadata: metadata.try_into()?,
-                    task_id: task_id
-                        .map(TaskId::new)
-                        .transpose()
-                        .map_err(validation_error)?,
-                    objective: objective
-                        .map(TaskObjective::new)
-                        .transpose()
-                        .map_err(validation_error)?,
-                    task_revision: task_revision.map(Revision::new),
-                    lease_id: lease_id
-                        .map(LeaseId::new)
-                        .transpose()
-                        .map_err(validation_error)?,
-                    lease_epoch: lease_epoch.map(LeaseEpoch::new),
-                    lease_expires_at_ms: lease_expires_at_ms.map(TimestampMs::new),
+                    claimed,
                     generation: Generation::new(generation),
                 }))
             }
@@ -587,30 +1032,6 @@ impl fmt::Display for ReplicatedResponseError {
 }
 
 impl Error for ReplicatedResponseError {}
-
-fn validate_claim_option_shape(
-    task_id: Option<&str>,
-    objective: Option<&str>,
-    task_revision: Option<u64>,
-    lease_id: Option<&str>,
-    lease_epoch: Option<u64>,
-    lease_expires_at_ms: Option<u64>,
-) -> Result<(), ReplicatedResponseError> {
-    let presence = [
-        task_id.is_some(),
-        objective.is_some(),
-        task_revision.is_some(),
-        lease_id.is_some(),
-        lease_epoch.is_some(),
-        lease_expires_at_ms.is_some(),
-    ];
-    if presence.iter().all(|present| *present) || presence.iter().all(|present| !*present) {
-        return Ok(());
-    }
-    Err(ReplicatedResponseError(
-        "replicated TaskClaim response contains a partial lease payload".to_owned(),
-    ))
-}
 
 fn validation_error(error: impl fmt::Display) -> ReplicatedResponseError {
     ReplicatedResponseError(format!(

@@ -58,25 +58,16 @@ impl ClusterRaftTlsConfig {
         Ok(config)
     }
 
-    /// Override the bounded TLS handshake deadline.
+    /// Test/fault-injection override for the bounded TLS handshake deadline.
     ///
     /// # Errors
     ///
     /// Returns [`BrokerError`] when the timeout is zero or exceeds 30 seconds.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Result<Self, BrokerError> {
         self.handshake_timeout = timeout;
         self.validate()?;
         Ok(self)
-    }
-
-    #[must_use]
-    pub fn directory(&self) -> &Path {
-        &self.directory
-    }
-
-    #[must_use]
-    pub const fn handshake_timeout(&self) -> Duration {
-        self.handshake_timeout
     }
 
     pub(crate) fn validate(&self) -> Result<(), BrokerError> {

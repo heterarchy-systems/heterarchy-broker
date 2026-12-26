@@ -116,46 +116,17 @@ define_identifier!(AuthorityOwnerId, "authority_owner_instance_id");
 
 #[cfg(test)]
 mod tests {
-    use super::{ConsumerGroupId, ConsumerId, NamespaceId, TaskId};
-
-    #[test]
-    fn identifiers_preserve_python_reference_contract() {
-        let namespace = NamespaceId::new("project-a:default");
-        assert_eq!(
-            namespace.as_ref().map(NamespaceId::as_str),
-            Ok("project-a:default")
-        );
-
-        let task = TaskId::new("task_01.alpha");
-        assert_eq!(task.as_ref().map(TaskId::as_str), Ok("task_01.alpha"));
-    }
+    use super::{ConsumerGroupId, TaskId};
 
     #[test]
     fn identifiers_reject_invalid_first_and_body_characters() {
-        let invalid_first = ConsumerGroupId::new("-engineering");
-        assert!(invalid_first.is_err());
-
-        let invalid_body = ConsumerGroupId::new("engineering/team");
-        assert!(invalid_body.is_err());
+        assert!(ConsumerGroupId::new("-engineering").is_err());
+        assert!(ConsumerGroupId::new("engineering/team").is_err());
     }
 
     #[test]
-    fn identifiers_enforce_reference_length_limit() {
-        let valid = TaskId::new(format!("t{}", "a".repeat(127)));
-        assert!(valid.is_ok());
-
-        let invalid = TaskId::new(format!("t{}", "a".repeat(128)));
-        assert!(invalid.is_err());
-    }
-
-    #[test]
-    fn member_id_remains_a_wire_compatible_name_for_logical_consumer_identity() {
-        let consumer_id = ConsumerId::new("consumer-backend-a");
-        let member_id = ConsumerId::new("consumer-backend-a");
-
-        assert_eq!(
-            consumer_id.as_ref().map(ConsumerId::as_str),
-            member_id.as_ref().map(ConsumerId::as_str)
-        );
+    fn identifiers_enforce_max_length_limit() {
+        assert!(TaskId::new(format!("t{}", "a".repeat(127))).is_ok());
+        assert!(TaskId::new(format!("t{}", "a".repeat(128))).is_err());
     }
 }

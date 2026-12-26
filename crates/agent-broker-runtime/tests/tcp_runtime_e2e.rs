@@ -83,7 +83,6 @@ impl TestServer {
 fn spawn_test_server(state_path: std::path::PathBuf) -> Result<TestServer, Box<dyn Error>> {
     let repository = JournaledBrokerStateRepository::new(
         state_path,
-        None,
         JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?,
     );
     let consensus = StandaloneConsensusAdapter::new(repository)?;
@@ -176,7 +175,6 @@ fn saturated_state_owner_rejects_v3_before_application_and_recovers_after_drain(
     let directory = tempdir()?;
     let repository = JournaledBrokerStateRepository::new(
         directory.path().join("saturation-state.json"),
-        None,
         JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?,
     );
     let inner = StandaloneConsensusAdapter::new(repository)?;
@@ -270,7 +268,11 @@ fn server_config_rejects_non_loopback_bind() {
         max_connections: 16,
         connection_io_timeout: Duration::from_secs(30),
     };
-    assert!(config.validate().is_err());
+    assert!(
+        config
+            .validate_with_policy(BrokerBindPolicy::LocalOnly)
+            .is_err()
+    );
     assert!(
         config
             .validate_with_policy(BrokerBindPolicy::ContainerBridge)
@@ -293,8 +295,8 @@ fn state_process_lock_excludes_second_owner() -> Result<(), Box<dyn Error>> {
     let second = BrokerStateProcessLock::acquire(&state_path);
     assert!(matches!(second, Err(RuntimeError::StateAlreadyOwned)));
     drop(first);
-    let third = BrokerStateProcessLock::acquire(&state_path)?;
-    assert!(third.lock_path().ends_with("broker-state.json.lock"));
+    let _third = BrokerStateProcessLock::acquire(&state_path)?;
+    assert!(directory.path().join("broker-state.json.lock").is_file());
     Ok(())
 }
 
@@ -341,10 +343,11 @@ fn reusable_tcp_connection_runs_full_typed_lifecycle_through_durable_state_owner
         lease_id: lease_id.clone(),
         lease_duration: LeaseDurationMs::new(60_000)?,
     })?;
-    assert_eq!(claimed.task_id.as_ref(), Some(&task_id));
-    let Some(lease_epoch) = claimed.lease_epoch else {
-        return Err("claim must contain a lease epoch".into());
+    let Some(lease) = claimed.claimed else {
+        return Err("claim must contain a lease payload".into());
     };
+    assert_eq!(lease.task_id, task_id);
+    let lease_epoch = lease.lease_epoch;
     let completed = client.complete_task(CompleteInput {
         task_id,
         group_id,

@@ -335,10 +335,9 @@ fn measure_hot_paths() -> Result<HotPathMetrics, Box<dyn Error>> {
         let BrokerMutationResult::TaskClaim(claimed) = claimed.result else {
             return Err("claim result must be TaskClaim".into());
         };
-        let task_id = claimed.task_id.ok_or("perf claim returned no Task")?;
-        let lease_epoch = claimed
-            .lease_epoch
-            .ok_or("perf claim returned no lease epoch")?;
+        let lease = claimed.claimed.ok_or("perf claim returned no Task")?;
+        let task_id = lease.task_id;
+        let lease_epoch = lease.lease_epoch;
         machine.apply(BrokerCommand::CompleteTask(CompleteTaskCommand {
             task_id,
             group_id: group_id.clone(),
@@ -362,7 +361,6 @@ fn measure_storage() -> Result<StorageMetrics, Box<dyn Error>> {
     let durable_directory = tempdir()?;
     let repository = JournaledBrokerStateRepository::new(
         durable_directory.path().join("broker-state.json"),
-        None,
         JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?,
     );
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
@@ -384,14 +382,18 @@ fn measure_storage() -> Result<StorageMetrics, Box<dyn Error>> {
 
     let snapshot_directory = tempdir()?;
     let snapshot_path = snapshot_directory.path().join("broker-state.json");
-    let mut machine = BrokerStateMachine::default();
     let namespace_id = NamespaceId::new("snapshot")?;
-    machine.apply(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
+    let pre_last_repository = JournaledBrokerStateRepository::new(
+        snapshot_path.clone(),
+        JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?,
+    );
+    let mut pre_last_adapter = StandaloneConsensusAdapter::new(pre_last_repository)?;
+    pre_last_adapter.propose(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
         namespace_id: namespace_id.clone(),
         max_namespaces: 64,
     }))?;
     for index in 0..SNAPSHOT_TASK_COUNT - 1 {
-        machine.apply(BrokerCommand::PublishTask(PublishTaskCommand {
+        pre_last_adapter.propose(BrokerCommand::PublishTask(PublishTaskCommand {
             namespace_id: namespace_id.clone(),
             task_id: TaskId::new(format!("snapshot-{index}"))?,
             objective: TaskObjective::new("snapshot")?,
@@ -399,35 +401,52 @@ fn measure_storage() -> Result<StorageMetrics, Box<dyn Error>> {
             max_namespace_tasks: usize::try_from(SNAPSHOT_TASK_COUNT + 1)?,
         }))?;
     }
+    drop(pre_last_adapter);
+
+    let mut repository = JournaledBrokerStateRepository::new(
+        snapshot_path.clone(),
+        JournalCompactionPolicy::new(1, 64 * 1024 * 1024)?,
+    );
+    let checkpoint = repository.load()?;
+    let mut machine = BrokerStateMachine::from_checkpoint(checkpoint)?;
+    if machine.state().task_count() != usize::try_from(SNAPSHOT_TASK_COUNT - 1)? {
+        return Err("pre-snapshot recovery task count mismatch".into());
+    }
+
     let last_index = SNAPSHOT_TASK_COUNT - 1;
+    let last_task_id = TaskId::new(format!("snapshot-{last_index}"))?;
     let last_applied = machine.apply(BrokerCommand::PublishTask(PublishTaskCommand {
         namespace_id: namespace_id.clone(),
-        task_id: TaskId::new(format!("snapshot-{last_index}"))?,
+        task_id: last_task_id.clone(),
         objective: TaskObjective::new("snapshot")?,
         created_at_ms: TimestampMs::new(u64::from(last_index)),
         max_namespace_tasks: usize::try_from(SNAPSHOT_TASK_COUNT + 1)?,
     }))?;
-    let mut repository = JournaledBrokerStateRepository::new(
-        snapshot_path.clone(),
-        None,
-        JournalCompactionPolicy::new(1, 64 * 1024 * 1024)?,
-    );
+    let expected_state = machine.state().clone();
+    let expected_revision = machine.state().revision().get();
     let snapshot_start = Instant::now();
     repository.commit(machine.state(), &last_applied.changes)?;
     let snapshot_install_ms = millis(snapshot_start.elapsed());
+    if repository.compaction_deferred()
+        || repository.standalone_commit_position() != expected_revision
+    {
+        return Err("snapshot commit did not complete its canonical compaction".into());
+    }
     drop(repository);
 
     let recovery_start = Instant::now();
     let mut repository = JournaledBrokerStateRepository::new(
         snapshot_path,
-        None,
         JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?,
     );
     let checkpoint = repository.load()?;
     let restored = BrokerStateMachine::from_checkpoint(checkpoint)?;
     let recovery_ms = millis(recovery_start.elapsed());
-    if restored.state().task_count() != usize::try_from(SNAPSHOT_TASK_COUNT)? {
-        return Err("snapshot recovery task count mismatch".into());
+    if restored.state().task_count() != usize::try_from(SNAPSHOT_TASK_COUNT)?
+        || restored.state() != &expected_state
+        || restored.state().task(&last_task_id).is_none()
+    {
+        return Err("snapshot recovery continuity mismatch".into());
     }
     Ok(StorageMetrics {
         durable_publish_ops_per_second,

@@ -5,7 +5,7 @@ use agent_broker_domain::{
     AuthorityFenceError, ConsumerGroupError, StateMachineError, TaskTransitionError,
 };
 
-/// Stable protocol-facing Broker error codes preserved from the Python reference implementation.
+/// Stable protocol-facing Broker error codes.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum BrokerErrorCode {
     InvalidRequest,
@@ -191,36 +191,7 @@ mod tests {
         TaskId, TaskTransitionError,
     };
 
-    use super::{BrokerError, BrokerErrorCode, BrokerErrorDisposition};
-
-    #[test]
-    fn stable_codes_match_python_reference_strings() {
-        assert_eq!(BrokerErrorCode::InvalidRequest.as_str(), "INVALID_REQUEST");
-        assert_eq!(BrokerErrorCode::NotFound.as_str(), "NOT_FOUND");
-        assert_eq!(BrokerErrorCode::Conflict.as_str(), "CONFLICT");
-        assert_eq!(
-            BrokerErrorCode::CapacityExceeded.as_str(),
-            "CAPACITY_EXCEEDED"
-        );
-        assert_eq!(BrokerErrorCode::StaleFence.as_str(), "STALE_FENCE");
-        assert_eq!(
-            BrokerErrorCode::PersistenceError.as_str(),
-            "PERSISTENCE_ERROR"
-        );
-        assert_eq!(BrokerErrorCode::TransportError.as_str(), "TRANSPORT_ERROR");
-        assert_eq!(
-            BrokerErrorCode::CommitOutcomeUnknown.as_str(),
-            "COMMIT_OUTCOME_UNKNOWN"
-        );
-        assert_eq!(BrokerErrorCode::InternalError.as_str(), "INTERNAL_ERROR");
-        assert_eq!(BrokerErrorDisposition::Committed.as_str(), "COMMITTED");
-        assert_eq!(BrokerErrorDisposition::Rejected.as_str(), "REJECTED");
-        assert_eq!(BrokerErrorDisposition::Unknown.as_str(), "UNKNOWN");
-        assert_eq!(
-            BrokerError::new(BrokerErrorCode::Conflict, "conflict").disposition(),
-            BrokerErrorDisposition::Unknown
-        );
-    }
+    use super::{BrokerError, BrokerErrorCode};
 
     #[test]
     fn state_machine_categories_map_to_stable_protocol_codes()

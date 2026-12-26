@@ -115,42 +115,79 @@ impl fmt::Display for SessionOwnerInstanceId {
     }
 }
 
-/// Stable mutation identity. `request_id` remains correlation-only and must not be substituted for this value.
+/// Broker-authoritative owner binding pairing an epoch with an optional legacy-initial instance ID.
+///
+/// Any `owner_epoch > 1` without a concrete `owner_instance_id` is unrepresentable.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct CommandIdentity {
+pub enum SessionOwnerBinding {
+    /// Legacy unacquired session implicitly at initial epoch `1` with no owner instance ID.
+    LegacyInitial,
+    /// Explicitly acquired session owner with a non-zero epoch and concrete instance ID.
+    Acquired {
+        owner_epoch: SessionOwnerEpoch,
+        owner_instance_id: SessionOwnerInstanceId,
+    },
+}
+
+impl SessionOwnerBinding {
+    /// Construct a validated binding from raw epoch and optional instance ID parts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandIdentityError::MissingOwnerInstanceForEpoch`] when `owner_epoch > 1`
+    /// without an `owner_instance_id`.
+    pub fn from_parts(
+        owner_epoch: SessionOwnerEpoch,
+        owner_instance_id: Option<SessionOwnerInstanceId>,
+    ) -> Result<Self, CommandIdentityError> {
+        match (owner_epoch, owner_instance_id) {
+            (SessionOwnerEpoch::INITIAL, None) => Ok(Self::LegacyInitial),
+            (owner_epoch, Some(owner_instance_id)) => Ok(Self::Acquired {
+                owner_epoch,
+                owner_instance_id,
+            }),
+            (owner_epoch, None) => {
+                Err(CommandIdentityError::MissingOwnerInstanceForEpoch { owner_epoch })
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn owner_epoch(&self) -> SessionOwnerEpoch {
+        match self {
+            Self::LegacyInitial => SessionOwnerEpoch::INITIAL,
+            Self::Acquired { owner_epoch, .. } => *owner_epoch,
+        }
+    }
+
+    #[must_use]
+    pub const fn owner_instance_id(&self) -> Option<&SessionOwnerInstanceId> {
+        match self {
+            Self::LegacyInitial => None,
+            Self::Acquired {
+                owner_instance_id, ..
+            } => Some(owner_instance_id),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_acquired(&self) -> bool {
+        matches!(self, Self::Acquired { .. })
+    }
+}
+
+/// Stable mutation identity for an explicitly acquired v3 session owner.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct OwnedCommandIdentity {
     session_id: CommandSessionId,
     owner_epoch: SessionOwnerEpoch,
-    owner_instance_id: Option<SessionOwnerInstanceId>,
+    owner_instance_id: SessionOwnerInstanceId,
     sequence: CommandSequence,
 }
 
-impl CommandIdentity {
+impl OwnedCommandIdentity {
     #[must_use]
-    pub const fn new(session_id: CommandSessionId, sequence: CommandSequence) -> Self {
-        Self {
-            session_id,
-            owner_epoch: SessionOwnerEpoch::INITIAL,
-            owner_instance_id: None,
-            sequence,
-        }
-    }
-
-    #[must_use]
-    pub const fn new_with_owner_epoch(
-        session_id: CommandSessionId,
-        owner_epoch: SessionOwnerEpoch,
-        sequence: CommandSequence,
-    ) -> Self {
-        Self {
-            session_id,
-            owner_epoch,
-            owner_instance_id: None,
-            sequence,
-        }
-    }
-
-    #[must_use]
-    pub const fn new_with_owner(
+    pub const fn new(
         session_id: CommandSessionId,
         owner_epoch: SessionOwnerEpoch,
         owner_instance_id: SessionOwnerInstanceId,
@@ -159,7 +196,7 @@ impl CommandIdentity {
         Self {
             session_id,
             owner_epoch,
-            owner_instance_id: Some(owner_instance_id),
+            owner_instance_id,
             sequence,
         }
     }
@@ -175,8 +212,102 @@ impl CommandIdentity {
     }
 
     #[must_use]
+    pub const fn owner_instance_id(&self) -> &SessionOwnerInstanceId {
+        &self.owner_instance_id
+    }
+
+    #[must_use]
+    pub const fn sequence(&self) -> CommandSequence {
+        self.sequence
+    }
+
+    #[must_use]
+    pub fn into_command_identity(self) -> CommandIdentity {
+        CommandIdentity::new_with_owner(
+            self.session_id,
+            self.owner_epoch,
+            self.owner_instance_id,
+            self.sequence,
+        )
+    }
+
+    #[must_use]
+    pub fn to_command_identity(&self) -> CommandIdentity {
+        CommandIdentity::new_with_owner(
+            self.session_id.clone(),
+            self.owner_epoch,
+            self.owner_instance_id.clone(),
+            self.sequence,
+        )
+    }
+}
+
+/// Stable mutation identity. `request_id` remains correlation-only and must not be substituted for this value.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct CommandIdentity {
+    session_id: CommandSessionId,
+    binding: SessionOwnerBinding,
+    sequence: CommandSequence,
+}
+
+impl CommandIdentity {
+    #[must_use]
+    pub const fn new(session_id: CommandSessionId, sequence: CommandSequence) -> Self {
+        Self {
+            session_id,
+            binding: SessionOwnerBinding::LegacyInitial,
+            sequence,
+        }
+    }
+
+    #[must_use]
+    pub const fn new_with_binding(
+        session_id: CommandSessionId,
+        binding: SessionOwnerBinding,
+        sequence: CommandSequence,
+    ) -> Self {
+        Self {
+            session_id,
+            binding,
+            sequence,
+        }
+    }
+
+    #[must_use]
+    pub const fn new_with_owner(
+        session_id: CommandSessionId,
+        owner_epoch: SessionOwnerEpoch,
+        owner_instance_id: SessionOwnerInstanceId,
+        sequence: CommandSequence,
+    ) -> Self {
+        Self {
+            session_id,
+            binding: SessionOwnerBinding::Acquired {
+                owner_epoch,
+                owner_instance_id,
+            },
+            sequence,
+        }
+    }
+
+    #[must_use]
+    pub const fn session_id(&self) -> &CommandSessionId {
+        &self.session_id
+    }
+
+    #[must_use]
+    pub const fn binding(&self) -> &SessionOwnerBinding {
+        &self.binding
+    }
+
+    #[must_use]
+    pub const fn owner_epoch(&self) -> SessionOwnerEpoch {
+        self.binding.owner_epoch()
+    }
+
+    #[must_use]
     pub const fn owner_instance_id(&self) -> Option<&SessionOwnerInstanceId> {
-        self.owner_instance_id.as_ref()
+        self.binding.owner_instance_id()
     }
 
     #[must_use]
@@ -191,6 +322,7 @@ pub enum CommandIdentityError {
     InvalidOwnerInstanceId(&'static str),
     ZeroOwnerEpoch,
     ZeroSequence,
+    MissingOwnerInstanceForEpoch { owner_epoch: SessionOwnerEpoch },
 }
 
 impl fmt::Display for CommandIdentityError {
@@ -209,6 +341,11 @@ impl fmt::Display for CommandIdentityError {
                 formatter.write_str("command_session_owner_epoch must be greater than zero")
             }
             Self::ZeroSequence => formatter.write_str("command_sequence must be greater than zero"),
+            Self::MissingOwnerInstanceForEpoch { owner_epoch } => write!(
+                formatter,
+                "command_session_owner_instance_id is required when owner_epoch is {}",
+                owner_epoch.get()
+            ),
         }
     }
 }
@@ -244,8 +381,8 @@ fn validate_identifier(value: &str, max_bytes: usize) -> Result<(), &'static str
 #[cfg(test)]
 mod tests {
     use super::{
-        CommandIdentity, CommandSequence, CommandSessionId, SessionOwnerEpoch,
-        SessionOwnerInstanceId,
+        CommandIdentity, CommandIdentityError, CommandSequence, CommandSessionId,
+        SessionOwnerBinding, SessionOwnerEpoch, SessionOwnerInstanceId,
     };
 
     #[test]
@@ -256,19 +393,23 @@ mod tests {
         let identity = CommandIdentity::new(session.clone(), sequence);
         assert_eq!(identity.session_id(), &session);
         assert_eq!(identity.owner_epoch(), SessionOwnerEpoch::INITIAL);
+        assert_eq!(identity.owner_instance_id(), None);
         assert_eq!(identity.sequence().get(), 7);
         let next_owner = SessionOwnerEpoch::new(2)?;
-        let next_identity = CommandIdentity::new_with_owner_epoch(session, next_owner, sequence);
-        assert_eq!(next_identity.owner_epoch(), next_owner);
-        assert_eq!(next_identity.owner_instance_id(), None);
-        let owner_instance = SessionOwnerInstanceId::new("worker-process-2")?;
-        let owned_identity = CommandIdentity::new_with_owner(
-            next_identity.session_id().clone(),
-            next_owner,
-            owner_instance.clone(),
-            sequence,
+        assert_eq!(
+            SessionOwnerBinding::from_parts(next_owner, None),
+            Err(CommandIdentityError::MissingOwnerInstanceForEpoch {
+                owner_epoch: next_owner,
+            })
         );
+        let owner_instance = SessionOwnerInstanceId::new("worker-process-2")?;
+        let owned_identity =
+            CommandIdentity::new_with_owner(session, next_owner, owner_instance.clone(), sequence);
         assert_eq!(owned_identity.owner_instance_id(), Some(&owner_instance));
+        assert_eq!(
+            SessionOwnerBinding::from_parts(SessionOwnerEpoch::INITIAL, None)?,
+            SessionOwnerBinding::LegacyInitial
+        );
         assert!(CommandSessionId::new("-bad").is_err());
         assert!(SessionOwnerInstanceId::new("-bad").is_err());
         assert!(SessionOwnerEpoch::new(0).is_err());

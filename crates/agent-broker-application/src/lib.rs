@@ -8,8 +8,8 @@ mod owner_status;
 mod service;
 
 pub use command_identity::{
-    CommandIdentity, CommandIdentityError, CommandSequence, CommandSessionId, SessionOwnerEpoch,
-    SessionOwnerInstanceId,
+    CommandIdentity, CommandIdentityError, CommandSequence, CommandSessionId, OwnedCommandIdentity,
+    SessionOwnerBinding, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
 pub use consensus::ConsensusAdapter;
 pub use error::{BrokerError, BrokerErrorCode, BrokerErrorDisposition};

@@ -12,18 +12,31 @@ use agent_broker_domain::{
     AuthorityFenceCheckpoint, AuthorityFenceKey, AuthorityId, AuthorityOwnerId, BrokerStateMachine,
     CommandSessionOwnerCheckpoint, ConsumerGroupDirectory, Revision, Term,
 };
-use agent_broker_storage::{BrokerStateRepository, CommandSessionOwnerTransition, RepositoryError};
+use agent_broker_storage::{
+    BrokerStateRepository, CommandSessionOwnerTransition, OwnerTransitionPrior, RepositoryError,
+};
 use ring::digest::{SHA256, digest};
 
 const FAIL_STOPPED_MESSAGE: &str = "Standalone Broker is fail-stopped after a durability failure.";
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct AcquiredSessionOwner {
+    owner_epoch: SessionOwnerEpoch,
+    owner_instance_id: SessionOwnerInstanceId,
+}
+
+impl AcquiredSessionOwner {
+    fn to_record(&self) -> CommandSessionOwnerRecord {
+        CommandSessionOwnerRecord::acquired(self.owner_epoch, self.owner_instance_id.clone())
+    }
+}
+
 enum StandaloneOwnerPlan {
     AlreadyOwned(SessionOwnerEpoch),
     Commit {
         owner_epoch: SessionOwnerEpoch,
-        expected_owner: Option<CommandSessionOwnerCheckpoint>,
-        legacy_authority_fence: Option<AuthorityFenceCheckpoint>,
+        prior: OwnerTransitionPrior,
     },
 }
 
@@ -32,7 +45,7 @@ enum StandaloneOwnerPlan {
 pub struct StandaloneConsensusAdapter<R> {
     repository: R,
     machine: BrokerStateMachine,
-    command_session_owners: BTreeMap<CommandSessionId, CommandSessionOwnerRecord>,
+    command_session_owners: BTreeMap<CommandSessionId, AcquiredSessionOwner>,
     applied_index: u64,
     poisoned: bool,
 }
@@ -164,13 +177,9 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
             expected_owner_epoch,
             &owner_instance_id,
         )?;
-        let (next_owner_epoch, expected_owner, legacy_authority_fence) = match plan {
+        let (next_owner_epoch, prior) = match plan {
             StandaloneOwnerPlan::AlreadyOwned(owner_epoch) => return Ok(owner_epoch),
-            StandaloneOwnerPlan::Commit {
-                owner_epoch,
-                expected_owner,
-                legacy_authority_fence,
-            } => (owner_epoch, expected_owner, legacy_authority_fence),
+            StandaloneOwnerPlan::Commit { owner_epoch, prior } => (owner_epoch, prior),
         };
 
         let next_owner = CommandSessionOwnerCheckpoint {
@@ -178,11 +187,7 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
             owner_epoch: next_owner_epoch.get(),
             owner_instance_id: owner_instance_id.as_str().to_owned(),
         };
-        let transition = CommandSessionOwnerTransition {
-            expected_owner,
-            legacy_authority_fence,
-            next_owner,
-        };
+        let transition = CommandSessionOwnerTransition { prior, next_owner };
         if let Err(error) = self
             .repository
             .commit_command_session_owner_transition(self.machine.state(), &transition)
@@ -196,9 +201,9 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
             .max(self.applied_index);
         self.command_session_owners.insert(
             session_id,
-            CommandSessionOwnerRecord {
+            AcquiredSessionOwner {
                 owner_epoch: next_owner_epoch,
-                owner_instance_id: Some(owner_instance_id),
+                owner_instance_id,
             },
         );
         Ok(next_owner_epoch)
@@ -215,8 +220,10 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
             ));
         }
         let owner = match self.command_session_owners.get(session_id) {
-            Some(owner) => Some(owner.clone()),
-            None => legacy_owner_record(&self.machine, session_id)?.map(|(owner, _)| owner),
+            Some(owner) => Some(owner.to_record()),
+            None => {
+                legacy_owner_record(&self.machine, session_id)?.map(|(owner, _)| owner.to_record())
+            }
         };
         Ok(CommandSessionOwnerStatus {
             owner,
@@ -226,24 +233,18 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
 }
 
 fn plan_owner_transition(
-    owners: &BTreeMap<CommandSessionId, CommandSessionOwnerRecord>,
+    owners: &BTreeMap<CommandSessionId, AcquiredSessionOwner>,
     machine: &BrokerStateMachine,
     session_id: &CommandSessionId,
     expected_owner_epoch: SessionOwnerEpoch,
     owner_instance_id: &SessionOwnerInstanceId,
 ) -> Result<StandaloneOwnerPlan, BrokerError> {
     if let Some(current) = owners.get(session_id) {
-        let current_instance = current.owner_instance_id.as_ref().ok_or_else(|| {
-            BrokerError::new(
-                BrokerErrorCode::PersistenceError,
-                "durable command-session owner is missing its owner instance",
-            )
-        })?;
         let exact_retry = expected_owner_epoch
             .get()
             .checked_add(1)
             .is_some_and(|epoch| epoch == current.owner_epoch.get());
-        if current_instance == owner_instance_id
+        if &current.owner_instance_id == owner_instance_id
             && (expected_owner_epoch == current.owner_epoch || exact_retry)
         {
             return Ok(StandaloneOwnerPlan::AlreadyOwned(current.owner_epoch));
@@ -257,8 +258,7 @@ fn plan_owner_transition(
         }
         return Ok(StandaloneOwnerPlan::Commit {
             owner_epoch: next_owner_epoch(session_id, current.owner_epoch)?,
-            expected_owner: Some(owner_checkpoint(session_id, current)?),
-            legacy_authority_fence: None,
+            prior: OwnerTransitionPrior::TypedOwner(owner_checkpoint(session_id, current)),
         });
     }
 
@@ -279,21 +279,14 @@ fn plan_owner_transition(
                 legacy_owner.owner_epoch,
             ));
         }
-        let legacy_instance = legacy_owner.owner_instance_id.as_ref().ok_or_else(|| {
-            BrokerError::new(
-                BrokerErrorCode::PersistenceError,
-                "verified legacy owner is missing its owner instance",
-            )
-        })?;
-        let next_epoch = if legacy_instance == owner_instance_id {
+        let next_epoch = if &legacy_owner.owner_instance_id == owner_instance_id {
             legacy_owner.owner_epoch
         } else {
             next_owner_epoch(session_id, legacy_owner.owner_epoch)?
         };
         return Ok(StandaloneOwnerPlan::Commit {
             owner_epoch: next_epoch,
-            expected_owner: None,
-            legacy_authority_fence: Some(legacy_fence),
+            prior: OwnerTransitionPrior::LegacyFence(legacy_fence),
         });
     }
     if expected_owner_epoch != SessionOwnerEpoch::INITIAL {
@@ -305,14 +298,13 @@ fn plan_owner_transition(
     }
     Ok(StandaloneOwnerPlan::Commit {
         owner_epoch: SessionOwnerEpoch::INITIAL,
-        expected_owner: None,
-        legacy_authority_fence: None,
+        prior: OwnerTransitionPrior::Initial,
     })
 }
 
 fn decode_persisted_owners(
     owners: Vec<CommandSessionOwnerCheckpoint>,
-) -> Result<BTreeMap<CommandSessionId, CommandSessionOwnerRecord>, BrokerError> {
+) -> Result<BTreeMap<CommandSessionId, AcquiredSessionOwner>, BrokerError> {
     let mut decoded = BTreeMap::new();
     for owner in owners {
         let session_id = CommandSessionId::new(owner.session_id).map_err(|error| {
@@ -334,9 +326,9 @@ fn decode_persisted_owners(
                     format!("durable command-session owner instance is invalid: {error}"),
                 )
             })?;
-        let record = CommandSessionOwnerRecord {
+        let record = AcquiredSessionOwner {
             owner_epoch,
-            owner_instance_id: Some(owner_instance_id),
+            owner_instance_id,
         };
         if decoded.insert(session_id, record).is_some() {
             return Err(BrokerError::new(
@@ -350,25 +342,19 @@ fn decode_persisted_owners(
 
 fn owner_checkpoint(
     session_id: &CommandSessionId,
-    owner: &CommandSessionOwnerRecord,
-) -> Result<CommandSessionOwnerCheckpoint, BrokerError> {
-    let owner_instance_id = owner.owner_instance_id.as_ref().ok_or_else(|| {
-        BrokerError::new(
-            BrokerErrorCode::PersistenceError,
-            "durable command-session owner is missing its owner instance",
-        )
-    })?;
-    Ok(CommandSessionOwnerCheckpoint {
+    owner: &AcquiredSessionOwner,
+) -> CommandSessionOwnerCheckpoint {
+    CommandSessionOwnerCheckpoint {
         session_id: session_id.as_str().to_owned(),
         owner_epoch: owner.owner_epoch.get(),
-        owner_instance_id: owner_instance_id.as_str().to_owned(),
-    })
+        owner_instance_id: owner.owner_instance_id.as_str().to_owned(),
+    }
 }
 
 fn legacy_owner_record(
     machine: &BrokerStateMachine,
     session_id: &CommandSessionId,
-) -> Result<Option<(CommandSessionOwnerRecord, AuthorityFenceCheckpoint)>, BrokerError> {
+) -> Result<Option<(AcquiredSessionOwner, AuthorityFenceCheckpoint)>, BrokerError> {
     let key = AuthorityFenceKey::new(session_id.as_str()).map_err(|error| {
         BrokerError::new(
             BrokerErrorCode::InternalError,
@@ -410,9 +396,9 @@ fn legacy_owner_record(
                 format!("legacy command-session owner instance is invalid: {error}"),
             )
         })?;
-    let owner = CommandSessionOwnerRecord {
+    let owner = AcquiredSessionOwner {
         owner_epoch,
-        owner_instance_id: Some(owner_instance_id),
+        owner_instance_id,
     };
     let checkpoint = AuthorityFenceCheckpoint {
         key,

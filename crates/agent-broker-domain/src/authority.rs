@@ -63,23 +63,15 @@ pub enum AuthorityFenceError {
     CapacityExceeded { max: usize },
 }
 
-/// Deterministic `authority.record` transition shared by standalone, one-node, and cluster Raft.
+/// Apply deterministic `authority.record` transition rules.
 ///
-/// Rules, in order:
-/// 1. an absent key records `{revision, authority_id, owner_instance_id}` (capacity applies);
-/// 2. the same authority and owner at the exact same revision is an idempotent replay (`Ok(None)`,
-///    no change);
-/// 3. the same authority with a different revision or owner is a replay-binding conflict;
-/// 4. a different authority succeeds only with a strictly greater revision (succession);
-///    otherwise the key is already superseded;
-/// 5. a tombstoned key accepts only a strictly greater revision, which re-creates a live record.
-///
-/// `Ok(None)` means the map must not change (idempotent replay); `Ok(Some(fence))` is the new
-/// authoritative fence to insert.
+/// Inserts an absent key (subject to `max_fences`), returns `Ok(None)` on exact same-authority
+/// replay, or supersedes with a strictly greater revision from a different authority or after a
+/// tombstone.
 ///
 /// # Errors
 ///
-/// Returns [`AuthorityFenceError`] for the rule 3/4/5 rejections and for exhausted capacity.
+/// Returns [`AuthorityFenceError`] on replay conflict, stale/superseded revision, or capacity exhaustion.
 pub fn record_authority_fence(
     fences: &BTreeMap<AuthorityFenceKey, AuthorityFence>,
     key: AuthorityFenceKey,
@@ -146,19 +138,12 @@ pub fn record_authority_fence(
     }
 }
 
-/// Deterministic `authority.release` transition shared by every consensus path.
-///
-/// A live record may be released only by its recorded `owner_instance_id` at the exact recorded
-/// revision; the release tombstones the key, clearing the owner and retaining the revision as an
-/// ABA floor. Releasing an already tombstoned key at the exact floor is an idempotent replay.
-///
-/// `Ok(None)` means the tombstone already exists (no change); `Ok(Some(fence))` is the tombstone
-/// to insert.
+/// Apply deterministic `authority.release`, tombstoning a live record at its exact revision and
+/// owner or returning `Ok(None)` on idempotent tombstone replay.
 ///
 /// # Errors
 ///
-/// Returns [`AuthorityFenceError::NotFound`] for unknown keys and
-/// [`AuthorityFenceError::NotOwner`]/[`AuthorityFenceError::Superseded`] for fence violations.
+/// Returns [`AuthorityFenceError`] on missing key, non-owner release, or mismatched revision.
 pub fn release_authority_fence(
     fences: &BTreeMap<AuthorityFenceKey, AuthorityFence>,
     key: AuthorityFenceKey,

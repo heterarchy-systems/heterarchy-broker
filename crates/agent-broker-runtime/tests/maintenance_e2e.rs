@@ -28,7 +28,6 @@ fn state_owner() -> Result<(StateOwnerHandle, TempDir), Box<dyn Error>> {
     let state_path = directory.path().join("broker-state.json");
     let repository = JournaledBrokerStateRepository::new(
         state_path,
-        None,
         JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?,
     );
     let consensus = StandaloneConsensusAdapter::new(repository)?;
@@ -191,15 +190,14 @@ fn maintenance_reaps_stale_member_and_requeues_owned_lease() -> Result<(), Box<d
         52_000,
     )?;
     let SuccessPayload::TaskClaimed {
-        task_id: reclaimed_id,
-        lease_epoch,
+        claimed: Some(lease),
         ..
     } = reclaimed
     else {
         return Err("reclaim must return TaskClaimed payload".into());
     };
-    assert_eq!(reclaimed_id.as_ref(), Some(&task_id));
-    assert_eq!(lease_epoch, Some(LeaseEpoch::new(2)));
+    assert_eq!(lease.task_id, task_id);
+    assert_eq!(lease.lease_epoch, LeaseEpoch::new(2));
     Ok(())
 }
 
@@ -233,12 +231,13 @@ fn maintenance_prunes_expired_completed_task_and_releases_identity() -> Result<(
         2_000,
     )?;
     let SuccessPayload::TaskClaimed {
-        lease_epoch: Some(lease_epoch),
+        claimed: Some(lease),
         ..
     } = claim
     else {
-        return Err("claim must return lease epoch".into());
+        return Err("claim must return lease payload".into());
     };
+    let lease_epoch = lease.lease_epoch;
     dispatch(
         &owner,
         BrokerRequest::CompleteTask(CompleteTaskRequest {

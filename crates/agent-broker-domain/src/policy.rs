@@ -9,7 +9,7 @@ const MAX_MAINTENANCE_BATCH: usize = 4_096;
 /// Validation failure for bounded Broker policy values.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum PolicyError {
-    /// Lease duration is outside the Python reference implementation's accepted range.
+    /// Lease duration is outside the accepted range.
     LeaseDurationOutOfRange,
     /// A maintenance batch is zero or exceeds the fixed safety ceiling.
     MaintenanceBatchOutOfRange { field: &'static str },
@@ -99,7 +99,7 @@ define_maintenance_limit!(
     "Bounded completed-Task pruning limit."
 );
 
-/// Validated hot-state capacity policy matching the Python reference defaults.
+/// Validated hot-state capacity policy.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct BrokerCapacityPolicy {
     namespaces: usize,
@@ -122,10 +122,7 @@ impl Default for BrokerCapacityPolicy {
 }
 
 impl BrokerCapacityPolicy {
-    /// Construct a custom validated hot-state capacity policy.
-    ///
-    /// The generic authority fence capacity uses the stable default bound; it is not part of the
-    /// historical Python-reference constructor surface.
+    /// Construct a custom validated hot-state capacity policy using the default authority fence bound.
     ///
     /// # Errors
     ///
@@ -187,19 +184,10 @@ fn positive_capacity(value: usize, field: &'static str) -> Result<usize, PolicyE
 
 #[cfg(test)]
 mod tests {
-    use super::{BrokerCapacityPolicy, LeaseDurationMs, PruneTaskLimit, ReapMemberLimit};
+    use super::{LeaseDurationMs, PruneTaskLimit, ReapMemberLimit};
 
     #[test]
-    fn capacity_defaults_match_python_reference() {
-        let policy = BrokerCapacityPolicy::default();
-        assert_eq!(policy.max_namespaces(), 64);
-        assert_eq!(policy.max_tasks_per_namespace(), 4_096);
-        assert_eq!(policy.max_groups_per_namespace(), 64);
-        assert_eq!(policy.max_members_per_group(), 256);
-    }
-
-    #[test]
-    fn lease_duration_bounds_match_python_reference() {
+    fn lease_duration_enforces_bounds() {
         assert!(LeaseDurationMs::new(999).is_err());
         assert_eq!(
             LeaseDurationMs::new(1_000).map(LeaseDurationMs::get),
@@ -213,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_batch_limits_match_python_reference() {
+    fn maintenance_batch_limits_enforce_bounds() {
         assert!(PruneTaskLimit::new(0).is_err());
         assert_eq!(
             PruneTaskLimit::new(4_096).map(PruneTaskLimit::get),

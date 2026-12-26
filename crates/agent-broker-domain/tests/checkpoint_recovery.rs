@@ -88,11 +88,8 @@ fn claim(
     let BrokerMutationResult::TaskClaim(claim) = claimed.result else {
         return Err("claim result must be TaskClaim".into());
     };
-    Ok((
-        claim.task_id.ok_or("claim must return a task")?,
-        lease_id,
-        claim.lease_epoch.ok_or("claim must return a lease epoch")?,
-    ))
+    let lease = claim.claimed.ok_or("claim must return a task")?;
+    Ok((lease.task_id, lease_id, lease.lease_epoch))
 }
 
 #[test]

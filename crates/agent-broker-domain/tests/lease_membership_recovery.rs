@@ -126,8 +126,11 @@ fn leave_requeues_member_owned_lease_and_next_claim_advances_epoch() -> Result<(
     let BrokerMutationResult::TaskClaim(reclaimed) = reclaimed.result else {
         return Err("reclaim result must be TaskClaim".into());
     };
-    assert_eq!(reclaimed.task_id.as_ref(), Some(&task_id));
-    assert_eq!(reclaimed.lease_epoch, Some(LeaseEpoch::new(2)));
+    let lease = reclaimed
+        .claimed
+        .ok_or("reclaim must return lease payload")?;
+    assert_eq!(lease.task_id, task_id);
+    assert_eq!(lease.lease_epoch, LeaseEpoch::new(2));
     Ok(())
 }
 
@@ -193,8 +196,11 @@ fn stale_reap_requeues_member_owned_lease_for_surviving_member() -> Result<(), B
     let BrokerMutationResult::TaskClaim(reclaimed) = reclaimed.result else {
         return Err("reclaim result must be TaskClaim".into());
     };
-    assert_eq!(reclaimed.task_id.as_ref(), Some(&task_id));
-    assert_eq!(reclaimed.lease_epoch, Some(LeaseEpoch::new(2)));
+    let lease = reclaimed
+        .claimed
+        .ok_or("reclaim must return lease payload")?;
+    assert_eq!(lease.task_id, task_id);
+    assert_eq!(lease.lease_epoch, LeaseEpoch::new(2));
     Ok(())
 }
 
@@ -218,7 +224,10 @@ fn unrelated_member_join_does_not_fence_existing_active_lease() -> Result<(), Bo
     let BrokerMutationResult::TaskClaim(claim) = claimed.result else {
         return Err("claim result must be TaskClaim".into());
     };
-    let lease_epoch = claim.lease_epoch.ok_or("lease epoch must exist")?;
+    let lease_epoch = claim
+        .claimed
+        .ok_or("claim must return lease payload")?
+        .lease_epoch;
 
     let joined = machine.apply(BrokerCommand::JoinConsumerGroup(JoinConsumerGroupCommand {
         group_id: group_id.clone(),

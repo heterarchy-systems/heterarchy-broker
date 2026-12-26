@@ -8,12 +8,11 @@ use crate::RuntimeError;
 /// Exclusive process ownership guard for one standalone Broker state path.
 #[derive(Debug)]
 pub struct BrokerStateProcessLock {
-    lock_path: PathBuf,
     file: File,
 }
 
 impl BrokerStateProcessLock {
-    /// Acquire the Python-compatible `<state suffix>.lock` path non-blockingly.
+    /// Acquire the `<state>.lock` path non-blockingly.
     ///
     /// # Errors
     ///
@@ -49,13 +48,7 @@ impl BrokerStateProcessLock {
             let _ = file.unlock();
             return Err(error);
         }
-        Ok(Self { lock_path, file })
-    }
-
-    /// Borrow the lock file path for diagnostics.
-    #[must_use]
-    pub fn lock_path(&self) -> &Path {
-        &self.lock_path
+        Ok(Self { file })
     }
 }
 
@@ -107,7 +100,7 @@ mod tests {
     use super::lock_path_for;
 
     #[test]
-    fn lock_path_matches_python_suffix_contract() {
+    fn lock_path_appends_lock_suffix() {
         assert_eq!(
             lock_path_for(Path::new("broker-state.json")),
             Path::new("broker-state.json.lock")

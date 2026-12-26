@@ -13,8 +13,8 @@ use crate::filesystem_durability::{
     append_synced, fsync_compatible, truncate_synced, write_snapshot_atomic,
 };
 use crate::journal_v1::{
-    CommandSessionOwnerTransition, JournalMutation, encode_command_session_owner_transition,
-    encode_journal_mutation_with_schema_version,
+    CommandSessionOwnerTransition, JournalRecord, OwnerTransitionJournalRecord,
+    encode_command_session_owner_transition, encode_journal_mutation_with_schema_version,
 };
 use crate::snapshot_v1::{SCHEMA_VERSION, SESSION_OWNER_SCHEMA_VERSION};
 use crate::{
@@ -126,15 +126,11 @@ pub struct JournaledBrokerStateRepository {
 }
 
 impl JournaledBrokerStateRepository {
-    /// Construct a repository using the Python-compatible default journal path when omitted.
+    /// Construct a repository using the Python-compatible default journal path.
     #[must_use]
-    pub fn new(
-        snapshot_path: impl Into<PathBuf>,
-        journal_path: Option<PathBuf>,
-        policy: JournalCompactionPolicy,
-    ) -> Self {
+    pub fn new(snapshot_path: impl Into<PathBuf>, policy: JournalCompactionPolicy) -> Self {
         let snapshot_path = snapshot_path.into();
-        let journal_path = journal_path.unwrap_or_else(|| default_journal_path(&snapshot_path));
+        let journal_path = default_journal_path(&snapshot_path);
         Self {
             snapshot_path,
             journal_path,
@@ -145,6 +141,13 @@ impl JournaledBrokerStateRepository {
             command_session_owners: Vec::new(),
             commit_position: 0,
         }
+    }
+
+    /// Override the default journal path (used for explicit recovery/fault tests).
+    #[must_use]
+    pub fn with_journal_path(mut self, journal_path: impl Into<PathBuf>) -> Self {
+        self.journal_path = journal_path.into();
+        self
     }
 
     /// Borrow the configured snapshot path.
@@ -365,18 +368,13 @@ impl BrokerStateRepository for JournaledBrokerStateRepository {
         let next_commit_position = self.commit_position.checked_add(1).ok_or_else(|| {
             StorageError::InvalidFormat("standalone commit position is exhausted".to_owned())
         })?;
-        let mutation = JournalMutation {
+        let record = JournalRecord::CommandSessionOwner(OwnerTransitionJournalRecord {
             term: state.term(),
             revision: state.revision(),
-            standalone_commit_position: Some(next_commit_position),
-            namespaces: Vec::new(),
-            tasks: Vec::new(),
-            deleted_tasks: Vec::new(),
-            groups: Vec::new(),
-            authority_fences: Vec::new(),
-            command_session_owner_transition: Some(transition.clone()),
-        };
-        if !apply_journal_mutation(&mut candidate, mutation)? {
+            standalone_commit_position: next_commit_position,
+            transition: transition.clone(),
+        });
+        if !apply_journal_mutation(&mut candidate, record)? {
             return Ok(());
         }
         if self.compaction_deferred {
@@ -503,7 +501,7 @@ mod tests {
     use super::default_journal_path;
 
     #[test]
-    fn default_journal_path_matches_python_suffix_behavior() {
+    fn default_journal_path_appends_journal_suffix() {
         assert_eq!(
             default_journal_path(Path::new("broker-state.json")),
             Path::new("broker-state.json.journal")

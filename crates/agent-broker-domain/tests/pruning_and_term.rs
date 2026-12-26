@@ -90,8 +90,9 @@ fn claim_and_complete(
     let BrokerMutationResult::TaskClaim(claim) = claimed.result else {
         return Err("claim result must be TaskClaim".into());
     };
-    let task_id = claim.task_id.ok_or("expected a ready task")?;
-    let lease_epoch = claim.lease_epoch.ok_or("claim must contain lease epoch")?;
+    let lease = claim.claimed.ok_or("expected a ready task")?;
+    let task_id = lease.task_id;
+    let lease_epoch = lease.lease_epoch;
     machine.apply(BrokerCommand::CompleteTask(CompleteTaskCommand {
         task_id: task_id.clone(),
         group_id: worker.group_id.clone(),
@@ -238,7 +239,10 @@ fn term_advance_fences_old_term_and_allows_current_term_completion() -> Result<(
     let BrokerMutationResult::TaskClaim(claim) = claimed.result else {
         return Err("claim result must be TaskClaim".into());
     };
-    let lease_epoch = claim.lease_epoch.ok_or("claim must contain lease epoch")?;
+    let lease_epoch = claim
+        .claimed
+        .ok_or("claim must contain lease payload")?
+        .lease_epoch;
 
     let before_advance = machine.state().revision();
     let advanced = machine.apply(BrokerCommand::AdvanceTerm(AdvanceTermCommand {

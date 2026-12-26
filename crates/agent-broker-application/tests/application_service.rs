@@ -72,8 +72,9 @@ fn application_service_runs_typed_task_lifecycle_through_consensus_boundary()
         now_ms: TimestampMs::new(2_000),
         lease_duration: LeaseDurationMs::new(1_000)?,
     })?;
-    assert_eq!(claimed.task_id.as_ref(), Some(&task_id));
-    let lease_epoch = claimed.lease_epoch.ok_or("claim must return lease epoch")?;
+    let lease = claimed.claimed.ok_or("claim must return lease payload")?;
+    assert_eq!(lease.task_id, task_id);
+    let lease_epoch = lease.lease_epoch;
 
     let completed = service.complete_task(CompleteTaskInput {
         task_id,

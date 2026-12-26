@@ -210,9 +210,7 @@ impl Consumer {
         self.revision
     }
 
-    /// Export this member into the logical persistence/replication checkpoint contract.
-    #[must_use]
-    pub fn checkpoint(&self) -> MemberCheckpoint {
+    fn checkpoint(&self) -> MemberCheckpoint {
         MemberCheckpoint {
             member_id: self.id.clone(),
             capabilities: self.capabilities.clone(),
@@ -684,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_normalization_matches_python_reference() -> Result<(), Box<dyn Error>> {
+    fn capabilities_are_deduplicated_and_sorted() -> Result<(), Box<dyn Error>> {
         let capabilities = Capabilities::new(["review", "code", "review"])?;
         let values = capabilities
             .as_slice()

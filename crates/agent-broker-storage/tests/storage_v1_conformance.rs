@@ -12,8 +12,8 @@ use agent_broker_domain::{
     Revision, TaskId, TaskObjective, TaskResult, Term, TimestampMs,
 };
 use agent_broker_storage::{
-    JournalMutation, StorageError, apply_journal_mutation, decode_journal_mutation,
-    decode_snapshot, encode_journal_mutation, encode_snapshot,
+    DomainJournalMutation, JournalRecord, StorageError, apply_journal_mutation,
+    decode_journal_mutation, decode_snapshot, encode_journal_mutation, encode_snapshot,
 };
 use serde_json::Value;
 
@@ -133,8 +133,9 @@ fn add_completed_task(
         return Err("claim result must be TaskClaim".into());
     };
     let lease_epoch = claim
-        .lease_epoch
-        .ok_or("completed claim must return lease epoch")?;
+        .claimed
+        .ok_or("completed claim must return lease payload")?
+        .lease_epoch;
     apply_and_record(
         machine,
         BrokerCommand::CompleteTask(CompleteTaskCommand {
@@ -240,8 +241,8 @@ fn authority_checkpoint(
 fn authority_mutation(
     revision: Revision,
     authority_fences: Vec<AuthorityFenceCheckpoint>,
-) -> JournalMutation {
-    JournalMutation {
+) -> JournalRecord {
+    JournalRecord::Domain(DomainJournalMutation {
         term: Term::INITIAL,
         revision,
         standalone_commit_position: None,
@@ -250,8 +251,7 @@ fn authority_mutation(
         deleted_tasks: Vec::new(),
         groups: Vec::new(),
         authority_fences,
-        command_session_owner_transition: None,
-    }
+    })
 }
 
 fn assert_rejected_authority_transition(
@@ -474,7 +474,12 @@ fn replay_rejects_backward_term_and_entity_revision_rollback_transactionally()
         &mut checkpoint,
         decode_journal_mutation(frames[1])?
     )?);
-    let mut rollback = decode_journal_mutation(frames[2])?;
+    let mut rollback = match decode_journal_mutation(frames[2])? {
+        JournalRecord::Domain(mutation) => mutation,
+        JournalRecord::CommandSessionOwner(_) => {
+            return Err("expected domain journal mutation".into());
+        }
+    };
     let group = rollback
         .groups
         .first_mut()
@@ -482,7 +487,7 @@ fn replay_rejects_backward_term_and_entity_revision_rollback_transactionally()
     group.revision = Revision::new(0);
     let before_rollback = checkpoint.clone();
     assert!(matches!(
-        apply_journal_mutation(&mut checkpoint, rollback),
+        apply_journal_mutation(&mut checkpoint, JournalRecord::Domain(rollback)),
         Err(StorageError::EntityRevisionRollback { .. })
     ));
     assert_eq!(checkpoint, before_rollback);
@@ -556,7 +561,7 @@ fn schema_v1_journal_cannot_downgrade_after_typed_owner_commit() {
             owner_epoch: 1,
             owner_instance_id: "owner-current".to_owned(),
         });
-    let mutation = JournalMutation {
+    let mutation = JournalRecord::Domain(DomainJournalMutation {
         term: checkpoint.term,
         revision: Revision::new(1),
         standalone_commit_position: None,
@@ -565,8 +570,7 @@ fn schema_v1_journal_cannot_downgrade_after_typed_owner_commit() {
         deleted_tasks: Vec::new(),
         groups: Vec::new(),
         authority_fences: Vec::new(),
-        command_session_owner_transition: None,
-    };
+    });
     let before = checkpoint.clone();
     assert!(matches!(
         apply_journal_mutation(&mut checkpoint, mutation),

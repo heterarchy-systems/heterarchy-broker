@@ -37,6 +37,9 @@ WORKDIR /var/lib/agent-broker
 EXPOSE 8811/tcp 8812/tcp 18811/tcp
 VOLUME ["/var/lib/agent-broker"]
 
+# NOTE: Liveness probe only (succeeds on partitioned followers). Use the operations listener
+# `/readiness` endpoint on port 8812 (mapped to 9811 in heterarchy-gateway/compose.yml) to verify
+# leader write-readiness.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
     CMD ["/usr/local/bin/agentbrokerd", "health", "--host", "127.0.0.1", "--port", "8811", "--timeout-ms", "2000"]
 

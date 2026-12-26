@@ -7,8 +7,8 @@ use agent_broker_domain::commands::{
     ReapStaleMembersCommand, RenewTaskLeaseCommand,
 };
 use agent_broker_domain::results::{
-    BrokerMutationResult, CompletedTasksPrunedResult, ConsumerGroupResult, HeartbeatResult,
-    MutationMetadata, NamespaceResult, StaleMembersReapedResult, TaskClaimResult,
+    BrokerMutationResult, ClaimedTaskLease, CompletedTasksPrunedResult, ConsumerGroupResult,
+    HeartbeatResult, MutationMetadata, NamespaceResult, StaleMembersReapedResult, TaskClaimResult,
     TaskCompletedResult, TaskLeaseRenewedResult, TaskPublishedResult, TermAdvancedResult,
 };
 use agent_broker_domain::{
@@ -60,7 +60,7 @@ fn broker_business_error_round_trips_as_application_data() -> Result<(), Box<dyn
 }
 
 #[test]
-fn replicated_claim_rejects_partial_optional_payload() -> Result<(), Box<dyn std::error::Error>> {
+fn replicated_claim_rejects_partial_optional_payload() {
     let malformed = serde_json::json!({
         "status": "success",
         "payload": {
@@ -75,9 +75,7 @@ fn replicated_claim_rejects_partial_optional_payload() -> Result<(), Box<dyn std
             "generation": 1
         }
     });
-    let decoded: ReplicatedBrokerResponseV1 = serde_json::from_value(malformed)?;
-    assert!(decoded.into_application_result().is_err());
-    Ok(())
+    assert!(serde_json::from_value::<ReplicatedBrokerResponseV1>(malformed).is_err());
 }
 
 fn sample_commands() -> Result<Vec<BrokerCommand>, Box<dyn std::error::Error>> {
@@ -206,12 +204,14 @@ fn sample_results() -> Result<Vec<BrokerMutationResult>, Box<dyn std::error::Err
         }),
         BrokerMutationResult::TaskClaim(TaskClaimResult {
             metadata,
-            task_id: Some(TaskId::new("task-1")?),
-            objective: Some(TaskObjective::new("compile the release")?),
-            task_revision: Some(Revision::new(5)),
-            lease_id: Some(LeaseId::new("lease-1")?),
-            lease_epoch: Some(LeaseEpoch::new(1)),
-            lease_expires_at_ms: Some(TimestampMs::new(31_400)),
+            claimed: Some(ClaimedTaskLease {
+                task_id: TaskId::new("task-1")?,
+                objective: TaskObjective::new("compile the release")?,
+                task_revision: Revision::new(5),
+                lease_id: LeaseId::new("lease-1")?,
+                lease_epoch: LeaseEpoch::new(1),
+                lease_expires_at_ms: TimestampMs::new(31_400),
+            }),
             generation: Generation::new(1),
         }),
         BrokerMutationResult::TaskLeaseRenewed(TaskLeaseRenewedResult {

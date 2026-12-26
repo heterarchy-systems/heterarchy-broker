@@ -160,9 +160,10 @@ fn run_lease_lifecycle(
     else {
         return Err("claim returned the wrong result variant".into());
     };
-    assert_eq!(claimed.task_id.as_ref(), Some(&fixture.task_id));
-    assert_eq!(claimed.lease_expires_at_ms, Some(TimestampMs::new(3_000)));
-    let lease_epoch = claimed.lease_epoch.ok_or("claim must return lease epoch")?;
+    let lease = claimed.claimed.ok_or("claim must return lease payload")?;
+    assert_eq!(lease.task_id, fixture.task_id);
+    assert_eq!(lease.lease_expires_at_ms, TimestampMs::new(3_000));
+    let lease_epoch = lease.lease_epoch;
 
     let DispatchResult::TaskLeaseRenewed(renewed) = fixture.dispatcher.dispatch(
         BrokerRequest::RenewTaskLease(RenewTaskLeaseRequest {

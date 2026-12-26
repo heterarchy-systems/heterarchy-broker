@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -134,10 +135,12 @@ struct ServeClusterArgs {
     /// Directory containing `ca.pem`, `node-{id}.pem`, and `node-{id}-key.pem` for mandatory Raft mTLS.
     #[arg(long)]
     raft_tls_dir: PathBuf,
-    #[arg(long, default_value_t = false)]
-    bootstrap: bool,
     #[arg(long)]
-    state_path: Option<PathBuf>,
+    bootstrap: bool,
+    /// Absolute path to this node's durable redb Raft store. Required so Raft vote/log state can
+    /// never silently fall back to a CWD-relative path.
+    #[arg(long)]
+    state_path: PathBuf,
     #[arg(long, default_value_t = DEFAULT_MAX_FRAME_BYTES)]
     max_frame_bytes: usize,
     #[arg(long, default_value_t = DEFAULT_MAX_CONNECTIONS)]
@@ -215,10 +218,11 @@ fn health(args: &HealthArgs) -> Result<(), Box<dyn Error>> {
 
 fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let maintenance_policy = maintenance_policy(&args.maintenance)?;
-    let state_path = args.state_path.unwrap_or_else(default_state_path);
+    let state_path =
+        resolve_standalone_state_path(args.state_path, env::var_os("HOME").as_deref())?;
     let _state_lock = BrokerStateProcessLock::acquire(&state_path)?;
     let repository =
-        JournaledBrokerStateRepository::new(state_path, None, JournalCompactionPolicy::default());
+        JournaledBrokerStateRepository::new(state_path, JournalCompactionPolicy::default());
     let consensus = StandaloneConsensusAdapter::new(repository)?;
     let initial_term = consensus.term();
     let initial_revision = consensus.revision();
@@ -300,9 +304,7 @@ fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
 
 fn serve_cluster(args: ServeClusterArgs) -> Result<(), Box<dyn Error>> {
     let maintenance_policy = maintenance_policy(&args.maintenance)?;
-    let state_path = args
-        .state_path
-        .unwrap_or_else(|| default_cluster_state_path(args.node_id));
+    let state_path = validate_cluster_state_path(args.state_path)?;
     let _state_lock = BrokerStateProcessLock::acquire(&state_path)?;
     let nodes = parse_cluster_nodes(&args.raft_nodes)?;
     let consensus = ClusterRaftConsensusAdapter::open(ClusterRaftConfig::new(
@@ -439,16 +441,79 @@ fn maintenance_policy(
     )?)
 }
 
-fn default_state_path() -> PathBuf {
-    env::var_os("HOME").map_or_else(
-        || PathBuf::from(".agentbroker/broker-state.json"),
-        |home| PathBuf::from(home).join(".agentbroker/broker-state.json"),
-    )
+fn resolve_standalone_state_path(
+    explicit: Option<PathBuf>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    if let Some(path) = explicit {
+        if path.as_os_str().is_empty() {
+            return Err("--state-path must not be empty".into());
+        }
+        return Ok(path);
+    }
+    let Some(home) = home.filter(|value| !value.is_empty()) else {
+        return Err("HOME must be set to an absolute path when --state-path is omitted".into());
+    };
+    let home = Path::new(home);
+    if !home.is_absolute() {
+        return Err("HOME must be an absolute path when --state-path is omitted".into());
+    }
+    Ok(home.join(".agentbroker/broker-state.json"))
 }
 
-fn default_cluster_state_path(node_id: u64) -> PathBuf {
-    env::var_os("HOME").map_or_else(
-        || PathBuf::from(format!(".agentbroker/cluster-node-{node_id}.redb")),
-        |home| PathBuf::from(home).join(format!(".agentbroker/cluster-node-{node_id}.redb")),
-    )
+fn validate_cluster_state_path(path: PathBuf) -> Result<PathBuf, Box<dyn Error>> {
+    if path.as_os_str().is_empty() {
+        return Err("--state-path must not be empty".into());
+    }
+    if !path.is_absolute() {
+        return Err("--state-path must be an absolute path in cluster mode".into());
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    use clap::Parser;
+
+    use super::{Cli, resolve_standalone_state_path, validate_cluster_state_path};
+
+    #[test]
+    fn standalone_state_path_fails_fast_without_absolute_home() {
+        assert!(resolve_standalone_state_path(None, None).is_err());
+        assert!(resolve_standalone_state_path(None, Some(OsStr::new(""))).is_err());
+        assert!(resolve_standalone_state_path(None, Some(OsStr::new("relative/home"))).is_err());
+        assert!(resolve_standalone_state_path(Some(PathBuf::new()), None).is_err());
+        let resolved = resolve_standalone_state_path(None, Some(OsStr::new("/var/lib/broker")));
+        assert_eq!(
+            resolved.ok(),
+            Some(PathBuf::from(
+                "/var/lib/broker/.agentbroker/broker-state.json"
+            ))
+        );
+    }
+
+    #[test]
+    fn cluster_state_path_is_required_and_must_be_absolute() {
+        let missing = Cli::try_parse_from([
+            "agentbrokerd",
+            "serve-cluster",
+            "--node-id",
+            "1",
+            "--raft-node",
+            "1=127.0.0.1:18811",
+            "--raft-node",
+            "2=127.0.0.1:18812",
+            "--raft-node",
+            "3=127.0.0.1:18813",
+            "--raft-tls-dir",
+            "/tmp/tls",
+        ]);
+        assert!(missing.is_err());
+        assert!(validate_cluster_state_path(PathBuf::new()).is_err());
+        assert!(validate_cluster_state_path(PathBuf::from("relative/raft.redb")).is_err());
+        assert!(validate_cluster_state_path(PathBuf::from("/var/lib/broker/raft.redb")).is_ok());
+    }
 }

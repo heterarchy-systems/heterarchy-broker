@@ -28,6 +28,7 @@ name = "agent-broker-consensus"
 version = "0.1.0"
 dependencies = [
  "agent-broker-application",
+ "agent-broker-consensus",
  "agent-broker-domain",
  "agent-broker-storage",
  "openraft",

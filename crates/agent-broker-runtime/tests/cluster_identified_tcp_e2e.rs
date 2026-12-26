@@ -130,30 +130,21 @@ impl RunningTcpCluster {
             (2, addresses[1].to_string()),
             (3, addresses[2].to_string()),
         ]);
-        let node_one_config = ClusterRaftConfig::new(
-            1,
-            directory.path().join("node-1.redb"),
-            addresses[0],
-            nodes.clone(),
-            tls.clone(),
-            true,
-        )?;
-        let node_two_config = ClusterRaftConfig::new(
-            2,
-            directory.path().join("node-2.redb"),
-            addresses[1],
-            nodes.clone(),
-            tls.clone(),
-            false,
-        )?;
-        let node_three_config = ClusterRaftConfig::new(
-            3,
-            directory.path().join("node-3.redb"),
-            addresses[2],
-            nodes,
-            tls,
-            false,
-        )?;
+        let mut configs = Vec::with_capacity(3);
+        for (idx, &addr) in addresses.iter().enumerate() {
+            let id = u64::try_from(idx + 1)?;
+            configs.push(ClusterRaftConfig::new(
+                id,
+                directory.path().join(format!("node-{id}.redb")),
+                addr,
+                nodes.clone(),
+                tls.clone(),
+                id == 1,
+            )?);
+        }
+        let [node_one_config, node_two_config, node_three_config] = configs
+            .try_into()
+            .map_err(|_| "expected exactly three cluster configs")?;
 
         let mut reservations = reservations.into_iter();
         let node_one_port = reservations.next().ok_or("missing node 1 reservation")?;
@@ -1213,6 +1204,42 @@ fn seed_command_session(
     Ok(after.revision.get())
 }
 
+fn relay_one_ndjson_round_trip(
+    listener: &TcpListener,
+    backend_address: SocketAddr,
+    client_read_timeout: Duration,
+    label: &str,
+) -> std::io::Result<(BufReader<TcpStream>, Vec<u8>)> {
+    let (client, _peer) = listener.accept()?;
+    client.set_read_timeout(Some(client_read_timeout))?;
+    client.set_write_timeout(Some(CLIENT_TIMEOUT))?;
+    let mut client_reader = BufReader::new(client);
+    let mut request = Vec::new();
+    client_reader.read_until(b'\n', &mut request)?;
+    if request.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("{label}: incomplete client request frame"),
+        ));
+    }
+
+    let backend = TcpStream::connect(backend_address)?;
+    backend.set_read_timeout(Some(CLIENT_TIMEOUT))?;
+    backend.set_write_timeout(Some(CLIENT_TIMEOUT))?;
+    let mut backend_reader = BufReader::new(backend);
+    backend_reader.get_mut().write_all(&request)?;
+    backend_reader.get_mut().flush()?;
+    let mut response = Vec::new();
+    backend_reader.read_until(b'\n', &mut response)?;
+    if response.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("{label}: incomplete backend response frame"),
+        ));
+    }
+    Ok((client_reader, response))
+}
+
 fn spawn_response_hold_proxy(
     backend_address: SocketAddr,
     marker_path: PathBuf,
@@ -1222,34 +1249,8 @@ fn spawn_response_hold_proxy(
     let proxy = thread::Builder::new()
         .name("agent-broker-hold-client-response-proxy".to_owned())
         .spawn(move || -> std::io::Result<()> {
-            let (client, _peer) = listener.accept()?;
-            client.set_read_timeout(Some(CLUSTER_WAIT))?;
-            client.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-            let mut client_reader = BufReader::new(client);
-            let mut request = Vec::new();
-            client_reader.read_until(b'\n', &mut request)?;
-            if request.last() != Some(&b'\n') {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "proxy did not receive a complete durable-client request frame",
-                ));
-            }
-
-            let backend = TcpStream::connect(backend_address)?;
-            backend.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-            backend.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-            let mut backend_reader = BufReader::new(backend);
-            backend_reader.get_mut().write_all(&request)?;
-            backend_reader.get_mut().flush()?;
-            let mut response = Vec::new();
-            backend_reader.read_until(b'\n', &mut response)?;
-            if response.last() != Some(&b'\n') {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "backend did not produce a complete durable-client response frame",
-                ));
-            }
-
+            let (mut client_reader, _response) =
+                relay_one_ndjson_round_trip(&listener, backend_address, CLUSTER_WAIT, "hold")?;
             let mut marker = std::fs::File::create(marker_path)?;
             marker.write_all(b"backend-response-complete\n")?;
             marker.flush()?;
@@ -1277,34 +1278,12 @@ fn spawn_drop_first_response_proxy(
         .name("agent-broker-drop-first-response-proxy".to_owned())
         .spawn(move || -> std::io::Result<()> {
             for attempt in 0..2 {
-                let (client, _peer) = listener.accept()?;
-                client.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-                client.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-                let mut client_reader = BufReader::new(client);
-                let mut request = Vec::new();
-                client_reader.read_until(b'\n', &mut request)?;
-                if request.last() != Some(&b'\n') {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "retry proxy did not receive a complete request frame",
-                    ));
-                }
-
-                let backend = TcpStream::connect(backend_address)?;
-                backend.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-                backend.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-                let mut backend_reader = BufReader::new(backend);
-                backend_reader.get_mut().write_all(&request)?;
-                backend_reader.get_mut().flush()?;
-                let mut response = Vec::new();
-                backend_reader.read_until(b'\n', &mut response)?;
-                if response.last() != Some(&b'\n') {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "backend did not produce a complete retry response frame",
-                    ));
-                }
-
+                let (mut client_reader, response) = relay_one_ndjson_round_trip(
+                    &listener,
+                    backend_address,
+                    CLIENT_TIMEOUT,
+                    "drop-first",
+                )?;
                 if attempt == 0 {
                     client_reader.get_mut().shutdown(Shutdown::Both)?;
                 } else {
@@ -1327,33 +1306,12 @@ fn spawn_drop_all_responses_proxy(
         .name("agent-broker-drop-all-responses-proxy".to_owned())
         .spawn(move || -> std::io::Result<()> {
             for _ in 0..attempts {
-                let (client, _peer) = listener.accept()?;
-                client.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-                client.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-                let mut client_reader = BufReader::new(client);
-                let mut request = Vec::new();
-                client_reader.read_until(b'\n', &mut request)?;
-                if request.last() != Some(&b'\n') {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "retry exhaustion proxy did not receive a complete request frame",
-                    ));
-                }
-
-                let backend = TcpStream::connect(backend_address)?;
-                backend.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-                backend.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-                let mut backend_reader = BufReader::new(backend);
-                backend_reader.get_mut().write_all(&request)?;
-                backend_reader.get_mut().flush()?;
-                let mut response = Vec::new();
-                backend_reader.read_until(b'\n', &mut response)?;
-                if response.last() != Some(&b'\n') {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "backend did not produce a complete retry exhaustion response frame",
-                    ));
-                }
+                let (mut client_reader, _response) = relay_one_ndjson_round_trip(
+                    &listener,
+                    backend_address,
+                    CLIENT_TIMEOUT,
+                    "drop-all",
+                )?;
                 client_reader.get_mut().shutdown(Shutdown::Both)?;
             }
             Ok(())
@@ -1393,33 +1351,12 @@ fn drop_response_after_backend_completion(
     let proxy = thread::Builder::new()
         .name("agent-broker-drop-client-response-proxy".to_owned())
         .spawn(move || -> std::io::Result<()> {
-            let (client, _peer) = listener.accept()?;
-            client.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-            client.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-            let mut client_reader = BufReader::new(client);
-            let mut request = Vec::new();
-            client_reader.read_until(b'\n', &mut request)?;
-            if request.last() != Some(&b'\n') {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "proxy did not receive a complete Broker request frame",
-                ));
-            }
-
-            let backend = TcpStream::connect(backend_address)?;
-            backend.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-            backend.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-            let mut backend_reader = BufReader::new(backend);
-            backend_reader.get_mut().write_all(&request)?;
-            backend_reader.get_mut().flush()?;
-            let mut response = Vec::new();
-            backend_reader.read_until(b'\n', &mut response)?;
-            if response.last() != Some(&b'\n') {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "backend did not produce a complete Broker response frame",
-                ));
-            }
+            let (mut client_reader, _response) = relay_one_ndjson_round_trip(
+                &listener,
+                backend_address,
+                CLIENT_TIMEOUT,
+                "drop-once",
+            )?;
             client_reader.get_mut().shutdown(Shutdown::Both)
         })?;
 
@@ -1449,17 +1386,33 @@ fn assert_broker_error<T: std::fmt::Debug>(
 }
 
 fn reserve_three_ports() -> Result<(Vec<TcpListener>, [SocketAddr; 3]), Box<dyn Error>> {
-    let mut listeners = Vec::with_capacity(3);
-    let mut addresses = Vec::with_capacity(3);
-    for _ in 0..3 {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        addresses.push(listener.local_addr()?);
-        listeners.push(listener);
+    let first = TcpListener::bind("127.0.0.1:0")?;
+    let second = TcpListener::bind("127.0.0.1:0")?;
+    let third = TcpListener::bind("127.0.0.1:0")?;
+    let addresses = [
+        first.local_addr()?,
+        second.local_addr()?,
+        third.local_addr()?,
+    ];
+    Ok((vec![first, second, third], addresses))
+}
+
+fn poll_progress(
+    node: &mut ClusterRaftConsensusAdapter,
+    description: &str,
+    predicate: impl Fn(&agent_broker_consensus::ClusterRaftProgress) -> bool,
+) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + CLUSTER_WAIT;
+    loop {
+        let progress = node.progress()?;
+        if predicate(&progress) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("{description}: {progress:?}").into());
+        }
+        thread::sleep(POLL_INTERVAL);
     }
-    let addresses: [SocketAddr; 3] = addresses
-        .try_into()
-        .map_err(|_| "failed to reserve exactly three Raft ports")?;
-    Ok((listeners, addresses))
 }
 
 fn wait_for_cluster(
@@ -1467,58 +1420,27 @@ fn wait_for_cluster(
     voters: &BTreeSet<u64>,
     leader: u64,
 ) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    loop {
-        let progress = node.progress()?;
-        if progress.voters == *voters && progress.current_leader == Some(leader) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "cluster did not converge for node {}: {progress:?}",
-                progress.node_id
-            )
-            .into());
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
+    poll_progress(node, "cluster did not converge", |progress| {
+        progress.voters == *voters && progress.current_leader == Some(leader)
+    })
 }
 
 fn wait_for_revision(
     node: &mut ClusterRaftConsensusAdapter,
     revision: u64,
 ) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    loop {
-        let progress = node.progress()?;
-        if progress.broker_revision.get() >= revision
-            && progress.applied_index == progress.committed_index
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(
-                format!("node did not reach Broker revision {revision}: {progress:?}").into(),
-            );
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
+    poll_progress(
+        node,
+        &format!("node did not reach Broker revision {revision}"),
+        |progress| {
+            progress.broker_revision.get() >= revision
+                && progress.applied_index == progress.committed_index
+        },
+    )
 }
 
 fn wait_for_state_owner_drain(owner: &StateOwnerHandle) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    loop {
-        let load = owner.load();
-        if load.active_jobs == 0 && load.queued_jobs == 0 {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(
-                format!("state owner did not drain after connection churn: {load:?}").into(),
-            );
-        }
-        thread::yield_now();
-    }
+    wait_for_state_owner_load(owner, 0, 0)
 }
 
 fn wait_for_state_owner_load(

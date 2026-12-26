@@ -182,9 +182,12 @@ fn prepare_restart_fixture(
         lease_duration_ms: 30_000,
     }))?;
     let lease_epoch = match claim {
-        BrokerMutationResult::TaskClaim(result) => result
-            .lease_epoch
-            .ok_or("expected the queued task to be leased before restart")?,
+        BrokerMutationResult::TaskClaim(result) => {
+            result
+                .claimed
+                .ok_or("expected the queued task to be leased before restart")?
+                .lease_epoch
+        }
         other => return Err(format!("unexpected claim result: {other:?}").into()),
     };
 

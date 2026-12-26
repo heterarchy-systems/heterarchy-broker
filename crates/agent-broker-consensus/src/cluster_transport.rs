@@ -220,7 +220,7 @@ pub(crate) struct RaftRpcServerHandle {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     load: Arc<RaftRpcLoad>,
-    accept_thread: Option<JoinHandle<io::Result<()>>>,
+    accept_thread: JoinHandle<io::Result<()>>,
     worker_threads: Vec<JoinHandle<io::Result<()>>>,
 }
 
@@ -245,10 +245,7 @@ impl RaftRpcServerHandle {
 
     pub(crate) fn stop(mut self) -> io::Result<()> {
         self.stop.store(true, Ordering::Release);
-        let accept_result = match self.accept_thread.take() {
-            Some(thread) => join_rpc_thread(thread, "Raft RPC accept thread panicked"),
-            None => Ok(()),
-        };
+        let accept_result = join_rpc_thread(self.accept_thread, "Raft RPC accept thread panicked");
         let mut worker_result = Ok(());
         for thread in self.worker_threads.drain(..) {
             if let Err(error) = join_rpc_thread(thread, "Raft RPC worker thread panicked") {
@@ -332,7 +329,7 @@ pub(crate) fn start_raft_rpc_server(
         local_addr,
         stop,
         load,
-        accept_thread: Some(accept_thread),
+        accept_thread,
         worker_threads,
     })
 }

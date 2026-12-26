@@ -145,12 +145,13 @@ impl ClusterOperationsObserver {
         let broker_server = self.broker_server.load();
         let state_owner = self.state_owner.load();
         let consensus = self.consensus.readiness();
+        let consensus_status = consensus.status();
         let state_owner_saturated = state_owner.queued_jobs >= state_owner.capacity;
         let live = broker_server.serving;
         let reason = if !live {
             ClusterOperationsReason::BrokerServerNotServing
         } else if !consensus.is_write_ready() {
-            ClusterOperationsReason::Consensus(consensus.status)
+            ClusterOperationsReason::Consensus(consensus_status)
         } else if state_owner_saturated {
             ClusterOperationsReason::StateOwnerSaturated
         } else {
@@ -158,10 +159,11 @@ impl ClusterOperationsObserver {
         };
         let write_ready = reason == ClusterOperationsReason::Ready;
         let maintenance_authority = write_ready
-            && consensus
-                .progress
-                .as_ref()
-                .is_some_and(|progress| progress.current_leader == Some(progress.node_id));
+            && matches!(
+                &consensus,
+                ClusterRaftReadiness::Ready(progress)
+                    if progress.current_leader == Some(progress.node_id)
+            );
         ClusterOperationsSnapshot {
             live,
             write_ready,
@@ -646,9 +648,9 @@ fn snapshot_json(operation: &'static str, snapshot: &ClusterOperationsSnapshot) 
             "saturated": snapshot.state_owner.queued_jobs >= snapshot.state_owner.capacity,
         },
         "consensus": {
-            "status": snapshot.consensus.status.as_str(),
+            "status": snapshot.consensus.status().as_str(),
             "write_ready": snapshot.consensus.is_write_ready(),
-            "progress": snapshot.consensus.progress.as_ref().map(progress_json),
+            "progress": snapshot.consensus.progress().map(progress_json),
         },
     })
 }

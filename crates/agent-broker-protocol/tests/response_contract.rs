@@ -43,34 +43,19 @@ fn empty_claim_preserves_none_fields_required_by_python_wire_contract() -> Resul
             term: Term::INITIAL,
             revision: Revision::new(9),
         },
-        task_id: None,
-        objective: None,
-        task_revision: None,
-        lease_id: None,
-        lease_epoch: None,
-        lease_expires_at_ms: None,
+        claimed: None,
         generation: Generation::new(3),
     }));
 
     let SuccessPayload::TaskClaimed {
-        task_id,
-        objective,
-        task_revision,
-        lease_id,
-        lease_epoch,
-        lease_expires_at_ms,
+        claimed,
         generation,
         ..
     } = payload
     else {
         return Err("expected task claim payload".into());
     };
-    assert!(task_id.is_none());
-    assert!(objective.is_none());
-    assert!(task_revision.is_none());
-    assert!(lease_id.is_none());
-    assert!(lease_epoch.is_none());
-    assert!(lease_expires_at_ms.is_none());
+    assert!(claimed.is_none());
     assert_eq!(generation, Generation::new(3));
     Ok(())
 }

@@ -423,7 +423,7 @@ async fn probe_operations(
         };
         let value = serde_json::from_slice::<Value>(&frame)
             .map_err(|error| invalid_operations(node.node_id, format!("invalid JSON: {error}")))?;
-        validate_readiness(node, &value).map(|ready| ready.is_some())
+        validate_readiness(node, &value)
     };
     match timeout_at(deadline, operation).await {
         Ok(result) => result,

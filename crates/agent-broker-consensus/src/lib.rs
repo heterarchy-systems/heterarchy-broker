@@ -5,7 +5,9 @@ mod cluster_diagnostics;
 mod cluster_raft;
 mod cluster_tls;
 mod cluster_transport;
+#[cfg(any(test, feature = "test-support"))]
 mod one_node_network;
+#[cfg(any(test, feature = "test-support"))]
 mod one_node_raft;
 mod raft_log_storage;
 mod raft_observation;
@@ -24,6 +26,7 @@ pub use cluster_raft::{
     ClusterRaftReadiness, ClusterRaftReadinessStatus,
 };
 pub use cluster_tls::ClusterRaftTlsConfig;
+#[cfg(any(test, feature = "test-support"))]
 pub use one_node_raft::{OneNodeRaftConfig, OneNodeRaftConsensusAdapter, OneNodeRaftProgress};
 pub use raft_type_config::{AgentBrokerRaftNodeId, AgentBrokerRaftTypeConfig};
 pub use replicated_command::{ReplicatedBrokerCommandV1, ReplicatedCommandError};

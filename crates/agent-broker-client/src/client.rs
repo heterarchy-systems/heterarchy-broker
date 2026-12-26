@@ -201,17 +201,12 @@ impl BrokerClient {
         result
     }
 
-    /// Send one mutation through protocol-v2 with caller-owned durable command identity.
-    ///
-    /// The client deliberately does not advance sequences or retry automatically. Reusing a
-    /// session after process restart is safe only when the caller has durably persisted the last
-    /// issued sequence. After `COMMIT_OUTCOME_UNKNOWN`, retry only the exact same identity and
-    /// request content.
+    /// Send a protocol-v2 mutation with caller-managed durable command identity (no auto-retry).
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError`] for invalid identified requests, connection/write/read failures,
-    /// protocol mismatch, or a stable Broker error including `COMMIT_OUTCOME_UNKNOWN`.
+    /// Returns [`ClientError`] on invalid request, transport/protocol failure, or Broker error
+    /// (including `COMMIT_OUTCOME_UNKNOWN`).
     pub fn execute_identified(
         &mut self,
         identity: &CommandIdentity,
@@ -242,18 +237,13 @@ impl BrokerClient {
         result
     }
 
-    /// Reserve and execute one protocol-v3 mutation using durable local write-ahead state.
-    ///
-    /// Automatic retry is deliberately narrow: transport failures and Broker `UNKNOWN` outcomes
-    /// retry only the exact persisted owner/session/sequence/request and only up to `policy`.
-    /// `COMMITTED` Broker errors durably consume the sequence; `REJECTED` errors durably release the
-    /// in-flight command without advancing it. Protocol/local-state errors are never auto-retried.
+    /// Reserve and execute a protocol-v3 mutation with durable write-ahead state, retrying only
+    /// transport and `UNKNOWN` outcomes up to `policy`.
     ///
     /// # Errors
     ///
-    /// Returns [`DurableExecutionError`] for durable reservation/acknowledgment failure or the final
-    /// client/Broker outcome. When retry attempts are exhausted on an ambiguous outcome, the exact
-    /// in-flight record remains durable for explicit later recovery.
+    /// Returns [`DurableExecutionError`] on store failure or final client/Broker error; unresolved
+    /// ambiguous commands remain persisted for explicit recovery.
     pub fn execute_durable(
         &mut self,
         store: &mut DurableClientSessionStore,
@@ -367,17 +357,13 @@ impl BrokerClient {
         result
     }
 
-    /// Record or succeed one generic authority fence through protocol-v3.
-    ///
-    /// `revision` is the caller's exact monotonic record value (arbitrary values >= 1, including
-    /// gaps), not a compare-and-increment counter. `request_id` correlation reproduces the exact
-    /// deterministic transition on replay but is not a dedup guarantee. No automatic retry.
+    /// Record or supersede a generic authority fence via protocol-v3 using the caller's exact
+    /// monotonic `revision` (no auto-retry).
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError`] for transport/protocol failures or stable Broker rejection such as
-    /// `CONFLICT` (same authority, different revision), `STALE_FENCE` (superseded), or
-    /// `CAPACITY_EXCEEDED`.
+    /// Returns [`ClientError`] on transport/protocol failure or Broker rejection (`CONFLICT`,
+    /// `STALE_FENCE`, `CAPACITY_EXCEEDED`).
     pub fn authority_record(
         &mut self,
         key: AuthorityFenceKey,
@@ -913,12 +899,7 @@ pub(crate) fn task_claim_result(payload: SuccessPayload) -> Result<TaskClaimResu
     let SuccessPayload::TaskClaimed {
         term,
         revision,
-        task_id,
-        objective,
-        task_revision,
-        lease_id,
-        lease_epoch,
-        lease_expires_at_ms,
+        claimed,
         generation,
     } = payload
     else {
@@ -926,12 +907,7 @@ pub(crate) fn task_claim_result(payload: SuccessPayload) -> Result<TaskClaimResu
     };
     Ok(TaskClaimResult {
         metadata: metadata(term, revision),
-        task_id,
-        objective,
-        task_revision,
-        lease_id,
-        lease_epoch,
-        lease_expires_at_ms,
+        claimed,
         generation,
     })
 }

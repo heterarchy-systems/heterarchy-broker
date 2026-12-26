@@ -1,13 +1,43 @@
-use crate::{SessionOwnerEpoch, SessionOwnerInstanceId};
+use crate::{SessionOwnerBinding, SessionOwnerEpoch, SessionOwnerInstanceId};
 
 /// Committed owner identity of one command session at a linearizable read point.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CommandSessionOwnerRecord {
-    /// Broker-authoritative owner epoch.
-    pub owner_epoch: SessionOwnerEpoch,
-    /// Owner instance that acquired `owner_epoch`; absent for a session that was created by a
-    /// legacy identified mutation before any acquisition.
-    pub owner_instance_id: Option<SessionOwnerInstanceId>,
+    /// Broker-authoritative owner binding; `owner_epoch > 1` without an instance ID is
+    /// unrepresentable.
+    pub binding: SessionOwnerBinding,
+}
+
+impl CommandSessionOwnerRecord {
+    #[must_use]
+    pub const fn legacy_initial() -> Self {
+        Self {
+            binding: SessionOwnerBinding::LegacyInitial,
+        }
+    }
+
+    #[must_use]
+    pub const fn acquired(
+        owner_epoch: SessionOwnerEpoch,
+        owner_instance_id: SessionOwnerInstanceId,
+    ) -> Self {
+        Self {
+            binding: SessionOwnerBinding::Acquired {
+                owner_epoch,
+                owner_instance_id,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn owner_epoch(&self) -> SessionOwnerEpoch {
+        self.binding.owner_epoch()
+    }
+
+    #[must_use]
+    pub const fn owner_instance_id(&self) -> Option<&SessionOwnerInstanceId> {
+        self.binding.owner_instance_id()
+    }
 }
 
 /// Read-only result of `owner.status`.

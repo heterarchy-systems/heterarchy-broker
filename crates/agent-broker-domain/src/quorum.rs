@@ -70,33 +70,18 @@ mod tests {
     use super::QuorumPolicy;
 
     #[test]
-    fn one_node_matches_python_reference() {
-        let policy = QuorumPolicy::new(1);
-        assert_eq!(policy.map(QuorumPolicy::majority), Ok(1));
-        assert_eq!(policy.map(QuorumPolicy::tolerated_failures), Ok(0));
-        assert_eq!(policy.map(QuorumPolicy::has_high_availability), Ok(false));
-        assert_eq!(policy.map(QuorumPolicy::has_odd_membership), Ok(true));
-    }
-
-    #[test]
-    fn three_nodes_match_python_reference() {
-        let policy = QuorumPolicy::new(3);
-        assert_eq!(policy.map(QuorumPolicy::majority), Ok(2));
-        assert_eq!(policy.map(QuorumPolicy::tolerated_failures), Ok(1));
-        assert_eq!(policy.map(QuorumPolicy::has_high_availability), Ok(true));
-        assert_eq!(policy.map(QuorumPolicy::has_odd_membership), Ok(true));
-    }
-
-    #[test]
-    fn two_nodes_require_both_nodes_for_quorum() {
-        let policy = QuorumPolicy::new(2);
-        assert_eq!(policy.map(QuorumPolicy::majority), Ok(2));
-        assert_eq!(policy.map(QuorumPolicy::tolerated_failures), Ok(0));
-        assert_eq!(policy.map(QuorumPolicy::has_odd_membership), Ok(false));
-    }
-
-    #[test]
-    fn zero_nodes_are_rejected() {
+    fn quorum_policy_computes_majority_and_rejects_zero_nodes() {
         assert!(QuorumPolicy::new(0).is_err());
+        for (nodes, majority, tolerated, ha, odd) in [
+            (1, 1, 0, false, true),
+            (2, 2, 0, false, false),
+            (3, 2, 1, true, true),
+        ] {
+            let policy = QuorumPolicy::new(nodes);
+            assert_eq!(policy.map(QuorumPolicy::majority), Ok(majority));
+            assert_eq!(policy.map(QuorumPolicy::tolerated_failures), Ok(tolerated));
+            assert_eq!(policy.map(QuorumPolicy::has_high_availability), Ok(ha));
+            assert_eq!(policy.map(QuorumPolicy::has_odd_membership), Ok(odd));
+        }
     }
 }

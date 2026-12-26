@@ -238,7 +238,7 @@ impl StaticClusterRouter {
     pub fn discover_write_leader(&self) -> Result<StaticClusterNode, StaticClusterRoutingError> {
         let mut ready = Vec::with_capacity(1);
         for node in self.config.nodes {
-            if let Some(()) = probe_operations(
+            if probe_operations(
                 node,
                 self.config.timeout,
                 self.config.max_response_frame_bytes,
@@ -502,9 +502,9 @@ fn probe_operations(
     node: StaticClusterNode,
     timeout: Duration,
     max_response_frame_bytes: usize,
-) -> Result<Option<()>, StaticClusterRoutingError> {
+) -> Result<bool, StaticClusterRoutingError> {
     let Ok(mut stream) = TcpStream::connect_timeout(&node.operations_address, timeout) else {
-        return Ok(None);
+        return Ok(false);
     };
     if stream.set_nodelay(true).is_err()
         || stream.set_read_timeout(Some(timeout)).is_err()
@@ -512,12 +512,12 @@ fn probe_operations(
         || stream.write_all(OPERATIONS_READINESS_REQUEST).is_err()
         || stream.flush().is_err()
     {
-        return Ok(None);
+        return Ok(false);
     }
     let mut reader = BufReader::new(stream);
     let frame = match read_bounded_operations_frame(&mut reader, max_response_frame_bytes) {
         Ok(frame) => frame,
-        Err(OperationsReadError::Transport) => return Ok(None),
+        Err(OperationsReadError::Transport) => return Ok(false),
         Err(OperationsReadError::FrameTooLarge) => {
             return Err(invalid_operations(
                 node.node_id,
@@ -533,7 +533,7 @@ fn probe_operations(
 pub(crate) fn validate_readiness(
     node: StaticClusterNode,
     value: &Value,
-) -> Result<Option<()>, StaticClusterRoutingError> {
+) -> Result<bool, StaticClusterRoutingError> {
     let object = value
         .as_object()
         .ok_or_else(|| invalid_operations(node.node_id, "response must be a JSON object"))?;
@@ -550,7 +550,7 @@ pub(crate) fn validate_readiness(
         .and_then(Value::as_bool)
         .ok_or_else(|| invalid_operations(node.node_id, "write_ready must be boolean"))?;
     if !write_ready {
-        return Ok(None);
+        return Ok(false);
     }
     if object.get("live").and_then(Value::as_bool) != Some(true)
         || object.get("reason").and_then(Value::as_str) != Some("ready")
@@ -596,7 +596,7 @@ pub(crate) fn validate_readiness(
             ),
         ));
     }
-    Ok(Some(()))
+    Ok(true)
 }
 
 fn invalid_operations(node_id: u64, reason: impl Into<String>) -> StaticClusterRoutingError {

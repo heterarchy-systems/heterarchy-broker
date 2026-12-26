@@ -137,14 +137,35 @@ fn assert_owner_status(
     let Some(owner) = status.owner.as_ref() else {
         return Err("expected an authoritative command-session owner".into());
     };
-    assert_eq!(owner.owner_epoch.get(), expected_epoch);
+    assert_eq!(owner.owner_epoch().get(), expected_epoch);
     assert_eq!(
         owner
-            .owner_instance_id
-            .as_ref()
+            .owner_instance_id()
             .map(SessionOwnerInstanceId::as_str),
         Some(expected_instance)
     );
+    Ok(())
+}
+
+fn open_journaled(
+    snapshot_path: std::path::PathBuf,
+    max_records: u64,
+) -> Result<StandaloneConsensusAdapter<JournaledBrokerStateRepository>, Box<dyn Error>> {
+    let policy = JournalCompactionPolicy::new(max_records, 64 * 1024 * 1024)?;
+    Ok(StandaloneConsensusAdapter::new(
+        JournaledBrokerStateRepository::new(snapshot_path, policy),
+    )?)
+}
+
+fn assert_broker_err<T>(
+    result: Result<T, agent_broker_application::BrokerError>,
+    expected: BrokerErrorCode,
+    message: &str,
+) -> Result<(), Box<dyn Error>> {
+    let Err(error) = result else {
+        return Err(message.into());
+    };
+    assert_eq!(error.code(), expected);
     Ok(())
 }
 
@@ -235,7 +256,7 @@ fn fsynced_standalone_mutations_survive_adapter_restart() -> Result<(), Box<dyn 
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("broker-state.json");
     let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
     adapter.propose(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
         namespace_id: NamespaceId::new("project-a")?,
@@ -251,7 +272,7 @@ fn fsynced_standalone_mutations_survive_adapter_restart() -> Result<(), Box<dyn 
     assert_eq!(adapter.revision(), Revision::new(2));
     drop(adapter);
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
     let restarted = StandaloneConsensusAdapter::new(repository)?;
     assert_eq!(restarted.revision(), Revision::new(2));
     assert!(
@@ -282,7 +303,7 @@ fn standalone_owner_acquisition_retries_exact_tuple_and_survives_restart()
     let owner_b = SessionOwnerInstanceId::new("owner-b")?;
     let owner_c = SessionOwnerInstanceId::new("owner-c")?;
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let journal_path = repository.journal_path().to_path_buf();
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
     let skipped_bootstrap = adapter.acquire_command_session_owner(
@@ -385,7 +406,7 @@ fn standalone_owner_fences_generic_record_and_release_after_promotion() -> Resul
     let snapshot_path = directory.path().join("owner-generic-fence.json");
     let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
     let session_id = CommandSessionId::new("owner-generic-fence")?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
     adapter.acquire_command_session_owner(
         session_id.clone(),
@@ -424,7 +445,7 @@ fn standalone_owner_fences_generic_record_and_release_after_promotion() -> Resul
     assert_eq!(release_error.code(), BrokerErrorCode::StaleFence);
     drop(adapter);
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
     let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     assert_owner_status(
         &restarted.command_session_owner_status(&session_id)?,
@@ -441,7 +462,7 @@ fn standalone_commit_position_advances_with_domain_mutations_after_owner_changes
     let snapshot_path = directory.path().join("owner-domain-commit-position.json");
     let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
     let session_id = CommandSessionId::new("owner-domain-position")?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
     adapter.acquire_command_session_owner(
         session_id.clone(),
@@ -465,7 +486,7 @@ fn standalone_commit_position_advances_with_domain_mutations_after_owner_changes
     );
     drop(adapter);
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
     let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     assert_owner_status(
         &restarted.command_session_owner_status(&session_id)?,
@@ -488,11 +509,8 @@ fn standalone_owner_pre_append_failure_does_not_promote_or_acknowledge()
     let snapshot_path = directory.path().join("owner-pre-append.json");
     let journal_path = directory.path().join("owner-pre-append.journal");
     let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let repository = JournaledBrokerStateRepository::new(
-        snapshot_path.clone(),
-        Some(journal_path.clone()),
-        policy,
-    );
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy)
+        .with_journal_path(journal_path.clone());
     let repository = OwnerCommitFaultRepository {
         inner: repository,
         fault: OwnerCommitFault::BeforeAppend,
@@ -514,8 +532,8 @@ fn standalone_owner_pre_append_failure_does_not_promote_or_acknowledge()
     drop(adapter);
 
     assert!(!journal_path.exists());
-    let repository =
-        JournaledBrokerStateRepository::new(snapshot_path, Some(journal_path.clone()), policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy)
+        .with_journal_path(journal_path.clone());
     let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     let status = restarted.command_session_owner_status(&session_id)?;
     assert!(status.owner.is_none());
@@ -532,11 +550,8 @@ fn standalone_owner_retries_a_durable_commit_after_lost_response_and_restart()
     let snapshot_path = directory.path().join("owner-response-loss.json");
     let journal_path = directory.path().join("owner-response-loss.journal");
     let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let repository = JournaledBrokerStateRepository::new(
-        snapshot_path.clone(),
-        Some(journal_path.clone()),
-        policy,
-    );
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy)
+        .with_journal_path(journal_path.clone());
     let repository = OwnerCommitFaultRepository {
         inner: repository,
         fault: OwnerCommitFault::AfterAppend,
@@ -558,8 +573,8 @@ fn standalone_owner_retries_a_durable_commit_after_lost_response_and_restart()
     drop(adapter);
 
     let journal_before_retry = fs::read(&journal_path)?;
-    let repository =
-        JournaledBrokerStateRepository::new(snapshot_path, Some(journal_path.clone()), policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy)
+        .with_journal_path(journal_path.clone());
     let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     assert_owner_status(
         &restarted.command_session_owner_status(&session_id)?,
@@ -596,7 +611,7 @@ fn standalone_owner_status_projects_the_exact_legacy_owner_without_mutation()
     let snapshot_path = directory.path().join("legacy-owner-state.json");
     let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
     let session_id = CommandSessionId::new(SESSION_ID)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
     let journal_path = repository.journal_path().to_path_buf();
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
     adapter.propose(legacy_owner_record(
@@ -617,111 +632,57 @@ fn standalone_owner_status_projects_the_exact_legacy_owner_without_mutation()
 }
 
 #[test]
-fn standalone_owner_verifies_the_archived_production_legacy_vector() -> Result<(), Box<dyn Error>> {
-    const SESSION_ID: &str = "orch-control-01a1ee0f0f2172a1b6913a926b1885f6";
-    const OWNER_INSTANCE_ID: &str = "orch-process-01a1f6a8373d7bb0a38f6b3084de473e";
-    const AUTHORITY_ID: &str = "orch-owner-auth-479d244b-7ae3-fdb5-5bea-2216ef7e0896";
-
-    let directory = tempdir()?;
-    let snapshot_path = directory.path().join("archived-legacy-owner.json");
-    let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let session_id = CommandSessionId::new(SESSION_ID)?;
-    let owner_instance_id = SessionOwnerInstanceId::new(OWNER_INSTANCE_ID)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
-    let mut adapter = StandaloneConsensusAdapter::new(repository)?;
-    adapter.propose(legacy_owner_record(
-        &session_id,
-        1,
-        AUTHORITY_ID,
-        OWNER_INSTANCE_ID,
-    )?)?;
-    assert_owner_status(
-        &adapter.command_session_owner_status(&session_id)?,
-        1,
-        OWNER_INSTANCE_ID,
-    )?;
-    assert_eq!(
-        adapter.acquire_command_session_owner(
-            session_id.clone(),
-            SessionOwnerEpoch::new(1)?,
-            owner_instance_id,
-        )?,
-        SessionOwnerEpoch::new(1)?,
-        "the production legacy record verifies the same owner at the same epoch"
-    );
-    drop(adapter);
-
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
-    let mut restarted = StandaloneConsensusAdapter::new(repository)?;
-    assert_owner_status(
-        &restarted.command_session_owner_status(&session_id)?,
-        1,
-        OWNER_INSTANCE_ID,
-    )?;
-    assert_eq!(
-        restarted
-            .command_session_owner_status(&session_id)?
-            .applied_index,
-        2
-    );
-    Ok(())
-}
-
-#[test]
 fn standalone_owner_verifies_legacy_same_instance_without_advancing_epoch()
 -> Result<(), Box<dyn Error>> {
-    const SESSION_ID: &str = "orch-control-00000000000000000000000000000001";
-    const LEGACY_AUTHORITY_ID: &str = "orch-owner-auth-903ded47-cd16-4075-3259-a144b016e449";
-
     let directory = tempdir()?;
-    let snapshot_path = directory.path().join("legacy-owner-verification.json");
-    let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let session_id = CommandSessionId::new(SESSION_ID)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
-    let mut adapter = StandaloneConsensusAdapter::new(repository)?;
-    adapter.propose(legacy_owner_record(
-        &session_id,
-        1,
-        LEGACY_AUTHORITY_ID,
-        "owner-C",
-    )?)?;
+    for (file, session_str, authority_id, owner_str) in [
+        (
+            "archived-legacy-owner.json",
+            "orch-control-01a1ee0f0f2172a1b6913a926b1885f6",
+            "orch-owner-auth-479d244b-7ae3-fdb5-5bea-2216ef7e0896",
+            "orch-process-01a1f6a8373d7bb0a38f6b3084de473e",
+        ),
+        (
+            "legacy-owner-verification.json",
+            "orch-control-00000000000000000000000000000001",
+            "orch-owner-auth-903ded47-cd16-4075-3259-a144b016e449",
+            "owner-C",
+        ),
+    ] {
+        let snapshot_path = directory.path().join(file);
+        let session_id = CommandSessionId::new(session_str)?;
+        let owner_instance_id = SessionOwnerInstanceId::new(owner_str)?;
+        let mut adapter = open_journaled(snapshot_path.clone(), 10_000)?;
+        adapter.propose(legacy_owner_record(
+            &session_id,
+            1,
+            authority_id,
+            owner_str,
+        )?)?;
+        assert_owner_status(
+            &adapter.command_session_owner_status(&session_id)?,
+            1,
+            owner_str,
+        )?;
+        assert_eq!(
+            adapter.acquire_command_session_owner(
+                session_id.clone(),
+                SessionOwnerEpoch::INITIAL,
+                owner_instance_id,
+            )?,
+            SessionOwnerEpoch::INITIAL,
+            "same-instance legacy verification promotes without taking a new epoch"
+        );
+        let status = adapter.command_session_owner_status(&session_id)?;
+        assert_eq!(status.applied_index, 2);
+        assert_owner_status(&status, 1, owner_str)?;
+        drop(adapter);
 
-    assert_eq!(
-        adapter.acquire_command_session_owner(
-            session_id.clone(),
-            SessionOwnerEpoch::new(1)?,
-            SessionOwnerInstanceId::new("owner-C")?,
-        )?,
-        SessionOwnerEpoch::new(1)?,
-        "same-instance legacy verification promotes without taking a new epoch"
-    );
-    assert_eq!(
-        adapter
-            .command_session_owner_status(&session_id)?
-            .applied_index,
-        2,
-        "same-instance promotion is a durable state transition even though epoch is unchanged"
-    );
-    assert_owner_status(
-        &adapter.command_session_owner_status(&session_id)?,
-        1,
-        "owner-C",
-    )?;
-    drop(adapter);
-
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
-    let mut restarted = StandaloneConsensusAdapter::new(repository)?;
-    assert_owner_status(
-        &restarted.command_session_owner_status(&session_id)?,
-        1,
-        "owner-C",
-    )?;
-    assert_eq!(
-        restarted
-            .command_session_owner_status(&session_id)?
-            .applied_index,
-        2
-    );
+        let mut restarted = open_journaled(snapshot_path, 10_000)?;
+        let restarted_status = restarted.command_session_owner_status(&session_id)?;
+        assert_owner_status(&restarted_status, 1, owner_str)?;
+        assert_eq!(restarted_status.applied_index, 2);
+    }
     Ok(())
 }
 
@@ -731,11 +692,11 @@ fn standalone_owner_rejects_a_generic_fence_without_the_canonical_owner_identity
     const SESSION_ID: &str = "orch-control-00000000000000000000000000000001";
 
     let directory = tempdir()?;
-    let snapshot_path = directory.path().join("unrelated-generic-fence.json");
-    let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
     let session_id = CommandSessionId::new(SESSION_ID)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
-    let mut adapter = StandaloneConsensusAdapter::new(repository)?;
+    let mut adapter = open_journaled(
+        directory.path().join("unrelated-generic-fence.json"),
+        10_000,
+    )?;
     adapter.propose(legacy_owner_record(
         &session_id,
         1,
@@ -743,22 +704,20 @@ fn standalone_owner_rejects_a_generic_fence_without_the_canonical_owner_identity
         "owner-C",
     )?)?;
 
-    let status = adapter.command_session_owner_status(&session_id);
-    let Err(status_error) = status else {
-        return Err("noncanonical generic authority must not appear as command owner".into());
-    };
-    assert_eq!(status_error.code(), BrokerErrorCode::StaleFence);
-
-    let acquisition = adapter.acquire_command_session_owner(
-        session_id,
-        SessionOwnerEpoch::new(1)?,
-        SessionOwnerInstanceId::new("owner-B")?,
-    );
-    let Err(acquisition_error) = acquisition else {
-        return Err("noncanonical generic authority must not be adopted".into());
-    };
-    assert_eq!(acquisition_error.code(), BrokerErrorCode::StaleFence);
-    Ok(())
+    assert_broker_err(
+        adapter.command_session_owner_status(&session_id),
+        BrokerErrorCode::StaleFence,
+        "noncanonical generic authority must not appear as command owner",
+    )?;
+    assert_broker_err(
+        adapter.acquire_command_session_owner(
+            session_id,
+            SessionOwnerEpoch::INITIAL,
+            SessionOwnerInstanceId::new("owner-B")?,
+        ),
+        BrokerErrorCode::StaleFence,
+        "noncanonical generic authority must not be adopted",
+    )
 }
 
 #[test]
@@ -769,10 +728,8 @@ fn standalone_owner_migrates_only_the_exact_legacy_tuple_and_blocks_generic_repl
 
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("legacy-owner-migration.json");
-    let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
     let session_id = CommandSessionId::new(SESSION_ID)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
-    let mut adapter = StandaloneConsensusAdapter::new(repository)?;
+    let mut adapter = open_journaled(snapshot_path.clone(), 10_000)?;
     adapter.propose(legacy_owner_record(
         &session_id,
         1,
@@ -781,73 +738,48 @@ fn standalone_owner_migrates_only_the_exact_legacy_tuple_and_blocks_generic_repl
     )?)?;
 
     let owner_b = SessionOwnerInstanceId::new("owner-B")?;
-    assert_eq!(
-        adapter.acquire_command_session_owner(
-            session_id.clone(),
-            SessionOwnerEpoch::new(1)?,
-            owner_b.clone(),
-        )?,
-        SessionOwnerEpoch::new(2)?,
-        "takeover must verify legacy owner-C@1 and advance exactly once"
-    );
-    assert_eq!(
-        adapter.acquire_command_session_owner(
-            session_id.clone(),
-            SessionOwnerEpoch::new(1)?,
-            owner_b.clone(),
-        )?,
-        SessionOwnerEpoch::new(2)?,
-        "exact retry must return the committed epoch"
-    );
-    assert_owner_status(
-        &adapter.command_session_owner_status(&session_id)?,
-        2,
-        "owner-B",
-    )?;
-    assert_eq!(
-        adapter
-            .command_session_owner_status(&session_id)?
-            .applied_index,
-        2
-    );
+    for _ in 0..2 {
+        assert_eq!(
+            adapter.acquire_command_session_owner(
+                session_id.clone(),
+                SessionOwnerEpoch::INITIAL,
+                owner_b.clone(),
+            )?,
+            SessionOwnerEpoch::new(2)?,
+        );
+    }
+    let status = adapter.command_session_owner_status(&session_id)?;
+    assert_owner_status(&status, 2, "owner-B")?;
+    assert_eq!(status.applied_index, 2);
     drop(adapter);
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
-    let mut restarted = StandaloneConsensusAdapter::new(repository)?;
-    assert_owner_status(
-        &restarted.command_session_owner_status(&session_id)?,
-        2,
-        "owner-B",
-    )?;
-    assert_eq!(
-        restarted
-            .command_session_owner_status(&session_id)?
-            .applied_index,
-        2
-    );
-    let generic_replay = restarted.propose(legacy_owner_record(
-        &session_id,
-        2,
-        "legacy-authority",
-        "owner-C",
-    )?);
-    let Err(error) = generic_replay else {
-        return Err("legacy generic acquisition must stay fenced after typed promotion".into());
-    };
-    assert_eq!(error.code(), BrokerErrorCode::StaleFence);
-    Ok(())
+    let mut restarted = open_journaled(snapshot_path, 10_000)?;
+    let restarted_status = restarted.command_session_owner_status(&session_id)?;
+    assert_owner_status(&restarted_status, 2, "owner-B")?;
+    assert_eq!(restarted_status.applied_index, 2);
+    assert_broker_err(
+        restarted.propose(legacy_owner_record(
+            &session_id,
+            2,
+            "legacy-authority",
+            "owner-C",
+        )?),
+        BrokerErrorCode::StaleFence,
+        "legacy generic acquisition must stay fenced after typed promotion",
+    )
 }
 
 #[test]
 fn standalone_typed_owner_survives_compacted_snapshot_as_schema_v2() -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("owner-snapshot-v2.json");
-    let policy = JournalCompactionPolicy::new(1, 64 * 1024 * 1024)?;
     let session_id = CommandSessionId::new("owner-session-compact")?;
-    let owner = SessionOwnerInstanceId::new("owner-compact")?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
-    let mut adapter = StandaloneConsensusAdapter::new(repository)?;
-    adapter.acquire_command_session_owner(session_id.clone(), SessionOwnerEpoch::INITIAL, owner)?;
+    let mut adapter = open_journaled(snapshot_path.clone(), 1)?;
+    adapter.acquire_command_session_owner(
+        session_id.clone(),
+        SessionOwnerEpoch::INITIAL,
+        SessionOwnerInstanceId::new("owner-compact")?,
+    )?;
     drop(adapter);
 
     let snapshot: serde_json::Value = serde_json::from_slice(&std::fs::read(&snapshot_path)?)?;
@@ -855,14 +787,12 @@ fn standalone_typed_owner_survives_compacted_snapshot_as_schema_v2() -> Result<(
     assert!(snapshot["command_session_owners"].is_array());
     assert_eq!(snapshot["standalone_commit_position"], 1);
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
-    let mut restarted = StandaloneConsensusAdapter::new(repository)?;
+    let mut restarted = open_journaled(snapshot_path, 1)?;
     assert_owner_status(
         &restarted.command_session_owner_status(&session_id)?,
         1,
         "owner-compact",
-    )?;
-    Ok(())
+    )
 }
 
 #[test]
@@ -878,11 +808,8 @@ fn standalone_owner_compaction_failure_defers_wal_growth_until_recovery()
     let owner_one = SessionOwnerInstanceId::new("deferred-instance-one")?;
     let session_two = CommandSessionId::new("deferred-owner-two")?;
     let owner_two = SessionOwnerInstanceId::new("deferred-instance-two")?;
-    let repository = JournaledBrokerStateRepository::new(
-        snapshot_path.clone(),
-        Some(journal_path.clone()),
-        policy,
-    );
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy)
+        .with_journal_path(journal_path.clone());
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
 
     // Force snapshot replacement to fail after the transition is fsynced to the WAL.
@@ -917,11 +844,8 @@ fn standalone_owner_compaction_failure_defers_wal_growth_until_recovery()
     fs::remove_dir(&snapshot_path)?;
     drop(adapter);
 
-    let repository = JournaledBrokerStateRepository::new(
-        snapshot_path.clone(),
-        Some(journal_path.clone()),
-        policy,
-    );
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy)
+        .with_journal_path(journal_path.clone());
     let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     assert_owner_status(
         &restarted.command_session_owner_status(&session_one)?,
@@ -1028,7 +952,7 @@ fn journaled_authority_fences_survive_restart_and_keep_their_floor() -> Result<(
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("authority-state.json");
     let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
     adapter.propose(record(5, "authority-a", "process-a")?)?;
     let revision_after_record = adapter.revision();
@@ -1047,7 +971,7 @@ fn journaled_authority_fences_survive_restart_and_keep_their_floor() -> Result<(
     drop(adapter);
 
     // Restart from the same journal: the tombstone floor survives the process.
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     assert_eq!(restarted.revision(), revision_after_release);
     assert_eq!(
@@ -1075,7 +999,7 @@ fn journaled_authority_fences_survive_restart_and_keep_their_floor() -> Result<(
     assert_eq!(recorded.recorded_revision, AuthorityRevision::new(6)?);
     drop(restarted);
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let final_adapter = StandaloneConsensusAdapter::new(repository)?;
     assert_eq!(
         final_adapter

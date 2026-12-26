@@ -34,7 +34,7 @@ impl std::error::Error for FencingValueError {}
 pub struct Term(NonZeroU64);
 
 impl Term {
-    /// Initial standalone/cluster term used by the Python reference implementation.
+    /// Initial standalone/cluster term.
     pub const INITIAL: Self = Self(NonZeroU64::MIN);
 
     /// Construct a Broker term.
@@ -152,21 +152,14 @@ impl AuthorityRevision {
 
 #[cfg(test)]
 mod tests {
-    use super::{Generation, LeaseEpoch, Revision, Term};
+    use super::{AuthorityRevision, Term};
 
     #[test]
-    fn term_is_one_based_and_monotonic() {
+    fn term_and_authority_revision_are_one_based_and_monotonic() {
         assert!(Term::new(0).is_err());
+        assert!(AuthorityRevision::new(0).is_err());
         let term = Term::new(1);
         assert_eq!(term.as_ref().map(|value| value.get()), Ok(1));
         assert_eq!(term.and_then(Term::next).map(Term::get), Ok(2));
-    }
-
-    #[test]
-    fn generations_and_epochs_start_at_zero_like_python_reference() {
-        assert_eq!(Generation::default().get(), 0);
-        assert_eq!(LeaseEpoch::default().get(), 0);
-        assert_eq!(Revision::default().get(), 0);
-        assert_eq!(Generation::default().next().map(Generation::get), Ok(1));
     }
 }

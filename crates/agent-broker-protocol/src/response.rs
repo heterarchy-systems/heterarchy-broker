@@ -1,9 +1,11 @@
 use agent_broker_application::{
-    BrokerError, BrokerErrorCode, BrokerErrorDisposition, SessionOwnerEpoch, SessionOwnerInstanceId,
+    BrokerError, BrokerErrorCode, BrokerErrorDisposition, CommandSessionOwnerRecord,
+    SessionOwnerEpoch,
 };
+use agent_broker_domain::results::ClaimedTaskLease;
 use agent_broker_domain::{
     AuthorityFenceKey, AuthorityRevision, ConsumerGroupId, ConsumerId, Generation, LeaseEpoch,
-    LeaseId, NamespaceId, Revision, TaskId, TaskObjective, TaskStatus, Term, TimestampMs,
+    LeaseId, NamespaceId, Revision, TaskId, TaskStatus, Term, TimestampMs,
 };
 
 use crate::{DispatchResult, RequestId};
@@ -48,12 +50,7 @@ pub enum SuccessPayload {
     TaskClaimed {
         term: Term,
         revision: Revision,
-        task_id: Option<TaskId>,
-        objective: Option<TaskObjective>,
-        task_revision: Option<Revision>,
-        lease_id: Option<LeaseId>,
-        lease_epoch: Option<LeaseEpoch>,
-        lease_expires_at_ms: Option<TimestampMs>,
+        claimed: Option<ClaimedTaskLease>,
         generation: Generation,
     },
     TaskLeaseRenewed {
@@ -77,8 +74,7 @@ pub enum SuccessPayload {
         owner_epoch: SessionOwnerEpoch,
     },
     SessionOwnerStatus {
-        owner_epoch: Option<SessionOwnerEpoch>,
-        owner_instance_id: Option<SessionOwnerInstanceId>,
+        owner: Option<CommandSessionOwnerRecord>,
         applied_index: u64,
     },
     AuthorityRecorded {
@@ -135,12 +131,7 @@ impl From<DispatchResult> for SuccessPayload {
             DispatchResult::TaskClaimed(result) => Self::TaskClaimed {
                 term: result.metadata.term,
                 revision: result.metadata.revision,
-                task_id: result.task_id,
-                objective: result.objective,
-                task_revision: result.task_revision,
-                lease_id: result.lease_id,
-                lease_epoch: result.lease_epoch,
-                lease_expires_at_ms: result.lease_expires_at_ms,
+                claimed: result.claimed,
                 generation: result.generation,
             },
             DispatchResult::TaskLeaseRenewed(result) => Self::TaskLeaseRenewed {
@@ -164,8 +155,7 @@ impl From<DispatchResult> for SuccessPayload {
                 Self::SessionOwnerAcquired { owner_epoch }
             }
             DispatchResult::SessionOwnerStatus(status) => Self::SessionOwnerStatus {
-                owner_epoch: status.owner.as_ref().map(|owner| owner.owner_epoch),
-                owner_instance_id: status.owner.and_then(|owner| owner.owner_instance_id),
+                owner: status.owner,
                 applied_index: status.applied_index,
             },
             DispatchResult::AuthorityRecorded(result) => Self::AuthorityRecorded {

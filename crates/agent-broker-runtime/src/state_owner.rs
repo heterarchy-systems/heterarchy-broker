@@ -184,17 +184,12 @@ impl StateOwnerHandle {
         }
     }
 
-    /// Return one authoritative read-only Consumer Group directory through the single state-owner
-    /// ordering boundary.
-    ///
-    /// The outer [`Result`] describes runtime queue/owner availability. The inner [`Result`]
-    /// preserves Broker read-authority errors such as cluster follower/quorum rejection without
-    /// flattening them into runtime failures.
+    /// Read the authoritative Consumer Group directory through the state-owner thread (preserving
+    /// Broker read-authority errors in the inner [`Result`]).
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] when the bounded state-owner queue cannot accept the read or the
-    /// owner thread drops the reply.
+    /// Returns [`RuntimeError`] when the state-owner queue is saturated or drops the reply.
     pub fn group_directory(
         &self,
     ) -> Result<Result<ConsumerGroupDirectory, BrokerError>, RuntimeError> {

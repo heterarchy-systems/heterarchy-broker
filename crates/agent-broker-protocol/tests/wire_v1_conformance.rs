@@ -109,12 +109,7 @@ fn lease_reference_responses() -> Result<Vec<BrokerResponse>, Box<dyn Error>> {
             SuccessPayload::TaskClaimed {
                 term: term()?,
                 revision: Revision::new(7),
-                task_id: None,
-                objective: None,
-                task_revision: None,
-                lease_id: None,
-                lease_epoch: None,
-                lease_expires_at_ms: None,
+                claimed: None,
                 generation: Generation::new(5),
             },
         ),

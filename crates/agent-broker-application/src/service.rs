@@ -642,18 +642,12 @@ where
         ))?)
     }
 
-    /// Record or succeed one generic authority fence through the consensus authority boundary.
-    ///
-    /// `revision` is the caller's exact monotonic record value, not a compare-and-increment
-    /// counter. Re-recording the same key with the same authority at the exact same revision is an
-    /// idempotent replay; a different revision is a conflict; a different authority succeeds only
-    /// with a strictly greater revision.
+    /// Record or supersede a generic authority fence with the caller's exact monotonic `revision`.
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] with `CONFLICT` for replay-binding violations, `STALE_FENCE` for
-    /// superseded records, `CAPACITY_EXCEEDED` when the bounded map is full, or when
-    /// consensus/persistence rejects the proposal.
+    /// Returns [`BrokerError`] on replay conflict (`CONFLICT`), superseded revision
+    /// (`STALE_FENCE`), capacity exhaustion (`CAPACITY_EXCEEDED`), or consensus failure.
     pub fn authority_record(
         &mut self,
         key: AuthorityFenceKey,

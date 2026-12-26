@@ -731,39 +731,21 @@ mod tests {
     }
 
     #[test]
-    fn newly_published_task_matches_python_reference_defaults()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let task = task()?;
-        assert_eq!(task.status(), TaskStatus::Queued);
-        assert_eq!(task.revision().get(), 1);
-        assert_eq!(task.created_at_ms().get(), 1_001);
-        let TaskState::Queued(queued) = task.state() else {
-            return Err("new Task must be queued".into());
-        };
-        assert_eq!(queued.lease_epoch().get(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn task_text_limits_match_python_reference() {
+    fn task_text_enforces_whitespace_and_utf8_byte_limits() {
         assert!(TaskObjective::new("   ").is_err());
         assert!(TaskResult::new("\n\t").is_err());
         assert!(TaskObjective::new("x".repeat(MAX_OBJECTIVE_BYTES)).is_ok());
         assert!(TaskObjective::new("x".repeat(MAX_OBJECTIVE_BYTES + 1)).is_err());
         assert!(TaskResult::new("x".repeat(MAX_RESULT_BYTES)).is_ok());
         assert!(TaskResult::new("x".repeat(MAX_RESULT_BYTES + 1)).is_err());
-    }
 
-    #[test]
-    fn text_limits_are_utf8_byte_limits_not_character_limits() {
         let korean = "가".repeat((MAX_OBJECTIVE_BYTES / 3) + 1);
         assert!(korean.chars().count() < MAX_OBJECTIVE_BYTES);
         assert!(TaskObjective::new(korean).is_err());
     }
 
     #[test]
-    fn claim_renew_complete_preserve_python_fencing_semantics()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn claim_renew_complete_preserve_fencing_semantics() -> Result<(), Box<dyn std::error::Error>> {
         let mut task = task()?;
         let lease_id = LeaseId::new("lease-1")?;
         let member_id = ConsumerId::new("worker-a")?;

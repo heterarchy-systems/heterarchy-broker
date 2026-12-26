@@ -44,7 +44,8 @@ impl OneNodeRaftConfig {
         }
     }
 
-    /// Override the number of committed logs between automatic snapshots.
+    /// Test/benchmark-only override for the number of committed logs between automatic snapshots
+    /// (not exposed by `agentbrokerd`).
     ///
     /// # Errors
     ///
@@ -81,12 +82,16 @@ pub struct OneNodeRaftProgress {
 
 /// Synchronous `ConsensusAdapter` facade backed by a real one-node `OpenRaft` engine.
 ///
+/// This type serves as the integration-test and benchmark oracle; production `agentbrokerd`
+/// wires `StandaloneConsensusAdapter` for `serve` and `ClusterRaftConsensusAdapter` for
+/// `serve-cluster`.
+///
 /// `OpenRaft` and its Tokio runtime live on a dedicated controller thread. This preserves the
 /// synchronous application boundary without ever nesting `Runtime::block_on` inside a caller's
 /// async executor. The actual Broker state remains exclusively owned by `BrokerStateMachine`.
 pub struct OneNodeRaftConsensusAdapter {
     requests: SyncSender<ControllerRequest>,
-    controller: Option<JoinHandle<()>>,
+    controller: JoinHandle<()>,
     term: Term,
     revision: Revision,
     poisoned: bool,
@@ -141,7 +146,7 @@ impl OneNodeRaftConsensusAdapter {
 
         Ok(Self {
             requests,
-            controller: Some(controller),
+            controller,
             term: progress.broker_term,
             revision: progress.broker_revision,
             poisoned: false,
@@ -184,13 +189,19 @@ impl OneNodeRaftConsensusAdapter {
     ///
     /// Returns [`BrokerError`] if the controller cannot complete shutdown or its thread cannot be
     /// joined cleanly.
-    pub fn shutdown(mut self) -> Result<(), BrokerError> {
+    pub fn shutdown(self) -> Result<(), BrokerError> {
         let shutdown_result = if self.poisoned {
             Ok(())
         } else {
             self.request(|sender| ControllerRequest::Shutdown { reply: sender })?
         };
-        let join_result = self.join_controller();
+        drop(self.requests);
+        let join_result = self.controller.join().map_err(|_| {
+            BrokerError::new(
+                BrokerErrorCode::InternalError,
+                "one-node Raft controller thread panicked",
+            )
+        });
         shutdown_result.and(join_result)
     }
 
@@ -219,18 +230,6 @@ impl OneNodeRaftConsensusAdapter {
             BrokerError::new(
                 BrokerErrorCode::PersistenceError,
                 format!("one-node Raft controller dropped the response: {error}"),
-            )
-        })
-    }
-
-    fn join_controller(&mut self) -> Result<(), BrokerError> {
-        let Some(controller) = self.controller.take() else {
-            return Ok(());
-        };
-        controller.join().map_err(|_| {
-            BrokerError::new(
-                BrokerErrorCode::InternalError,
-                "one-node Raft controller thread panicked",
             )
         })
     }
@@ -275,14 +274,6 @@ impl ConsensusAdapter for OneNodeRaftConsensusAdapter {
                 Err(error)
             }
         }
-    }
-}
-
-impl Drop for OneNodeRaftConsensusAdapter {
-    fn drop(&mut self) {
-        // Explicit `shutdown(self)` is the error-reporting path. Drop is deliberately non-blocking
-        // with respect to application correctness: dropping the request sender lets the controller
-        // observe disconnection, shut OpenRaft down, and exit. No mutation is acknowledged here.
     }
 }
 
@@ -481,10 +472,7 @@ impl RunningOneNodeRaft {
 
     async fn sync_broker_term_to_raft(&self) -> Result<(), BrokerError> {
         let raft_term = self.current_raft_term().await?;
-        let broker_term = self
-            .observation
-            .validated_term()
-            .map_err(|error| BrokerError::new(BrokerErrorCode::InternalError, error.to_string()))?;
+        let broker_term = self.observation.term();
         if raft_term < broker_term.get() {
             return Err(BrokerError::new(
                 BrokerErrorCode::PersistenceError,
@@ -582,10 +570,7 @@ impl RunningOneNodeRaft {
             .with_raft_state(|state| state.committed.map(|log_id| log_id.index))
             .await
             .map_err(raft_fatal_error)?;
-        let broker_term = self
-            .observation
-            .validated_term()
-            .map_err(|error| BrokerError::new(BrokerErrorCode::InternalError, error.to_string()))?;
+        let broker_term = self.observation.term();
         Ok(OneNodeRaftProgress {
             raft_term: metrics.current_term,
             last_log_index: metrics.last_log_index,

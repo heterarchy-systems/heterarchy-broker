@@ -64,57 +64,39 @@ fn snapshot_catch_up_policy_rejects_invalid_threshold_relationships() -> Result<
         true,
     )?;
 
-    let zero_interval = base.clone().with_snapshot_catch_up_policy(0, 16, 2);
-    assert!(zero_interval.is_err());
-
-    let equal_threshold = base.clone().with_snapshot_catch_up_policy(8, 8, 2);
-    assert!(equal_threshold.is_err());
-
-    let lower_threshold = base.with_snapshot_catch_up_policy(8, 7, 2);
-    assert!(lower_threshold.is_err());
+    assert!(
+        base.clone()
+            .with_snapshot_catch_up_policy(0, 16, 2)
+            .is_err()
+    );
+    assert!(base.clone().with_snapshot_catch_up_policy(8, 8, 2).is_err());
+    assert!(base.clone().with_snapshot_catch_up_policy(8, 7, 2).is_err());
+    assert!(
+        base.clone()
+            .with_rpc_connect_timeout(Duration::ZERO)
+            .is_err()
+    );
+    assert!(
+        base.with_rpc_connect_timeout(Duration::from_secs(31))
+            .is_err()
+    );
 
     let hostname_nodes = BTreeMap::from([
         (1, "raft-node-1:18001".to_owned()),
         (2, "127.0.0.1:18002".to_owned()),
         (3, "127.0.0.1:18003".to_owned()),
     ]);
-    let hostname = ClusterRaftConfig::new(
+    let Err(hostname_error) = ClusterRaftConfig::new(
         1,
         "unused-hostname-validation.redb",
         "127.0.0.1:18001".parse()?,
         hostname_nodes,
         validation_tls()?,
         true,
-    );
-    let Err(hostname_error) = hostname else {
+    ) else {
         return Err("cluster config unexpectedly accepted a DNS hostname peer".into());
     };
     assert_eq!(hostname_error.code(), BrokerErrorCode::InvalidRequest);
-
-    let timeout_nodes = BTreeMap::from([
-        (1, "127.0.0.1:18001".to_owned()),
-        (2, "127.0.0.1:18002".to_owned()),
-        (3, "127.0.0.1:18003".to_owned()),
-    ]);
-    let timeout_base = ClusterRaftConfig::new(
-        1,
-        "unused-connect-timeout-validation.redb",
-        "127.0.0.1:18001".parse()?,
-        timeout_nodes,
-        validation_tls()?,
-        true,
-    )?;
-    assert!(
-        timeout_base
-            .clone()
-            .with_rpc_connect_timeout(Duration::ZERO)
-            .is_err()
-    );
-    assert!(
-        timeout_base
-            .with_rpc_connect_timeout(Duration::from_secs(31))
-            .is_err()
-    );
     Ok(())
 }
 
@@ -280,6 +262,30 @@ impl Drop for AppendResponseSuppressionProxy {
     }
 }
 
+fn run_proxy_accept_loop(
+    listener: &TcpListener,
+    stop: &AtomicBool,
+    poll_interval: Duration,
+    mut handle_client: impl FnMut(TcpStream) -> io::Result<()>,
+) -> io::Result<()> {
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((client, _peer)) => {
+                if let Err(error) = handle_client(client)
+                    && !is_expected_proxy_disconnect(&error)
+                {
+                    return Err(error);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(poll_interval);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn run_append_response_suppression_proxy(
     listener: &TcpListener,
     backend_addr: SocketAddr,
@@ -288,27 +294,15 @@ fn run_append_response_suppression_proxy(
     completed_count: &AtomicU64,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((client, _peer)) => {
-                if let Err(error) = proxy_one_tls_rpc_with_response_suppression(
-                    client,
-                    backend_addr,
-                    suppression_armed,
-                    suppressed_count,
-                    completed_count,
-                ) && !is_expected_proxy_disconnect(&error)
-                {
-                    return Err(error);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(SUPPRESSION_PROXY_POLL_INTERVAL);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
+    run_proxy_accept_loop(listener, stop, SUPPRESSION_PROXY_POLL_INTERVAL, |client| {
+        proxy_one_tls_rpc_with_response_suppression(
+            client,
+            backend_addr,
+            suppression_armed,
+            suppressed_count,
+            completed_count,
+        )
+    })
 }
 
 #[test]
@@ -444,12 +438,11 @@ fn three_node_readiness_requires_current_leader_quorum_authority() -> Result<(),
     let follower_three_observer = node_three.observer();
 
     let leader_readiness = leader_observer.readiness();
-    assert_eq!(leader_readiness.status, ClusterRaftReadinessStatus::Ready);
+    assert_eq!(leader_readiness.status(), ClusterRaftReadinessStatus::Ready);
     assert!(leader_readiness.is_write_ready());
     assert_eq!(
         leader_readiness
-            .progress
-            .as_ref()
+            .progress()
             .and_then(|progress| progress.current_leader),
         Some(1)
     );
@@ -459,14 +452,13 @@ fn three_node_readiness_requires_current_leader_quorum_authority() -> Result<(),
         follower_three_observer.readiness(),
     ] {
         assert_eq!(
-            follower_readiness.status,
+            follower_readiness.status(),
             ClusterRaftReadinessStatus::Follower
         );
         assert!(!follower_readiness.is_write_ready());
         assert_eq!(
             follower_readiness
-                .progress
-                .as_ref()
+                .progress()
                 .and_then(|progress| progress.current_leader),
             Some(1)
         );
@@ -489,7 +481,7 @@ fn three_node_readiness_requires_current_leader_quorum_authority() -> Result<(),
     node_two.shutdown()?;
     let quorum_lost = leader_observer.readiness();
     assert_eq!(
-        quorum_lost.status,
+        quorum_lost.status(),
         ClusterRaftReadinessStatus::QuorumUnavailable
     );
     assert!(!quorum_lost.is_write_ready());
@@ -501,7 +493,7 @@ fn three_node_readiness_requires_current_leader_quorum_authority() -> Result<(),
 
     node_one.shutdown()?;
     assert_eq!(
-        leader_observer.readiness().status,
+        leader_observer.readiness().status(),
         ClusterRaftReadinessStatus::ConsensusUnavailable
     );
     Ok(())
@@ -645,11 +637,7 @@ fn three_node_session_owner_epoch_fences_stale_owner_after_leader_change()
 
     let session_id = CommandSessionId::new("three-node-owner-session")?;
     let epoch_one = SessionOwnerEpoch::INITIAL;
-    let epoch_one_identity = CommandIdentity::new_with_owner_epoch(
-        session_id.clone(),
-        epoch_one,
-        CommandSequence::new(1)?,
-    );
+    let epoch_one_identity = CommandIdentity::new(session_id.clone(), CommandSequence::new(1)?);
     let first_command = BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
         namespace_id: NamespaceId::new("three-node-owner-epoch-one")?,
         max_namespaces: 64,
@@ -714,8 +702,7 @@ fn three_node_session_owner_epoch_fences_stale_owner_after_leader_change()
     assert_eq!(acquisition_retry_after_failover, epoch_two);
     assert_eq!(leader.revision().get(), revision_after_term_sync);
 
-    let stale_identity =
-        CommandIdentity::new_with_owner_epoch(session_id, epoch_one, CommandSequence::new(2)?);
+    let stale_identity = CommandIdentity::new(session_id, CommandSequence::new(2)?);
     let stale = leader.propose_identified(
         stale_identity,
         BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
@@ -1160,33 +1147,55 @@ fn namespace_revision(
     Ok(namespace.metadata.revision.get())
 }
 
-fn wait_for_proxy_completion_after(
-    proxy: &AppendResponseSuppressionProxy,
-    completed_before: u64,
+fn poll_until(
+    timeout_message: &'static str,
+    condition: impl Fn() -> bool,
 ) -> Result<(), Box<dyn Error>> {
     let deadline = Instant::now() + CLUSTER_WAIT;
-    while proxy.completed_count() <= completed_before {
+    while !condition() {
         if Instant::now() >= deadline {
-            return Err("quorum follower proxy did not observe a pass-through heartbeat".into());
+            return Err(timeout_message.into());
         }
         thread::sleep(POLL_INTERVAL);
     }
     Ok(())
 }
 
-fn wait_for_suppressed_append(
-    proxy: &AppendResponseSuppressionProxy,
-) -> Result<(), Box<dyn Error>> {
+fn poll_progress(
+    node: &mut ClusterRaftConsensusAdapter,
+    timeout_label: &str,
+    predicate: impl Fn(&agent_broker_consensus::ClusterRaftProgress) -> bool,
+) -> Result<agent_broker_consensus::ClusterRaftProgress, Box<dyn Error>> {
     let deadline = Instant::now() + CLUSTER_WAIT;
-    while proxy.suppressed_count() < 1 {
+    loop {
+        let progress = node.progress()?;
+        if predicate(&progress) {
+            return Ok(progress);
+        }
         if Instant::now() >= deadline {
-            return Err(
-                "identified AppendEntries ACK was not suppressed on the quorum follower".into(),
-            );
+            return Err(format!("{timeout_label}: {progress:?}").into());
         }
         thread::sleep(POLL_INTERVAL);
     }
-    Ok(())
+}
+
+fn wait_for_proxy_completion_after(
+    proxy: &AppendResponseSuppressionProxy,
+    completed_before: u64,
+) -> Result<(), Box<dyn Error>> {
+    poll_until(
+        "quorum follower proxy did not observe a pass-through heartbeat",
+        || proxy.completed_count() > completed_before,
+    )
+}
+
+fn wait_for_suppressed_append(
+    proxy: &AppendResponseSuppressionProxy,
+) -> Result<(), Box<dyn Error>> {
+    poll_until(
+        "identified AppendEntries ACK was not suppressed on the quorum follower",
+        || proxy.suppressed_count() >= 1,
+    )
 }
 
 fn wait_for_three_node_revision(
@@ -1340,66 +1349,34 @@ fn open_three_node_cluster_with_topology(
         (2, advertised_addresses[1].to_string()),
         (3, advertised_addresses[2].to_string()),
     ]);
-    let mut node_one_config = ClusterRaftConfig::new(
-        1,
-        root.join("node-1.redb"),
-        addresses[0],
-        nodes.clone(),
-        tls.clone(),
-        true,
-    )?;
-    let mut node_two_config = ClusterRaftConfig::new(
-        2,
-        root.join("node-2.redb"),
-        addresses[1],
-        nodes.clone(),
-        tls.clone(),
-        false,
-    )?;
-    let mut node_three_config =
-        ClusterRaftConfig::new(3, root.join("node-3.redb"), addresses[2], nodes, tls, false)?;
-    if let Some((snapshot_log_interval, replication_lag_threshold, max_in_snapshot_log_to_keep)) =
-        snapshot_policy
-    {
-        node_one_config = node_one_config.with_snapshot_catch_up_policy(
-            snapshot_log_interval,
-            replication_lag_threshold,
-            max_in_snapshot_log_to_keep,
+    let mut configs = Vec::with_capacity(3);
+    for (idx, &addr) in addresses.iter().enumerate() {
+        let id = u64::try_from(idx + 1)?;
+        let mut config = ClusterRaftConfig::new(
+            id,
+            root.join(format!("node-{id}.redb")),
+            addr,
+            nodes.clone(),
+            tls.clone(),
+            id == 1,
         )?;
-        node_two_config = node_two_config.with_snapshot_catch_up_policy(
-            snapshot_log_interval,
-            replication_lag_threshold,
-            max_in_snapshot_log_to_keep,
-        )?;
-        node_three_config = node_three_config.with_snapshot_catch_up_policy(
-            snapshot_log_interval,
-            replication_lag_threshold,
-            max_in_snapshot_log_to_keep,
-        )?;
+        if let Some((interval, threshold, keep)) = snapshot_policy {
+            config = config.with_snapshot_catch_up_policy(interval, threshold, keep)?;
+        }
+        if let Some(timeout) = identified_write_timeout {
+            config = config
+                .with_identified_write_timeout(timeout)?
+                .with_raft_timing(
+                    IDENTIFIED_TIMEOUT_TEST_ELECTION_MIN,
+                    IDENTIFIED_TIMEOUT_TEST_ELECTION_MAX,
+                    IDENTIFIED_TIMEOUT_TEST_HEARTBEAT,
+                )?;
+        }
+        configs.push(config);
     }
-    if let Some(timeout) = identified_write_timeout {
-        node_one_config = node_one_config
-            .with_identified_write_timeout(timeout)?
-            .with_raft_timing(
-                IDENTIFIED_TIMEOUT_TEST_ELECTION_MIN,
-                IDENTIFIED_TIMEOUT_TEST_ELECTION_MAX,
-                IDENTIFIED_TIMEOUT_TEST_HEARTBEAT,
-            )?;
-        node_two_config = node_two_config
-            .with_identified_write_timeout(timeout)?
-            .with_raft_timing(
-                IDENTIFIED_TIMEOUT_TEST_ELECTION_MIN,
-                IDENTIFIED_TIMEOUT_TEST_ELECTION_MAX,
-                IDENTIFIED_TIMEOUT_TEST_HEARTBEAT,
-            )?;
-        node_three_config = node_three_config
-            .with_identified_write_timeout(timeout)?
-            .with_raft_timing(
-                IDENTIFIED_TIMEOUT_TEST_ELECTION_MIN,
-                IDENTIFIED_TIMEOUT_TEST_ELECTION_MAX,
-                IDENTIFIED_TIMEOUT_TEST_HEARTBEAT,
-            )?;
-    }
+    let [node_one_config, mut node_two_config, mut node_three_config] = configs
+        .try_into()
+        .map_err(|_| "expected exactly three cluster configs")?;
     if stagger_survivor_elections {
         (node_two_config, node_three_config) =
             with_staggered_survivor_election_timing(node_two_config, node_three_config)?;
@@ -1456,42 +1433,29 @@ fn wait_for_snapshot_purge_past(
     node: &mut ClusterRaftConsensusAdapter,
     stale_follower_last_log: u64,
 ) -> Result<agent_broker_consensus::ClusterRaftProgress, Box<dyn Error>> {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    loop {
-        let progress = node.progress()?;
-        if progress
-            .snapshot_index
-            .is_some_and(|index| index > stale_follower_last_log)
-            && progress
-                .purged_index
+    poll_progress(
+        node,
+        &format!(
+            "leader did not snapshot and purge beyond stale follower log {stale_follower_last_log}"
+        ),
+        |progress| {
+            progress
+                .snapshot_index
                 .is_some_and(|index| index > stale_follower_last_log)
-        {
-            return Ok(progress);
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "leader did not snapshot and purge beyond stale follower log {stale_follower_last_log}: {progress:?}"
-            )
-            .into());
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
+                && progress
+                    .purged_index
+                    .is_some_and(|index| index > stale_follower_last_log)
+        },
+    )
 }
 
 fn wait_for_active_raft_rpc(node: &mut ClusterRaftConsensusAdapter) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    loop {
-        let progress = node.progress()?;
-        if progress.raft_rpc_active_connections >= 1 {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(
-                format!("slow Raft connection was never observed as active: {progress:?}").into(),
-            );
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
+    poll_progress(
+        node,
+        "slow Raft connection was never observed as active",
+        |progress| progress.raft_rpc_active_connections >= 1,
+    )
+    .map(|_| ())
 }
 
 fn wait_for_raft_rpc_saturation(
@@ -1499,21 +1463,15 @@ fn wait_for_raft_rpc_saturation(
     expected_active: usize,
     expected_queued: usize,
 ) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    loop {
-        let progress = node.progress()?;
-        if progress.raft_rpc_active_connections == expected_active
-            && progress.raft_rpc_queued_connections == expected_queued
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(
-                format!("Raft RPC queue did not saturate at bounded limits: {progress:?}").into(),
-            );
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
+    poll_progress(
+        node,
+        "Raft RPC queue did not saturate at bounded limits",
+        |progress| {
+            progress.raft_rpc_active_connections == expected_active
+                && progress.raft_rpc_queued_connections == expected_queued
+        },
+    )
+    .map(|_| ())
 }
 
 fn wait_for_raft_rpc_load_at_most(
@@ -1521,21 +1479,15 @@ fn wait_for_raft_rpc_load_at_most(
     max_active: usize,
     max_queued: usize,
 ) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    loop {
-        let progress = node.progress()?;
-        if progress.raft_rpc_active_connections <= max_active
-            && progress.raft_rpc_queued_connections <= max_queued
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(
-                format!("Raft RPC load did not drain after saturation: {progress:?}").into(),
-            );
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
+    poll_progress(
+        node,
+        "Raft RPC load did not drain after saturation",
+        |progress| {
+            progress.raft_rpc_active_connections <= max_active
+                && progress.raft_rpc_queued_connections <= max_queued
+        },
+    )
+    .map(|_| ())
 }
 
 fn corrupt_raft_meta_value(path: &Path, key: &str, payload: &[u8]) -> Result<(), Box<dyn Error>> {
@@ -1556,26 +1508,14 @@ fn run_snapshot_cut_proxy(
     snapshot_cut_count: &AtomicU64,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((client, _peer)) => {
-                if let Err(error) = proxy_one_tls_rpc_with_snapshot_cut(
-                    client,
-                    backend_addr,
-                    cut_next_snapshot,
-                    snapshot_cut_count,
-                ) && !is_expected_proxy_disconnect(&error)
-                {
-                    return Err(error);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(POLL_INTERVAL);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
+    run_proxy_accept_loop(listener, stop, POLL_INTERVAL, |client| {
+        proxy_one_tls_rpc_with_snapshot_cut(
+            client,
+            backend_addr,
+            cut_next_snapshot,
+            snapshot_cut_count,
+        )
+    })
 }
 
 fn proxy_one_tls_rpc_with_snapshot_cut(
@@ -1735,36 +1675,29 @@ fn wait_for_cluster(
     expected_voters: &BTreeSet<u64>,
     expected_leader: u64,
 ) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    loop {
-        let progress = node.progress()?;
-        if progress.voters == *expected_voters && progress.current_leader == Some(expected_leader) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("cluster membership/leader did not converge: {progress:?}").into());
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
+    poll_progress(
+        node,
+        "cluster membership/leader did not converge",
+        |progress| {
+            progress.voters == *expected_voters && progress.current_leader == Some(expected_leader)
+        },
+    )
+    .map(|_| ())
 }
 
 fn wait_for_revision(
     node: &mut ClusterRaftConsensusAdapter,
     expected_revision: u64,
 ) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    loop {
-        let progress = node.progress()?;
-        if progress.broker_revision.get() >= expected_revision
-            && progress.applied_index == progress.committed_index
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("follower did not apply committed revision: {progress:?}").into());
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
+    poll_progress(
+        node,
+        "follower did not apply committed revision",
+        |progress| {
+            progress.broker_revision.get() >= expected_revision
+                && progress.applied_index == progress.committed_index
+        },
+    )
+    .map(|_| ())
 }
 
 fn wait_for_survivor_leader(

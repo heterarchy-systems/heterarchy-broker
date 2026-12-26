@@ -103,6 +103,8 @@ services:
 
   agent-broker-1:
     <<: *agent-broker-common
+    # Note: Dockerfile HEALTHCHECK verifies broker liveness only so bootstrap can wait for peer
+    # listeners; write-readiness is served on operations port 8812 (`/readiness`).
     depends_on:
       agent-broker-2:
         condition: service_healthy

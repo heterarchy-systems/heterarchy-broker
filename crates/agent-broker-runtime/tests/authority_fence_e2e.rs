@@ -35,7 +35,6 @@ impl TestServer {
 fn spawn_test_server(state_path: std::path::PathBuf) -> Result<TestServer, Box<dyn Error>> {
     let repository = JournaledBrokerStateRepository::new(
         state_path,
-        None,
         JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?,
     );
     let consensus = StandaloneConsensusAdapter::new(repository)?;

@@ -77,19 +77,13 @@ pub trait ConsensusAdapter {
         ))
     }
 
-    /// Acquire the broker-authoritative owner incarnation for one command session.
-    ///
-    /// A missing session may be bootstrapped only at owner epoch 1. For an existing session,
-    /// `expected_owner_epoch` must match the committed epoch. A larger client-supplied epoch is not
-    /// itself authority to take ownership; the transition must be durably committed by consensus.
-    /// Retrying the same acquisition with the same owner-instance identity after response loss must
-    /// return the already committed epoch instead of incrementing it again.
+    /// Acquire or bootstrap broker-authoritative ownership for a command session via CAS on
+    /// `expected_owner_epoch` (retrying the same tuple after response loss is idempotent).
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] when durable session ownership is unsupported, the bootstrap/current
-    /// expected epoch is stale, session capacity is exhausted, or the transition fails
-    /// consensus/persistence.
+    /// Returns [`BrokerError`] if unsupported, stale expected epoch, session capacity exhausted, or
+    /// consensus/persistence fails.
     fn acquire_command_session_owner(
         &mut self,
         _session_id: CommandSessionId,

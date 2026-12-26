@@ -113,9 +113,10 @@ fn acked_mutations_survive_hard_process_kill_and_restart() -> Result<(), Box<dyn
         lease_id: lease_id.clone(),
         lease_duration: LeaseDurationMs::new(60_000)?,
     })?;
-    let Some(lease_epoch) = claimed.lease_epoch else {
-        return Err("claim must contain lease epoch".into());
+    let Some(lease) = claimed.claimed else {
+        return Err("claim must contain lease payload".into());
     };
+    let lease_epoch = lease.lease_epoch;
     assert_eq!(lease_epoch, LeaseEpoch::new(1));
     let completed = first.client.complete_task(CompleteInput {
         task_id: task_id.clone(),

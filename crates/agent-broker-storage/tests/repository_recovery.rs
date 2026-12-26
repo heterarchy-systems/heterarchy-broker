@@ -96,7 +96,7 @@ fn fsynced_journal_reloads_leased_state_after_repository_restart() -> Result<(),
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("broker-state.json");
     let policy = high_threshold_policy()?;
-    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut machine = BrokerStateMachine::default();
     let (group_id, member_id, generation) = bootstrap_group(&mut machine, &mut repository)?;
     let task_id = TaskId::new("task-1")?;
@@ -128,7 +128,7 @@ fn fsynced_journal_reloads_leased_state_after_repository_restart() -> Result<(),
     drop(machine);
     drop(repository);
 
-    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
+    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, policy);
     let recovered = restarted.load()?;
     assert_eq!(recovered, expected);
     let restored_machine = BrokerStateMachine::from_checkpoint(recovered)?;
@@ -148,7 +148,7 @@ fn compaction_persists_atomic_snapshot_then_durably_truncates_journal() -> Resul
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("broker-state.json");
     let policy = JournalCompactionPolicy::new(3, 64 * 1024 * 1024)?;
-    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut machine = BrokerStateMachine::default();
     bootstrap_group(&mut machine, &mut repository)?;
 
@@ -157,7 +157,7 @@ fn compaction_persists_atomic_snapshot_then_durably_truncates_journal() -> Resul
     assert!(!repository.compaction_deferred());
     let expected = machine.state().checkpoint();
 
-    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
+    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, policy);
     assert_eq!(restarted.load()?, expected);
     Ok(())
 }
@@ -168,7 +168,7 @@ fn torn_final_journal_record_is_truncated_and_valid_prefix_recovers() -> Result<
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("broker-state.json");
     let policy = high_threshold_policy()?;
-    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut machine = BrokerStateMachine::default();
     apply_and_commit(
         &mut machine,
@@ -184,7 +184,7 @@ fn torn_final_journal_record_is_truncated_and_valid_prefix_recovers() -> Result<
     append_durable(&journal_path, br#"{"schema_version":1,"term":1"#)?;
     drop(repository);
 
-    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
+    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, policy);
     assert_eq!(restarted.load()?, expected);
     assert_eq!(fs::metadata(&journal_path)?.len(), valid_size);
     Ok(())
@@ -195,7 +195,7 @@ fn corrupted_middle_journal_record_fails_closed_without_repair() -> Result<(), B
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("broker-state.json");
     let policy = high_threshold_policy()?;
-    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut machine = BrokerStateMachine::default();
     apply_and_commit(
         &mut machine,
@@ -228,7 +228,7 @@ fn corrupted_middle_journal_record_fails_closed_without_repair() -> Result<(), B
     replace_durable(&journal_path, &corrupted)?;
     drop(repository);
 
-    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
+    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, policy);
     assert!(restarted.load().is_err());
     assert_eq!(fs::read(journal_path)?, corrupted);
     Ok(())
@@ -239,7 +239,7 @@ fn syntactically_valid_but_invalid_final_record_fails_closed() -> Result<(), Box
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("broker-state.json");
     let policy = high_threshold_policy()?;
-    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), None, policy);
+    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut machine = BrokerStateMachine::default();
     apply_and_commit(
         &mut machine,
@@ -254,7 +254,7 @@ fn syntactically_valid_but_invalid_final_record_fails_closed() -> Result<(), Box
     let corrupted_size = fs::metadata(&journal_path)?.len();
     drop(repository);
 
-    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, None, policy);
+    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, policy);
     assert!(restarted.load().is_err());
     assert_eq!(fs::metadata(journal_path)?.len(), corrupted_size);
     Ok(())
@@ -268,11 +268,8 @@ fn deferred_compaction_blocks_further_wal_growth_until_snapshot_can_commit()
     fs::create_dir(&snapshot_path)?;
     let journal_path = directory.path().join("broker-state.journal");
     let policy = JournalCompactionPolicy::new(1, 64 * 1024 * 1024)?;
-    let mut repository = JournaledBrokerStateRepository::new(
-        snapshot_path.clone(),
-        Some(journal_path.clone()),
-        policy,
-    );
+    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy)
+        .with_journal_path(journal_path.clone());
     let mut machine = BrokerStateMachine::default();
     apply_and_commit(
         &mut machine,
@@ -301,7 +298,7 @@ fn deferred_compaction_blocks_further_wal_growth_until_snapshot_can_commit()
 
     fs::remove_dir(&snapshot_path)?;
     let mut restarted =
-        JournaledBrokerStateRepository::new(snapshot_path, Some(journal_path), policy);
+        JournaledBrokerStateRepository::new(snapshot_path, policy).with_journal_path(journal_path);
     let recovered = restarted.load()?;
     assert_eq!(recovered.revision.get(), 1);
     assert!(recovered.tasks.is_empty());

@@ -77,16 +77,22 @@ pub struct StaleMembersReapedResult {
     pub affected_group_count: usize,
 }
 
-/// Result of a Task claim attempt. Empty optional fields mean no ready Task was available.
+/// Complete lease payload returned when a Task claim acquires a ready Task.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ClaimedTaskLease {
+    pub task_id: TaskId,
+    pub objective: TaskObjective,
+    pub task_revision: Revision,
+    pub lease_id: LeaseId,
+    pub lease_epoch: LeaseEpoch,
+    pub lease_expires_at_ms: TimestampMs,
+}
+
+/// Result of a Task claim attempt. `claimed: None` means no ready Task was available.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct TaskClaimResult {
     pub metadata: MutationMetadata,
-    pub task_id: Option<TaskId>,
-    pub objective: Option<TaskObjective>,
-    pub task_revision: Option<Revision>,
-    pub lease_id: Option<LeaseId>,
-    pub lease_epoch: Option<LeaseEpoch>,
-    pub lease_expires_at_ms: Option<TimestampMs>,
+    pub claimed: Option<ClaimedTaskLease>,
     pub generation: Generation,
 }
 

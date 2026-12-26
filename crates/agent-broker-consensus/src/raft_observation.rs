@@ -1,25 +1,47 @@
 use std::collections::BTreeMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_broker_application::{
     CommandSessionId, CommandSessionOwnerRecord, CommandSessionOwnerStatus,
 };
 use agent_broker_domain::{BrokerState, ConsumerGroupDirectory, Revision, Term};
 
+/// Synchronized cell holding a validated non-zero [`Term`] so zero is unrepresentable.
+#[derive(Debug)]
+struct ValidatedTermCell(RwLock<Term>);
+
+impl ValidatedTermCell {
+    fn new(term: Term) -> Self {
+        Self(RwLock::new(term))
+    }
+
+    fn store(&self, term: Term) {
+        match self.0.write() {
+            Ok(mut current) => *current = term,
+            Err(poisoned) => *poisoned.into_inner() = term,
+        }
+    }
+
+    fn load(&self) -> Term {
+        match self.0.read() {
+            Ok(current) => *current,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+}
+
 /// Read-only projection of the committed Broker state owned by `OpenRaft`.
 ///
-/// The Raft state machine remains the sole mutable owner. These atomics expose only scalar
+/// The Raft state machine remains the sole mutable owner. These synchronized fields expose only
 /// observability needed by the synchronous `ConsensusAdapter` facade; callers can never mutate
 /// authoritative state through this projection.
 #[derive(Debug)]
 pub(crate) struct RaftBrokerObservation {
-    term: AtomicU64,
+    term: ValidatedTermCell,
     revision: AtomicU64,
     group_directory: RwLock<ConsumerGroupDirectory>,
     session_owners: RwLock<SessionOwnerProjection>,
-    has_applied_index: AtomicBool,
-    applied_index: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -31,15 +53,13 @@ struct SessionOwnerProjection {
 impl RaftBrokerObservation {
     pub(crate) fn new(state: &BrokerState, applied_index: Option<u64>) -> Self {
         Self {
-            term: AtomicU64::new(state.term().get()),
+            term: ValidatedTermCell::new(state.term()),
             revision: AtomicU64::new(state.revision().get()),
             group_directory: RwLock::new(state.group_directory()),
             session_owners: RwLock::new(SessionOwnerProjection {
                 owners: BTreeMap::new(),
                 applied_index,
             }),
-            has_applied_index: AtomicBool::new(applied_index.is_some()),
-            applied_index: AtomicU64::new(applied_index.unwrap_or(0)),
         }
     }
 
@@ -49,7 +69,7 @@ impl RaftBrokerObservation {
             Ok(mut current) => *current = directory,
             Err(poisoned) => *poisoned.into_inner() = directory,
         }
-        self.term.store(state.term().get(), Ordering::Release);
+        self.term.store(state.term());
         self.revision
             .store(state.revision().get(), Ordering::Release);
     }
@@ -75,8 +95,6 @@ impl RaftBrokerObservation {
             }
         }
         guard.applied_index = Some(applied_index);
-        self.applied_index.store(applied_index, Ordering::Release);
-        self.has_applied_index.store(true, Ordering::Release);
     }
 
     /// Replace owners and their applied index together after load or snapshot installation.
@@ -91,12 +109,6 @@ impl RaftBrokerObservation {
         };
         guard.owners = owners;
         guard.applied_index = applied_index;
-        if let Some(index) = applied_index {
-            self.applied_index.store(index, Ordering::Release);
-            self.has_applied_index.store(true, Ordering::Release);
-        } else {
-            self.has_applied_index.store(false, Ordering::Release);
-        }
     }
 
     pub(crate) fn session_owner_status(
@@ -113,8 +125,8 @@ impl RaftBrokerObservation {
         }
     }
 
-    pub(crate) fn term_value(&self) -> u64 {
-        self.term.load(Ordering::Acquire)
+    pub(crate) fn term(&self) -> Term {
+        self.term.load()
     }
 
     pub(crate) fn revision(&self) -> Revision {
@@ -129,22 +141,17 @@ impl RaftBrokerObservation {
     }
 
     pub(crate) fn applied_index(&self) -> Option<u64> {
-        if self.has_applied_index.load(Ordering::Acquire) {
-            Some(self.applied_index.load(Ordering::Acquire))
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn validated_term(&self) -> Result<Term, agent_broker_domain::FencingValueError> {
-        Term::new(self.term_value())
+        let guard = match self.session_owners.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.applied_index
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -160,14 +167,14 @@ mod tests {
     fn owner_status_reads_observe_one_atomic_owner_index_projection()
     -> Result<(), Box<dyn std::error::Error>> {
         let session_id = CommandSessionId::new("owner-status-barrier-session")?;
-        let old_owner = CommandSessionOwnerRecord {
-            owner_epoch: SessionOwnerEpoch::new(1)?,
-            owner_instance_id: Some(SessionOwnerInstanceId::new("owner-before")?),
-        };
-        let new_owner = CommandSessionOwnerRecord {
-            owner_epoch: SessionOwnerEpoch::new(2)?,
-            owner_instance_id: Some(SessionOwnerInstanceId::new("owner-after")?),
-        };
+        let old_owner = CommandSessionOwnerRecord::acquired(
+            SessionOwnerEpoch::new(1)?,
+            SessionOwnerInstanceId::new("owner-before")?,
+        );
+        let new_owner = CommandSessionOwnerRecord::acquired(
+            SessionOwnerEpoch::new(2)?,
+            SessionOwnerInstanceId::new("owner-after")?,
+        );
         let observation = Arc::new(RaftBrokerObservation::new(
             &BrokerState::default(),
             Some(10),
@@ -219,10 +226,10 @@ mod tests {
     fn owner_status_reads_after_projection_write_lock_releases()
     -> Result<(), Box<dyn std::error::Error>> {
         let session_id = CommandSessionId::new("owner-status-write-barrier-session")?;
-        let owner = CommandSessionOwnerRecord {
-            owner_epoch: SessionOwnerEpoch::new(4)?,
-            owner_instance_id: Some(SessionOwnerInstanceId::new("owner-written")?),
-        };
+        let owner = CommandSessionOwnerRecord::acquired(
+            SessionOwnerEpoch::new(4)?,
+            SessionOwnerInstanceId::new("owner-written")?,
+        );
         let observation = Arc::new(RaftBrokerObservation::new(
             &BrokerState::default(),
             Some(20),
@@ -245,8 +252,6 @@ mod tests {
         assert!(read_attempting_receiver.recv()?);
         projection.owners.insert(session_id, owner.clone());
         projection.applied_index = Some(21);
-        observation.applied_index.store(21, Ordering::Release);
-        observation.has_applied_index.store(true, Ordering::Release);
         drop(projection);
 
         let status = reader

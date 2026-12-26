@@ -86,16 +86,6 @@ impl Default for BrokerServerConfig {
 }
 
 impl BrokerServerConfig {
-    /// Validate loopback and bounded resource constraints.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError::InvalidConfiguration`] for non-loopback bind addresses or bounds
-    /// outside the protocol-v1 server contract.
-    pub fn validate(self) -> Result<Self, RuntimeError> {
-        self.validate_with_policy(BrokerBindPolicy::LocalOnly)
-    }
-
     /// Validate bounded resources and listener exposure.
     ///
     /// # Errors
