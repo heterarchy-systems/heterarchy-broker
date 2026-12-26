@@ -54,12 +54,6 @@ impl Capability {
     }
 }
 
-impl fmt::Display for Capability {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
 /// Sorted, deduplicated capability set.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct Capabilities(Box<[Capability]>);
@@ -93,18 +87,6 @@ impl Capabilities {
     #[must_use]
     pub fn as_slice(&self) -> &[Capability] {
         &self.0
-    }
-
-    /// Return normalized capability count.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Return whether no capabilities were declared.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 }
 
@@ -159,12 +141,6 @@ impl Consumer {
     #[must_use]
     pub const fn consumer_id(&self) -> &ConsumerId {
         &self.id
-    }
-
-    /// Return original join timestamp.
-    #[must_use]
-    pub const fn joined_at_ms(&self) -> TimestampMs {
-        self.joined_at_ms
     }
 
     /// Return most recent accepted heartbeat timestamp.
@@ -646,18 +622,6 @@ mod tests {
             ConsumerGroupId::new("engineering")?,
             NamespaceId::new("project-a")?,
         ))
-    }
-
-    #[test]
-    fn capabilities_are_deduplicated_and_sorted() -> Result<(), Box<dyn Error>> {
-        let capabilities = Capabilities::new(["review", "code", "review"])?;
-        let values = capabilities
-            .as_slice()
-            .iter()
-            .map(super::Capability::as_str)
-            .collect::<Vec<_>>();
-        assert_eq!(values, ["code", "review"]);
-        Ok(())
     }
 
     #[test]

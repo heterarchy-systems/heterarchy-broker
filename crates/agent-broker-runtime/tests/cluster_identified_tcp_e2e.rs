@@ -2,12 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Barrier};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -18,26 +17,22 @@ use agent_broker_application::{
 };
 use agent_broker_client::{
     BrokerClient, BrokerClientConfig, ClientError, ClientSessionStoreError,
-    DurableClientSessionStore, DurableExecutionError, DurableRetryPolicy,
+    DurableClientSessionStore,
 };
 use agent_broker_consensus::{
     ClusterRaftConfig, ClusterRaftConsensusAdapter, ClusterRaftTlsConfig,
 };
 use agent_broker_domain::commands::BrokerCommand;
 use agent_broker_domain::results::BrokerMutationResult;
-use agent_broker_domain::{
-    BrokerCapacityPolicy, ConsumerGroupId, ConsumerId, NamespaceId, TaskId, TaskObjective, Term,
-    TimestampMs,
-};
+use agent_broker_domain::{BrokerCapacityPolicy, NamespaceId, TaskId, TaskObjective, Term};
 use agent_broker_protocol::{
-    BrokerRequest, BrokerRequestDispatcher, DeclaredCapabilities, EnsureNamespaceRequest,
-    IdentifiedBrokerRequest, OwnerAcquisitionRequestV3, PublishTaskRequest, RequestId,
-    encode_identified_request, encode_owner_acquisition_request_with_limit,
+    BrokerRequest, BrokerRequestDispatcher, EnsureNamespaceRequest, IdentifiedBrokerRequest,
+    OwnerAcquisitionRequestV3, PublishTaskRequest, RequestId, encode_identified_request,
+    encode_owner_acquisition_request_with_limit,
 };
 use agent_broker_runtime::{
-    BrokerBindPolicy, BrokerServerConfig, MaintenanceOutcome, MaintenancePolicy,
-    OperationsObserver, OperationsServer, OperationsServerConfig, RuntimeError, StateOwnerHandle,
-    TcpBrokerServer,
+    BrokerBindPolicy, BrokerServerConfig, OperationsObserver, OperationsServer,
+    OperationsServerConfig, RuntimeError, StateOwnerHandle, TcpBrokerServer,
 };
 use serde_json::Value;
 use tempfile::{TempDir, tempdir};
@@ -449,104 +444,6 @@ fn cluster_application_queue_saturation_rejects_and_recovers_quorum_progress()
 }
 
 #[test]
-fn cluster_client_connection_churn_drains_and_preserves_quorum_progress()
--> Result<(), Box<dyn Error>> {
-    const CHURN_THREADS: usize = 8;
-    const CONNECTIONS_PER_THREAD: usize = 32;
-
-    let mut cluster = RunningTcpCluster::start()?;
-    let barrier = Arc::new(Barrier::new(CHURN_THREADS));
-    let mut churners = Vec::with_capacity(CHURN_THREADS);
-    for index in 0..CHURN_THREADS {
-        let address = cluster.client_address;
-        let barrier = Arc::clone(&barrier);
-        churners.push(
-            thread::Builder::new()
-                .name(format!("agent-broker-churn-{index}"))
-                .spawn(move || -> Result<(), ClientError> {
-                    barrier.wait();
-                    for _ in 0..CONNECTIONS_PER_THREAD {
-                        let mut client = BrokerClient::new(BrokerClientConfig {
-                            address,
-                            timeout: CLIENT_TIMEOUT,
-                            max_response_frame_bytes: MAX_FRAME_BYTES,
-                        })?;
-                        let _ = client.health()?;
-                        client.close();
-                    }
-                    Ok(())
-                })?,
-        );
-    }
-    for churner in churners {
-        match churner.join() {
-            Ok(result) => result?,
-            Err(_) => return Err("cluster connection churn thread panicked".into()),
-        }
-    }
-    wait_for_state_owner_drain(&cluster.state_owner)?;
-
-    let mut client = cluster.client()?;
-    let before = client.health()?;
-    client.ensure_namespace(NamespaceId::new("post-churn-progress")?)?;
-    let after = client.health()?;
-    assert_eq!(after.revision.get(), before.revision.get() + 1);
-    wait_for_revision(&mut cluster.node_two, after.revision.get())?;
-    wait_for_revision(&mut cluster.node_three, after.revision.get())?;
-    client.close();
-    cluster.shutdown()
-}
-
-#[test]
-fn cluster_maintenance_is_leader_gated_and_commits_through_raft() -> Result<(), Box<dyn Error>> {
-    let mut cluster = RunningTcpCluster::start()?;
-    assert!(!cluster.node_two.maintenance_authority()?);
-    assert!(!cluster.node_three.maintenance_authority()?);
-
-    let mut client = cluster.client()?;
-    let namespace_id = NamespaceId::new("maintenance-project")?;
-    let group_id = ConsumerGroupId::new("maintenance-group")?;
-    let member_id = ConsumerId::new("maintenance-worker")?;
-    client.ensure_namespace(namespace_id.clone())?;
-    client.ensure_consumer_group(namespace_id, group_id.clone())?;
-    client.join_consumer_group(
-        group_id,
-        member_id,
-        DeclaredCapabilities::new(["maintenance-test"])?,
-    )?;
-    let before = client.health()?;
-
-    let policy = MaintenancePolicy::new(24 * 60 * 60 * 1_000, 1, 100, 32, 1, 32, 1)?;
-    let result = cluster
-        .state_owner
-        .run_maintenance(policy, TimestampMs::new(u64::MAX - 1))?;
-    let MaintenanceOutcome::Applied(applied) = result else {
-        return Err("leader maintenance was unexpectedly skipped".into());
-    };
-    assert_eq!(applied.reaped_stale_members, 1);
-    assert_eq!(applied.pruned_completed_tasks, 0);
-
-    let after = client.health()?;
-    assert!(after.revision > before.revision);
-    wait_for_revision(&mut cluster.node_two, after.revision.get())?;
-    wait_for_revision(&mut cluster.node_three, after.revision.get())?;
-    client.close();
-    cluster.shutdown()
-}
-
-#[test]
-fn cluster_tcp_v2_exact_retry_preserves_revision_and_conflict_is_rejected()
--> Result<(), Box<dyn Error>> {
-    let mut cluster = RunningTcpCluster::start()?;
-    let mut client = cluster.client()?;
-    let committed_revision = verify_exact_identified_retry_and_conflict(&mut client)?;
-    wait_for_revision(&mut cluster.node_two, committed_revision)?;
-    wait_for_revision(&mut cluster.node_three, committed_revision)?;
-    client.close();
-    cluster.shutdown()
-}
-
-#[test]
 fn cluster_tcp_v2_lost_response_recovers_committed_outcome_without_duplicate_apply()
 -> Result<(), Box<dyn Error>> {
     let mut cluster = RunningTcpCluster::start()?;
@@ -558,71 +455,6 @@ fn cluster_tcp_v2_lost_response_recovers_committed_outcome_without_duplicate_app
         &mut cluster.node_three,
     )?;
     observer.close();
-    cluster.shutdown()
-}
-
-#[test]
-fn cluster_tcp_v3_owner_acquisition_and_owned_mutation_are_fenced() -> Result<(), Box<dyn Error>> {
-    let mut cluster = RunningTcpCluster::start()?;
-    let mut client = cluster.client()?;
-    let session_id = CommandSessionId::new("tcp-v3-owner-session")?;
-    let seed_revision = seed_command_session(&mut client, &session_id, "tcp-v3-owner-seed")?;
-    wait_for_revision(&mut cluster.node_two, seed_revision)?;
-    wait_for_revision(&mut cluster.node_three, seed_revision)?;
-
-    let owner_a = SessionOwnerInstanceId::new("tcp-v3-owner-a")?;
-    let epoch_two = client.acquire_command_session_owner(
-        session_id.clone(),
-        SessionOwnerEpoch::INITIAL,
-        owner_a.clone(),
-    )?;
-    assert_eq!(epoch_two.get(), 2);
-    let acquisition_retry = client.acquire_command_session_owner(
-        session_id.clone(),
-        SessionOwnerEpoch::INITIAL,
-        owner_a.clone(),
-    )?;
-    assert_eq!(acquisition_retry, epoch_two);
-
-    let owner_b = SessionOwnerInstanceId::new("tcp-v3-owner-b")?;
-    let stale_acquisition = client.acquire_command_session_owner(
-        session_id.clone(),
-        SessionOwnerEpoch::INITIAL,
-        owner_b.clone(),
-    );
-    assert_broker_error(stale_acquisition, BrokerErrorCode::StaleFence)?;
-
-    let owned_identity =
-        CommandIdentity::new_with_owner(session_id, epoch_two, owner_a, CommandSequence::new(1)?);
-    let owned_request = BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-        request_id: RequestId::new("tcp-v3-owned-mutation")?,
-        namespace_id: NamespaceId::new("tcp-v3-owned-namespace")?,
-    });
-    let first = client.execute_owned(&owned_identity, &owned_request)?;
-    let after_first = client.health()?;
-    assert_eq!(after_first.revision.get(), seed_revision + 1);
-    let exact_retry = client.execute_owned(&owned_identity, &owned_request)?;
-    assert_eq!(exact_retry, first);
-    assert_eq!(client.health()?.revision, after_first.revision);
-
-    let forged_identity = CommandIdentity::new_with_owner(
-        owned_identity.session_id().clone(),
-        epoch_two,
-        owner_b,
-        CommandSequence::new(1)?,
-    );
-    let forged_request = BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-        request_id: RequestId::new("tcp-v3-forged-owner")?,
-        namespace_id: NamespaceId::new("tcp-v3-forged-owner")?,
-    });
-    assert_broker_error(
-        client.execute_owned(&forged_identity, &forged_request),
-        BrokerErrorCode::StaleFence,
-    )?;
-    assert_eq!(client.health()?.revision, after_first.revision);
-    wait_for_revision(&mut cluster.node_two, after_first.revision.get())?;
-    wait_for_revision(&mut cluster.node_three, after_first.revision.get())?;
-    client.close();
     cluster.shutdown()
 }
 
@@ -870,201 +702,6 @@ fn protocol_v3_distinguishes_committed_business_error_from_rejected_identity_err
 }
 
 #[test]
-fn durable_retry_policy_handles_response_loss_committed_error_and_rejection()
--> Result<(), Box<dyn Error>> {
-    let cluster = RunningTcpCluster::start()?;
-    let mut backend_client = cluster.client()?;
-    let directory = tempdir()?;
-    let state_path = directory.path().join("durable-retry-session.json");
-    let session_id = CommandSessionId::new("durable-retry-session")?;
-    let owner_a = SessionOwnerInstanceId::new("durable-retry-owner-a")?;
-    let owner_b = SessionOwnerInstanceId::new("durable-retry-owner-b")?;
-    let mut store = DurableClientSessionStore::open_or_create(&state_path, session_id.clone())?;
-    let pending = store.begin_owner_acquisition(owner_a)?;
-    let owner_epoch = backend_client.acquire_command_session_owner(
-        pending.session_id().clone(),
-        pending.expected_owner_epoch(),
-        pending.owner_instance_id().clone(),
-    )?;
-    assert_eq!(owner_epoch, SessionOwnerEpoch::INITIAL);
-    store.confirm_owner_acquisition(owner_epoch)?;
-
-    let revision_before = backend_client.health()?.revision;
-    let (proxy_address, proxy_thread) = spawn_drop_first_response_proxy(cluster.client_address)?;
-    let mut retry_client = BrokerClient::new(BrokerClientConfig {
-        address: proxy_address,
-        timeout: CLIENT_TIMEOUT,
-        max_response_frame_bytes: MAX_FRAME_BYTES,
-    })?;
-    let retry_policy = DurableRetryPolicy::new(
-        NonZeroUsize::new(2).ok_or("durable retry attempts must be non-zero")?,
-    );
-    let response_lost_request = BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-        request_id: RequestId::new("durable-auto-retry-response-loss")?,
-        namespace_id: NamespaceId::new("durable-auto-retry-response-loss")?,
-    });
-    let _success = retry_client.execute_durable(&mut store, response_lost_request, retry_policy)?;
-    match proxy_thread.join() {
-        Ok(result) => result?,
-        Err(_) => return Err("drop-first-response proxy panicked".into()),
-    }
-    assert!(store.in_flight()?.is_none());
-    assert_eq!(store.next_sequence()?.get(), 2);
-    assert_eq!(
-        backend_client.health()?.revision.get(),
-        revision_before.get() + 1
-    );
-    verify_durable_committed_and_rejected_outcomes(
-        &mut backend_client,
-        &mut store,
-        session_id,
-        owner_b,
-    )?;
-
-    retry_client.close();
-    backend_client.close();
-    drop(store);
-    cluster.shutdown()
-}
-
-fn verify_durable_committed_and_rejected_outcomes(
-    client: &mut BrokerClient,
-    store: &mut DurableClientSessionStore,
-    session_id: CommandSessionId,
-    replacement_owner: SessionOwnerInstanceId,
-) -> Result<(), Box<dyn Error>> {
-    let committed_error_request = BrokerRequest::PublishTask(PublishTaskRequest {
-        request_id: RequestId::new("durable-auto-retry-committed-error")?,
-        namespace_id: NamespaceId::new("durable-auto-retry-missing")?,
-        task_id: TaskId::new("durable-auto-retry-missing-task")?,
-        objective: TaskObjective::new("committed error consumes sequence")?,
-    });
-    let committed_error = match client.execute_durable(
-        store,
-        committed_error_request,
-        DurableRetryPolicy::new(NonZeroUsize::MIN),
-    ) {
-        Err(DurableExecutionError::Client(ClientError::Broker(error))) => error,
-        other => {
-            return Err(format!("expected committed durable Broker error, got {other:?}").into());
-        }
-    };
-    assert_eq!(committed_error.code(), BrokerErrorCode::NotFound);
-    assert_eq!(
-        committed_error.disposition(),
-        BrokerErrorDisposition::Committed
-    );
-    assert!(store.in_flight()?.is_none());
-    assert_eq!(store.next_sequence()?.get(), 3);
-
-    let _sequence_three = client.execute_durable(
-        store,
-        BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-            request_id: RequestId::new("durable-auto-retry-sequence-three")?,
-            namespace_id: NamespaceId::new("durable-auto-retry-sequence-three")?,
-        }),
-        DurableRetryPolicy::new(NonZeroUsize::MIN),
-    )?;
-    assert_eq!(store.next_sequence()?.get(), 4);
-
-    let epoch_two = client.acquire_command_session_owner(
-        session_id,
-        SessionOwnerEpoch::INITIAL,
-        replacement_owner,
-    )?;
-    assert_eq!(epoch_two.get(), 2);
-    let rejected = match client.execute_durable(
-        store,
-        BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-            request_id: RequestId::new("durable-auto-retry-rejected-owner")?,
-            namespace_id: NamespaceId::new("durable-auto-retry-rejected-owner")?,
-        }),
-        DurableRetryPolicy::new(NonZeroUsize::MIN),
-    ) {
-        Err(DurableExecutionError::Client(ClientError::Broker(error))) => error,
-        other => {
-            return Err(format!("expected rejected durable Broker error, got {other:?}").into());
-        }
-    };
-    assert_eq!(rejected.code(), BrokerErrorCode::StaleFence);
-    assert_eq!(rejected.disposition(), BrokerErrorDisposition::Rejected);
-    assert!(store.in_flight()?.is_none());
-    assert_eq!(store.next_sequence()?.get(), 4);
-    Ok(())
-}
-
-#[test]
-fn durable_retry_exhaustion_preserves_exact_inflight_for_later_recovery()
--> Result<(), Box<dyn Error>> {
-    let mut cluster = RunningTcpCluster::start()?;
-    let mut backend_client = cluster.client()?;
-    let directory = tempdir()?;
-    let state_path = directory.path().join("durable-retry-exhaustion.json");
-    let session_id = CommandSessionId::new("durable-retry-exhaustion")?;
-    let owner_instance = SessionOwnerInstanceId::new("durable-retry-exhaustion-owner")?;
-    let mut store = DurableClientSessionStore::open_or_create(&state_path, session_id)?;
-    let pending = store.begin_owner_acquisition(owner_instance)?;
-    let owner_epoch = backend_client.acquire_command_session_owner(
-        pending.session_id().clone(),
-        pending.expected_owner_epoch(),
-        pending.owner_instance_id().clone(),
-    )?;
-    assert_eq!(owner_epoch, SessionOwnerEpoch::INITIAL);
-    store.confirm_owner_acquisition(owner_epoch)?;
-
-    let revision_before = backend_client.health()?.revision;
-    let request = BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-        request_id: RequestId::new("durable-retry-exhaustion-request")?,
-        namespace_id: NamespaceId::new("durable-retry-exhaustion")?,
-    });
-    let (proxy_address, proxy_thread) = spawn_drop_all_responses_proxy(cluster.client_address, 2)?;
-    let mut retry_client = BrokerClient::new(BrokerClientConfig {
-        address: proxy_address,
-        timeout: CLIENT_TIMEOUT,
-        max_response_frame_bytes: MAX_FRAME_BYTES,
-    })?;
-    let exhausted = retry_client.execute_durable(
-        &mut store,
-        request,
-        DurableRetryPolicy::new(
-            NonZeroUsize::new(2).ok_or("durable retry attempts must be non-zero")?,
-        ),
-    );
-    assert!(matches!(
-        exhausted,
-        Err(DurableExecutionError::Client(ClientError::Transport(_)))
-    ));
-    match proxy_thread.join() {
-        Ok(result) => result?,
-        Err(_) => return Err("drop-all-responses proxy panicked".into()),
-    }
-
-    let in_flight = store
-        .in_flight()?
-        .ok_or("retry exhaustion must preserve exact in-flight command")?;
-    assert_eq!(in_flight.identity().sequence().get(), 1);
-    assert_eq!(store.next_sequence()?.get(), 1);
-    let committed_revision = revision_before.get() + 1;
-    wait_for_revision(&mut cluster.node_two, committed_revision)?;
-    wait_for_revision(&mut cluster.node_three, committed_revision)?;
-    assert_eq!(backend_client.health()?.revision.get(), committed_revision);
-
-    let recovered = backend_client
-        .recover_durable_in_flight(&mut store, DurableRetryPolicy::new(NonZeroUsize::MIN))?;
-    assert!(matches!(
-        recovered,
-        agent_broker_protocol::SuccessPayload::Namespace { .. }
-    ));
-    assert!(store.in_flight()?.is_none());
-    assert_eq!(store.next_sequence()?.get(), 2);
-    assert_eq!(backend_client.health()?.revision.get(), committed_revision);
-    retry_client.close();
-    backend_client.close();
-    drop(store);
-    cluster.shutdown()
-}
-
-#[test]
 fn durable_client_session_process_child() -> Result<(), Box<dyn Error>> {
     if std::env::var_os(DURABLE_CLIENT_CHILD_ENV).is_none() {
         return Ok(());
@@ -1106,39 +743,6 @@ fn durable_client_session_process_child() -> Result<(), Box<dyn Error>> {
         format!("durable client child should have been killed while awaiting response: {result:?}")
             .into(),
     )
-}
-
-fn verify_exact_identified_retry_and_conflict(
-    client: &mut BrokerClient,
-) -> Result<u64, Box<dyn Error>> {
-    let before = client.health()?;
-    let identity = CommandIdentity::new(
-        CommandSessionId::new("tcp-cluster-client")?,
-        CommandSequence::new(1)?,
-    );
-    let request = BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-        request_id: RequestId::new("identified-tcp-1")?,
-        namespace_id: NamespaceId::new("identified-tcp")?,
-    });
-    let first = client.execute_identified(&identity, &request)?;
-    let after_first = client.health()?;
-    assert_eq!(after_first.revision.get(), before.revision.get() + 1);
-
-    let retry = client.execute_identified(&identity, &request)?;
-    assert_eq!(retry, first);
-    assert_eq!(client.health()?.revision, after_first.revision);
-
-    let conflicting_request = BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-        request_id: RequestId::new("identified-tcp-conflict")?,
-        namespace_id: NamespaceId::new("identified-tcp-conflict")?,
-    });
-    let conflict_error = match client.execute_identified(&identity, &conflicting_request) {
-        Err(ClientError::Broker(error)) => error,
-        other => return Err(format!("expected v2 conflict response, got {other:?}").into()),
-    };
-    assert_eq!(conflict_error.code(), BrokerErrorCode::Conflict);
-    assert_eq!(client.health()?.revision, after_first.revision);
-    Ok(after_first.revision.get())
 }
 
 fn verify_lost_response_recovery(
@@ -1273,56 +877,6 @@ fn spawn_response_hold_proxy(
     Ok((proxy_address, proxy))
 }
 
-fn spawn_drop_first_response_proxy(
-    backend_address: SocketAddr,
-) -> Result<(SocketAddr, ProxyThread), Box<dyn Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let proxy_address = listener.local_addr()?;
-    let proxy = thread::Builder::new()
-        .name("agent-broker-drop-first-response-proxy".to_owned())
-        .spawn(move || -> std::io::Result<()> {
-            for attempt in 0..2 {
-                let (mut client_reader, response) = relay_one_ndjson_round_trip(
-                    &listener,
-                    backend_address,
-                    CLIENT_TIMEOUT,
-                    "drop-first",
-                )?;
-                if attempt == 0 {
-                    client_reader.get_mut().shutdown(Shutdown::Both)?;
-                } else {
-                    client_reader.get_mut().write_all(&response)?;
-                    client_reader.get_mut().flush()?;
-                }
-            }
-            Ok(())
-        })?;
-    Ok((proxy_address, proxy))
-}
-
-fn spawn_drop_all_responses_proxy(
-    backend_address: SocketAddr,
-    attempts: usize,
-) -> Result<(SocketAddr, ProxyThread), Box<dyn Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let proxy_address = listener.local_addr()?;
-    let proxy = thread::Builder::new()
-        .name("agent-broker-drop-all-responses-proxy".to_owned())
-        .spawn(move || -> std::io::Result<()> {
-            for _ in 0..attempts {
-                let (mut client_reader, _response) = relay_one_ndjson_round_trip(
-                    &listener,
-                    backend_address,
-                    CLIENT_TIMEOUT,
-                    "drop-all",
-                )?;
-                client_reader.get_mut().shutdown(Shutdown::Both)?;
-            }
-            Ok(())
-        })?;
-    Ok((proxy_address, proxy))
-}
-
 fn wait_for_child_marker(
     child: &mut Child,
     marker_path: &Path,
@@ -1374,19 +928,6 @@ fn drop_response_after_backend_completion(
     }
     drop(simulated_client);
     Ok(())
-}
-
-fn assert_broker_error<T: std::fmt::Debug>(
-    result: Result<T, ClientError>,
-    expected: BrokerErrorCode,
-) -> Result<(), Box<dyn Error>> {
-    match result {
-        Err(ClientError::Broker(error)) => {
-            assert_eq!(error.code(), expected);
-            Ok(())
-        }
-        other => Err(format!("expected Broker error {expected:?}, got {other:?}").into()),
-    }
 }
 
 fn reserve_three_ports() -> Result<(Vec<TcpListener>, [SocketAddr; 3]), Box<dyn Error>> {

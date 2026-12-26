@@ -169,52 +169,6 @@ impl SessionOwnerBinding {
     }
 }
 
-/// Stable mutation identity for an explicitly acquired v3 session owner.
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct OwnedCommandIdentity {
-    session_id: CommandSessionId,
-    owner_epoch: SessionOwnerEpoch,
-    owner_instance_id: SessionOwnerInstanceId,
-    sequence: CommandSequence,
-}
-
-impl OwnedCommandIdentity {
-    #[must_use]
-    pub const fn new(
-        session_id: CommandSessionId,
-        owner_epoch: SessionOwnerEpoch,
-        owner_instance_id: SessionOwnerInstanceId,
-        sequence: CommandSequence,
-    ) -> Self {
-        Self {
-            session_id,
-            owner_epoch,
-            owner_instance_id,
-            sequence,
-        }
-    }
-
-    #[must_use]
-    pub const fn session_id(&self) -> &CommandSessionId {
-        &self.session_id
-    }
-
-    #[must_use]
-    pub const fn owner_epoch(&self) -> SessionOwnerEpoch {
-        self.owner_epoch
-    }
-
-    #[must_use]
-    pub const fn owner_instance_id(&self) -> &SessionOwnerInstanceId {
-        &self.owner_instance_id
-    }
-
-    #[must_use]
-    pub const fn sequence(&self) -> CommandSequence {
-        self.sequence
-    }
-}
-
 /// Stable mutation identity. `request_id` remains correlation-only and must not be substituted for this value.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct CommandIdentity {
@@ -346,20 +300,13 @@ fn validate_identifier(value: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CommandIdentity, CommandIdentityError, CommandSequence, CommandSessionId,
-        SessionOwnerBinding, SessionOwnerEpoch, SessionOwnerInstanceId,
+        CommandIdentityError, CommandSequence, CommandSessionId, SessionOwnerBinding,
+        SessionOwnerEpoch, SessionOwnerInstanceId,
     };
 
     #[test]
-    fn command_identity_requires_stable_bounded_session_and_nonzero_sequence()
+    fn command_identity_rejects_invalid_parts_and_accepts_the_legacy_binding()
     -> Result<(), Box<dyn std::error::Error>> {
-        let session = CommandSessionId::new("orchestrator-a:session-1")?;
-        let sequence = CommandSequence::new(7)?;
-        let identity = CommandIdentity::new(session.clone(), sequence);
-        assert_eq!(identity.session_id(), &session);
-        assert_eq!(identity.owner_epoch(), SessionOwnerEpoch::INITIAL);
-        assert_eq!(identity.owner_instance_id(), None);
-        assert_eq!(identity.sequence().get(), 7);
         let next_owner = SessionOwnerEpoch::new(2)?;
         assert_eq!(
             SessionOwnerBinding::from_parts(next_owner, None),
@@ -367,10 +314,6 @@ mod tests {
                 owner_epoch: next_owner,
             })
         );
-        let owner_instance = SessionOwnerInstanceId::new("worker-process-2")?;
-        let owned_identity =
-            CommandIdentity::new_with_owner(session, next_owner, owner_instance.clone(), sequence);
-        assert_eq!(owned_identity.owner_instance_id(), Some(&owner_instance));
         assert_eq!(
             SessionOwnerBinding::from_parts(SessionOwnerEpoch::INITIAL, None)?,
             SessionOwnerBinding::LegacyInitial

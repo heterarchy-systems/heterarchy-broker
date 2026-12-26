@@ -23,7 +23,7 @@ fn reserved_command_survives_reopen_and_blocks_takeover_until_acknowledged()
         assert_eq!(pending.expected_owner_epoch(), SessionOwnerEpoch::INITIAL);
         let owner = store.confirm_owner_acquisition(SessionOwnerEpoch::INITIAL)?;
         assert_eq!(owner.owner_instance_id(), &owner_instance);
-        store.reserve_command(request)?
+        store.reserve_command(request.clone())?
     };
 
     let mut reopened = DurableClientSessionStore::open_or_create(&path, session_id)?;
@@ -34,6 +34,10 @@ fn reserved_command_survives_reopen_and_blocks_takeover_until_acknowledged()
     ));
     reopened.acknowledge_in_flight_outcome(reserved.identity())?;
     assert!(reopened.in_flight()?.is_none());
+    let rejected = reopened.reserve_command(request)?;
+    reopened.release_rejected_in_flight(rejected.identity())?;
+    assert!(reopened.in_flight()?.is_none());
+    assert_eq!(reopened.next_sequence()?, rejected.identity().sequence());
     assert!(matches!(
         reopened.begin_owner_acquisition(owner_instance),
         Err(ClientSessionStoreError::OperationBlocked(_))

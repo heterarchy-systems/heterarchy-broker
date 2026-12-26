@@ -6,7 +6,7 @@ use crate::commands::{
     EnsureNamespaceCommand, HeartbeatCommand, JoinConsumerGroupCommand, LeaveConsumerGroupCommand,
     PublishTaskCommand, ReapStaleMembersCommand, RenewTaskLeaseCommand,
 };
-use crate::results::{BrokerMutationResult, ClaimedTaskLease, ConsumerGroupResult};
+use crate::results::{BrokerMutationResult, ClaimedTaskLease, ConsumerGroupResult, StateChangeSet};
 use crate::{
     Capabilities, ConsumerGroupError, ConsumerGroupId, ConsumerId, Generation, LeaseEpoch, LeaseId,
     NamespaceId, TaskId, TaskObjective, TaskResult, TaskState, TaskStatus, TaskTransitionError,
@@ -131,7 +131,7 @@ fn ensure_namespace_is_idempotent_and_capacity_only_applies_to_new_resources()
         max_namespaces: 0,
     }))?;
     assert_eq!(machine.state().revision().get(), 1);
-    assert!(retry.changes.is_empty());
+    assert_eq!(retry.changes, StateChangeSet::default());
 
     let result = machine.apply(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
         namespace_id: NamespaceId::new("project-b")?,
@@ -170,7 +170,7 @@ fn publish_task_is_idempotent_and_rejects_conflicting_content() -> Result<(), Bo
         max_namespace_tasks: 0,
         ..command.clone()
     }))?;
-    assert!(retry.changes.is_empty());
+    assert_eq!(retry.changes, StateChangeSet::default());
     assert_eq!(machine.state().revision().get(), 2);
 
     let conflict = machine.apply(BrokerCommand::PublishTask(PublishTaskCommand {
@@ -251,7 +251,7 @@ fn ensure_consumer_group_initializes_defaults_and_rejects_namespace_conflict()
             max_namespace_groups: 0,
         },
     ))?;
-    assert!(retry.changes.is_empty());
+    assert_eq!(retry.changes, StateChangeSet::default());
 
     let conflict = machine.apply(BrokerCommand::EnsureConsumerGroup(
         EnsureConsumerGroupCommand {
@@ -298,12 +298,12 @@ fn join_retry_and_heartbeat_preserve_global_revision_semantics() -> Result<(), B
     let retry = machine.apply(BrokerCommand::JoinConsumerGroup(JoinConsumerGroupCommand {
         group_id: group_id.clone(),
         member_id: member_id.clone(),
-        capabilities: capabilities.clone(),
+        capabilities: Capabilities::new(["code", "review"])?,
         now_ms: TimestampMs::new(1_000),
         max_group_members: 0,
     }))?;
     assert_eq!(machine.state().revision(), retry_revision);
-    assert!(retry.changes.is_empty());
+    assert_eq!(retry.changes, StateChangeSet::default());
 
     let refreshed = machine.apply(BrokerCommand::JoinConsumerGroup(JoinConsumerGroupCommand {
         group_id: group_id.clone(),
@@ -323,7 +323,7 @@ fn join_retry_and_heartbeat_preserve_global_revision_semantics() -> Result<(), B
         now_ms: TimestampMs::new(2_000),
     }))?;
     assert_eq!(machine.state().revision(), heartbeat_revision);
-    assert!(unchanged.changes.is_empty());
+    assert_eq!(unchanged.changes, StateChangeSet::default());
 
     let updated = machine.apply(BrokerCommand::Heartbeat(HeartbeatCommand {
         group_id: group_id.clone(),
@@ -475,7 +475,7 @@ fn stale_reap_observes_refreshed_heartbeat_and_noop_does_not_mutate() -> Result<
         max_members: 8,
     }))?;
     assert_eq!(machine.state().revision(), before_reap);
-    assert!(reaped.changes.is_empty());
+    assert_eq!(reaped.changes, StateChangeSet::default());
     let BrokerMutationResult::StaleMembersReaped(result) = reaped.result else {
         return Err("reap result must be StaleMembersReaped".into());
     };
@@ -520,7 +520,7 @@ fn claim_uses_oldest_ready_task_and_is_idempotent_for_same_active_lease()
     let revision_after_claim = machine.state().revision();
     let retry = machine.apply(BrokerCommand::ClaimTask(command))?;
     assert_eq!(machine.state().revision(), revision_after_claim);
-    assert!(retry.changes.is_empty());
+    assert_eq!(retry.changes, StateChangeSet::default());
     let retry_lease = expect_claimed(retry.result)?;
     assert_eq!(retry_lease.task_id, older);
     assert_eq!(retry_lease.lease_id, lease_id);
@@ -754,7 +754,7 @@ fn complete_is_fenced_and_identical_retry_does_not_mutate() -> Result<(), Box<dy
     let retry_revision = machine.state().revision();
     let retry = machine.apply(BrokerCommand::CompleteTask(completion.clone()))?;
     assert_eq!(machine.state().revision(), retry_revision);
-    assert!(retry.changes.is_empty());
+    assert_eq!(retry.changes, StateChangeSet::default());
 
     let conflict = machine.apply(BrokerCommand::CompleteTask(CompleteTaskCommand {
         result: TaskResult::new("different")?,

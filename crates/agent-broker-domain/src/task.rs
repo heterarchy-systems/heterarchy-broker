@@ -337,30 +337,6 @@ impl CompletedTask {
         &self.lease_id
     }
 
-    /// Borrow the member whose completion was accepted.
-    #[must_use]
-    pub fn owner_member_id(&self) -> &ConsumerId {
-        &self.owner_member_id
-    }
-
-    /// Borrow the Consumer Group whose completion was accepted.
-    #[must_use]
-    pub fn group_id(&self) -> &ConsumerGroupId {
-        &self.group_id
-    }
-
-    /// Return the generation fenced into the completed lease.
-    #[must_use]
-    pub const fn generation(&self) -> Generation {
-        self.generation
-    }
-
-    /// Return the lease epoch fenced into the completed lease.
-    #[must_use]
-    pub const fn lease_epoch(&self) -> LeaseEpoch {
-        self.lease_epoch
-    }
-
     /// Borrow the retained task result.
     #[must_use]
     pub const fn result(&self) -> &TaskResult {

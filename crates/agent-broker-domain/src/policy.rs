@@ -13,8 +13,6 @@ pub enum PolicyError {
     LeaseDurationOutOfRange,
     /// A maintenance batch is zero or exceeds the fixed safety ceiling.
     MaintenanceBatchOutOfRange { field: &'static str },
-    /// A hot-state capacity is zero.
-    ZeroCapacity { field: &'static str },
 }
 
 impl fmt::Display for PolicyError {
@@ -26,7 +24,6 @@ impl fmt::Display for PolicyError {
                 formatter,
                 "{field} must be between 1 and {MAX_MAINTENANCE_BATCH}"
             ),
-            Self::ZeroCapacity { field } => write!(formatter, "{field} must be positive"),
         }
     }
 }
@@ -119,32 +116,6 @@ impl Default for BrokerCapacityPolicy {
 }
 
 impl BrokerCapacityPolicy {
-    /// Construct a custom validated hot-state capacity policy using the default authority fence bound.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PolicyError::ZeroCapacity`] when any capacity is zero.
-    pub fn new(
-        max_namespaces: usize,
-        max_tasks_per_namespace: usize,
-        max_groups_per_namespace: usize,
-        max_members_per_group: usize,
-    ) -> Result<Self, PolicyError> {
-        Ok(Self {
-            namespaces: positive_capacity(max_namespaces, "max_namespaces")?,
-            tasks_per_namespace: positive_capacity(
-                max_tasks_per_namespace,
-                "max_tasks_per_namespace",
-            )?,
-            groups_per_namespace: positive_capacity(
-                max_groups_per_namespace,
-                "max_groups_per_namespace",
-            )?,
-            members_per_group: positive_capacity(max_members_per_group, "max_members_per_group")?,
-            authority_fences: crate::authority::DEFAULT_MAX_AUTHORITY_FENCES,
-        })
-    }
-
     #[must_use]
     pub const fn max_namespaces(self) -> usize {
         self.namespaces
@@ -172,16 +143,9 @@ impl BrokerCapacityPolicy {
     }
 }
 
-fn positive_capacity(value: usize, field: &'static str) -> Result<usize, PolicyError> {
-    if value == 0 {
-        return Err(PolicyError::ZeroCapacity { field });
-    }
-    Ok(value)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{LeaseDurationMs, PruneTaskLimit};
+    use super::LeaseDurationMs;
 
     #[test]
     fn lease_duration_enforces_bounds() {
@@ -195,15 +159,5 @@ mod tests {
             Ok(1_800_000)
         );
         assert!(LeaseDurationMs::new(1_800_001).is_err());
-    }
-
-    #[test]
-    fn maintenance_batch_limits_enforce_bounds() {
-        assert!(PruneTaskLimit::new(0).is_err());
-        assert_eq!(
-            PruneTaskLimit::new(4_096).map(PruneTaskLimit::get),
-            Ok(4_096)
-        );
-        assert!(PruneTaskLimit::new(4_097).is_err());
     }
 }

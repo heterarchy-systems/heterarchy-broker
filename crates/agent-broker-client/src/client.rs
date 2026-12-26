@@ -25,9 +25,6 @@ use agent_broker_protocol::{
     RenewTaskLeaseRequest, RequestId, SuccessPayload,
 };
 
-#[cfg(feature = "test-support")]
-pub use test_support::{DurableExecutionError, DurableRetryPolicy};
-
 use crate::ClientError;
 use crate::exchange::{self, Exchange, invalid_request};
 
@@ -92,7 +89,7 @@ pub struct ClaimInput {
 }
 
 impl ClaimInput {
-    pub(crate) fn into_request(self, request_id: RequestId) -> BrokerRequest {
+    fn into_request(self, request_id: RequestId) -> BrokerRequest {
         BrokerRequest::ClaimTask(ClaimTaskRequest {
             request_id,
             group_id: self.group_id,
@@ -119,7 +116,7 @@ pub struct RenewInput {
 }
 
 impl RenewInput {
-    pub(crate) fn into_request(self, request_id: RequestId) -> BrokerRequest {
+    fn into_request(self, request_id: RequestId) -> BrokerRequest {
         BrokerRequest::RenewTaskLease(RenewTaskLeaseRequest {
             request_id,
             task_id: self.task_id,
@@ -148,7 +145,7 @@ pub struct CompleteInput {
 }
 
 impl CompleteInput {
-    pub(crate) fn into_request(self, request_id: RequestId) -> BrokerRequest {
+    fn into_request(self, request_id: RequestId) -> BrokerRequest {
         BrokerRequest::CompleteTask(CompleteTaskRequest {
             request_id,
             task_id: self.task_id,
@@ -547,7 +544,7 @@ pub(crate) fn read_bounded_frame(
     }
 }
 
-pub(crate) fn health_result(payload: &SuccessPayload) -> Result<BrokerHealth, ClientError> {
+fn health_result(payload: &SuccessPayload) -> Result<BrokerHealth, ClientError> {
     let SuccessPayload::Health {
         protocol_version,
         term,
@@ -567,7 +564,7 @@ fn metadata(term: Term, revision: agent_broker_domain::Revision) -> MutationMeta
     MutationMetadata { term, revision }
 }
 
-pub(crate) fn namespace_result(payload: SuccessPayload) -> Result<NamespaceResult, ClientError> {
+fn namespace_result(payload: SuccessPayload) -> Result<NamespaceResult, ClientError> {
     let SuccessPayload::Namespace {
         term,
         revision,
@@ -584,9 +581,7 @@ pub(crate) fn namespace_result(payload: SuccessPayload) -> Result<NamespaceResul
     })
 }
 
-pub(crate) fn task_published_result(
-    payload: SuccessPayload,
-) -> Result<TaskPublishedResult, ClientError> {
+fn task_published_result(payload: SuccessPayload) -> Result<TaskPublishedResult, ClientError> {
     let SuccessPayload::TaskPublished {
         term,
         revision,
@@ -605,9 +600,7 @@ pub(crate) fn task_published_result(
     })
 }
 
-pub(crate) fn consumer_group_result(
-    payload: SuccessPayload,
-) -> Result<ConsumerGroupResult, ClientError> {
+fn consumer_group_result(payload: SuccessPayload) -> Result<ConsumerGroupResult, ClientError> {
     let SuccessPayload::ConsumerGroup {
         term,
         revision,
@@ -630,7 +623,7 @@ pub(crate) fn consumer_group_result(
     })
 }
 
-pub(crate) fn heartbeat_result(payload: SuccessPayload) -> Result<HeartbeatResult, ClientError> {
+fn heartbeat_result(payload: SuccessPayload) -> Result<HeartbeatResult, ClientError> {
     let SuccessPayload::Heartbeat {
         term,
         revision,
@@ -651,7 +644,7 @@ pub(crate) fn heartbeat_result(payload: SuccessPayload) -> Result<HeartbeatResul
     })
 }
 
-pub(crate) fn task_claim_result(payload: SuccessPayload) -> Result<TaskClaimResult, ClientError> {
+fn task_claim_result(payload: SuccessPayload) -> Result<TaskClaimResult, ClientError> {
     let SuccessPayload::TaskClaimed {
         term,
         revision,
@@ -668,7 +661,7 @@ pub(crate) fn task_claim_result(payload: SuccessPayload) -> Result<TaskClaimResu
     })
 }
 
-pub(crate) fn task_lease_renewed_result(
+fn task_lease_renewed_result(
     payload: SuccessPayload,
 ) -> Result<TaskLeaseRenewedResult, ClientError> {
     let SuccessPayload::TaskLeaseRenewed {
@@ -695,9 +688,7 @@ pub(crate) fn task_lease_renewed_result(
     })
 }
 
-pub(crate) fn task_completed_result(
-    payload: SuccessPayload,
-) -> Result<TaskCompletedResult, ClientError> {
+fn task_completed_result(payload: SuccessPayload) -> Result<TaskCompletedResult, ClientError> {
     let SuccessPayload::TaskCompleted {
         term,
         revision,

@@ -137,7 +137,7 @@ fn exact_replay_is_idempotent_without_state_change() -> Result<(), Box<dyn Error
 
     let replay = machine.apply(BrokerCommand::RecordAuthorityFence(command))?;
     assert_eq!(assert_recorded(replay.result)?, revision(7)?);
-    assert!(replay.changes.is_empty());
+    assert_eq!(replay.changes, StateChangeSet::default());
     assert_eq!(machine.state().revision(), revision_after_first);
 
     let wrong_owner = machine.apply(BrokerCommand::RecordAuthorityFence(record_command(
@@ -359,7 +359,7 @@ fn tombstone_release_replay_is_idempotent() -> Result<(), Box<dyn Error>> {
         &owner("process-a")?,
     )))?;
     assert_eq!(assert_released(replay.result)?, revision(3)?);
-    assert!(replay.changes.is_empty());
+    assert_eq!(replay.changes, StateChangeSet::default());
     assert_eq!(machine.state().revision(), revision_before);
 
     let higher = machine.apply(BrokerCommand::ReleaseAuthorityFence(release_command(

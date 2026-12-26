@@ -137,10 +137,12 @@ impl AsyncStaticClusterRouter {
         .await
     }
 
-    /// Record one generic authority fence through the fixed three-node cluster.
+    /// Record one generic authority fence, keeping one request ID across every bounded rediscovery
+    /// attempt.
     ///
     /// # Errors
-    /// Returns routing, transport, protocol, or Broker errors after bounded exact-frame attempts.
+    /// Returns routing, transport, protocol, or Broker errors after bounded
+    /// exact-frame rediscovery.
     pub async fn authority_record(
         &self,
         key: AuthorityFenceKey,
@@ -148,33 +150,8 @@ impl AsyncStaticClusterRouter {
         authority_id: AuthorityId,
         owner_instance_id: AuthorityOwnerId,
     ) -> Result<AuthorityRevision, StaticClusterRoutingError> {
-        let request_id = self.next_request_id()?;
-        self.authority_record_with_request_id(
-            request_id,
-            key,
-            revision,
-            authority_id,
-            owner_instance_id,
-        )
-        .await
-    }
-
-    /// Record one generic authority fence, keeping the caller-supplied request ID across every
-    /// bounded rediscovery attempt.
-    ///
-    /// # Errors
-    /// Returns routing, transport, protocol, or Broker errors after bounded
-    /// exact-frame rediscovery.
-    pub async fn authority_record_with_request_id(
-        &self,
-        request_id: RequestId,
-        key: AuthorityFenceKey,
-        revision: AuthorityRevision,
-        authority_id: AuthorityId,
-        owner_instance_id: AuthorityOwnerId,
-    ) -> Result<AuthorityRevision, StaticClusterRoutingError> {
         let request = AuthorityRecordRequestV3::new(
-            request_id,
+            self.next_request_id()?,
             key,
             revision,
             authority_id,
@@ -187,7 +164,8 @@ impl AsyncStaticClusterRouter {
         .await
     }
 
-    /// Release one generic authority fence through the fixed three-node cluster.
+    /// Release one generic authority fence, keeping one request ID across every bounded rediscovery
+    /// attempt.
     ///
     /// # Errors
     /// Returns routing, transport, protocol, or Broker errors after bounded exact-frame attempts.
@@ -197,30 +175,12 @@ impl AsyncStaticClusterRouter {
         expected_revision: AuthorityRevision,
         owner_instance_id: AuthorityOwnerId,
     ) -> Result<AuthorityRevision, StaticClusterRoutingError> {
-        let request_id = self.next_request_id()?;
-        self.authority_release_with_request_id(
-            request_id,
+        let request = AuthorityReleaseRequestV3::new(
+            self.next_request_id()?,
             key,
             expected_revision,
             owner_instance_id,
-        )
-        .await
-    }
-
-    /// Release one generic authority fence while preserving a caller-supplied request ID across
-    /// every bounded rediscovery attempt.
-    ///
-    /// # Errors
-    /// Returns routing, transport, protocol, or Broker errors after bounded exact-frame attempts.
-    pub async fn authority_release_with_request_id(
-        &self,
-        request_id: RequestId,
-        key: AuthorityFenceKey,
-        expected_revision: AuthorityRevision,
-        owner_instance_id: AuthorityOwnerId,
-    ) -> Result<AuthorityRevision, StaticClusterRoutingError> {
-        let request =
-            AuthorityReleaseRequestV3::new(request_id, key, expected_revision, owner_instance_id);
+        );
         self.route(&exchange::authority_release(
             &request,
             self.config.max_response_frame_bytes,

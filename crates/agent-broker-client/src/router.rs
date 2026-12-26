@@ -32,11 +32,6 @@ pub struct StaticClusterRoutingRetryPolicy {
 
 impl StaticClusterRoutingRetryPolicy {
     #[must_use]
-    pub const fn new(max_attempts: NonZeroUsize) -> Self {
-        Self { max_attempts }
-    }
-
-    #[must_use]
     pub const fn max_attempts(self) -> NonZeroUsize {
         self.max_attempts
     }

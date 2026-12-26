@@ -278,9 +278,8 @@ pub(super) fn persist_state(
     sync_directory(parent)
 }
 
-pub(super) fn acquire_state_lock(path: &Path) -> Result<(PathBuf, File), ClientSessionStoreError> {
+pub(super) fn acquire_state_lock(path: &Path) -> Result<File, ClientSessionStoreError> {
     let parent = ensure_parent(path)?;
-    let lock_path = lock_path_for(path);
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -289,7 +288,7 @@ pub(super) fn acquire_state_lock(path: &Path) -> Result<(PathBuf, File), ClientS
         options.mode(0o600);
     }
     let file = options
-        .open(&lock_path)
+        .open(lock_path_for(path))
         .map_err(|error| ClientSessionStoreError::io("client session lock open failed", error))?;
     match file.try_lock() {
         Ok(()) => {}
@@ -302,7 +301,7 @@ pub(super) fn acquire_state_lock(path: &Path) -> Result<(PathBuf, File), ClientS
         }
     }
     sync_directory(parent)?;
-    Ok((lock_path, file))
+    Ok(file)
 }
 
 fn lock_path_for(path: &Path) -> PathBuf {

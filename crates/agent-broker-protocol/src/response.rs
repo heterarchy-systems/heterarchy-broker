@@ -221,11 +221,4 @@ impl BrokerResponse {
             error: error.into(),
         }
     }
-
-    #[must_use]
-    pub const fn request_id(&self) -> &RequestId {
-        match self {
-            Self::Success { request_id, .. } | Self::Error { request_id, .. } => request_id,
-        }
-    }
 }

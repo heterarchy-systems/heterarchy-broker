@@ -12,14 +12,6 @@ use agent_broker_protocol::BrokerRequestDispatcher;
 use crate::clock::system_clock_ms;
 use crate::{RuntimeError, StateOwnerHandle};
 
-const DEFAULT_COMPLETED_TASK_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
-const DEFAULT_MEMBER_TIMEOUT_MS: u64 = 45_000;
-const DEFAULT_INTERVAL_MS: u64 = 5_000;
-const DEFAULT_PRUNE_BATCH: usize = 1_024;
-const DEFAULT_MAX_PRUNE_BATCHES_PER_TICK: usize = 4;
-const DEFAULT_REAP_BATCH: usize = 1_024;
-const DEFAULT_MAX_REAP_BATCHES_PER_TICK: usize = 4;
-
 /// Validated bounds for one periodic maintenance tick.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct MaintenancePolicy {
@@ -30,20 +22,6 @@ pub struct MaintenancePolicy {
     max_prune_batches_per_tick: usize,
     reap_batch: usize,
     max_reap_batches_per_tick: usize,
-}
-
-impl Default for MaintenancePolicy {
-    fn default() -> Self {
-        Self {
-            completed_task_retention_ms: DEFAULT_COMPLETED_TASK_RETENTION_MS,
-            member_timeout_ms: DEFAULT_MEMBER_TIMEOUT_MS,
-            interval_ms: DEFAULT_INTERVAL_MS,
-            prune_batch: DEFAULT_PRUNE_BATCH,
-            max_prune_batches_per_tick: DEFAULT_MAX_PRUNE_BATCHES_PER_TICK,
-            reap_batch: DEFAULT_REAP_BATCH,
-            max_reap_batches_per_tick: DEFAULT_MAX_REAP_BATCHES_PER_TICK,
-        }
-    }
 }
 
 impl MaintenancePolicy {

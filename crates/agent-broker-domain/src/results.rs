@@ -167,18 +167,6 @@ pub struct StateChangeSet {
     pub authority_fences: Vec<AuthorityFenceKey>,
 }
 
-impl StateChangeSet {
-    /// Return whether the command caused no authoritative entity mutation.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.namespaces.is_empty()
-            && self.tasks.is_empty()
-            && self.deleted_tasks.is_empty()
-            && self.groups.is_empty()
-            && self.authority_fences.is_empty()
-    }
-}
-
 /// Typed result of one state-machine command.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum BrokerMutationResult {

@@ -168,7 +168,6 @@ enum SessionLifecycle {
 #[derive(Debug)]
 pub struct DurableClientSessionStore {
     path: PathBuf,
-    lock_path: PathBuf,
     lock_file: File,
     session_id: CommandSessionId,
     lifecycle: SessionLifecycle,
@@ -186,7 +185,7 @@ impl DurableClientSessionStore {
         session_id: CommandSessionId,
     ) -> Result<Self, ClientSessionStoreError> {
         let path = path.as_ref().to_path_buf();
-        let (lock_path, lock_file) = acquire_state_lock(&path)?;
+        let lock_file = acquire_state_lock(&path)?;
         let lifecycle = if path.try_exists().map_err(|error| {
             ClientSessionStoreError::io("client session existence check failed", error)
         })? {
@@ -198,7 +197,6 @@ impl DurableClientSessionStore {
         };
         Ok(Self {
             path,
-            lock_path,
             lock_file,
             session_id,
             lifecycle,
@@ -208,16 +206,6 @@ impl DurableClientSessionStore {
     #[must_use]
     pub fn session_id(&self) -> &CommandSessionId {
         &self.session_id
-    }
-
-    #[must_use]
-    pub fn state_path(&self) -> &Path {
-        &self.path
-    }
-
-    #[must_use]
-    pub fn lock_path(&self) -> &Path {
-        &self.lock_path
     }
 
     /// Return the next durable command sequence that will be reserved for the confirmed owner.

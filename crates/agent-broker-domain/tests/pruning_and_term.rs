@@ -5,7 +5,7 @@ use agent_broker_domain::commands::{
     EnsureConsumerGroupCommand, EnsureNamespaceCommand, JoinConsumerGroupCommand,
     PruneCompletedTasksCommand, PublishTaskCommand,
 };
-use agent_broker_domain::results::BrokerMutationResult;
+use agent_broker_domain::results::{BrokerMutationResult, StateChangeSet};
 use agent_broker_domain::{
     BrokerStateMachine, Capabilities, ConsumerGroupId, ConsumerId, Generation, LeaseId,
     NamespaceId, StateMachineError, TaskId, TaskObjective, TaskResult, TaskStatus, Term,
@@ -203,7 +203,7 @@ fn completed_task_pruning_noop_does_not_advance_revision_and_zero_limit_is_rejec
         },
     ))?;
     assert_eq!(machine.state().revision(), before_noop);
-    assert!(noop.changes.is_empty());
+    assert_eq!(noop.changes, StateChangeSet::default());
     let BrokerMutationResult::CompletedTasksPruned(noop_result) = noop.result else {
         return Err("prune result must be CompletedTasksPruned".into());
     };
