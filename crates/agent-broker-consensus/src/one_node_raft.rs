@@ -130,17 +130,18 @@ impl OneNodeRaftConsensusAdapter {
                 )
             })?;
 
-        let startup = startup_receiver.recv().map_err(|error| {
-            BrokerError::new(
-                BrokerErrorCode::InternalError,
-                format!("one-node Raft controller exited during startup: {error}"),
-            )
-        })?;
-        let progress = match startup {
-            Ok(progress) => progress,
-            Err(error) => {
+        let progress = match startup_receiver.recv() {
+            Ok(Ok(progress)) => progress,
+            Ok(Err(error)) => {
                 let _join_result = controller.join();
                 return Err(error);
+            }
+            Err(error) => {
+                let _join_result = controller.join();
+                return Err(BrokerError::new(
+                    BrokerErrorCode::InternalError,
+                    format!("one-node Raft controller exited during startup: {error}"),
+                ));
             }
         };
 
@@ -193,7 +194,8 @@ impl OneNodeRaftConsensusAdapter {
         let shutdown_result = if self.poisoned {
             Ok(())
         } else {
-            self.request(|sender| ControllerRequest::Shutdown { reply: sender })?
+            self.request(|sender| ControllerRequest::Shutdown { reply: sender })
+                .and_then(std::convert::identity)
         };
         drop(self.requests);
         let join_result = self.controller.join().map_err(|_| {
@@ -377,9 +379,10 @@ impl RunningOneNodeRaft {
         })?;
         let observation = Arc::new(RaftBrokerObservation::new(&BrokerState::default(), None));
         let log_store = AgentBrokerRaftLogStorage::new(persistence.clone());
-        let state_machine = AgentBrokerRaftStateMachine::load(persistence, observation.clone())
-            .await
-            .map_err(raft_storage_error)?;
+        let state_machine =
+            AgentBrokerRaftStateMachine::load(persistence, Arc::clone(&observation))
+                .await
+                .map_err(raft_storage_error)?;
         let network = OneNodeRaftNetworkFactory::default();
         let raft_config = Config {
             cluster_name: "agent-broker-one-node".to_owned(),

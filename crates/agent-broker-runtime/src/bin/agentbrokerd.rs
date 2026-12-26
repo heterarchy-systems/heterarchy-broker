@@ -39,6 +39,7 @@ const DEFAULT_MAINTENANCE_BATCH: usize = 1_024;
 const DEFAULT_MEMBER_TIMEOUT_SECONDS: u64 = 45;
 const DEFAULT_HEALTH_TIMEOUT_MS: u64 = 2_000;
 const MAX_MAINTENANCE_BATCHES_PER_TICK: usize = 4;
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Parser)]
 #[command(name = "agentbrokerd", about = "Rust Agent Broker standalone runtime")]
@@ -265,12 +266,38 @@ fn serve_consensus<C>(
 where
     C: ConsensusAdapter + Send + 'static,
 {
-    let initial_term = consensus.term();
-    let initial_revision = consensus.revision();
+    ready_event["term"] = json!(consensus.term().get());
+    ready_event["revision"] = json!(consensus.revision().get());
     let service = BrokerApplicationService::new(consensus, BrokerCapacityPolicy::default());
     let dispatcher = BrokerRequestDispatcher::new(service);
     let (state_owner, state_owner_thread) =
         StateOwnerHandle::spawn(dispatcher, args.max_inflight_requests)?;
+    let served = serve_state_owner(
+        state_owner,
+        consensus_observer,
+        args,
+        maintenance_policy,
+        ready_event,
+    );
+    // The state owner stops once every handle to it is dropped. It holds the durable state, so wait
+    // for it on every path before the caller releases the state lock.
+    let stopped = join_until(state_owner_thread, Instant::now() + STOP_TIMEOUT)
+        .map_err(Box::<dyn Error>::from)
+        .and_then(|result| result.map_err(Box::from));
+    // Only the first failure is returned, so report a failed stop that follows another one here.
+    if let (Err(_), Err(error)) = (&served, &stopped) {
+        eprintln!("agentbrokerd: state owner stop failed: {error}");
+    }
+    served.and(stopped)
+}
+
+fn serve_state_owner(
+    state_owner: StateOwnerHandle,
+    consensus_observer: Option<ClusterRaftObserver>,
+    args: &ListenerArgs,
+    maintenance_policy: MaintenancePolicy,
+    mut ready_event: Value,
+) -> Result<(), Box<dyn Error>> {
     let bind_policy = if args.container_bridge_bind {
         BrokerBindPolicy::ContainerBridge
     } else {
@@ -303,8 +330,6 @@ where
     ready_event["port"] = json!(address.port());
     ready_event["operations_host"] = json!(operations_address.ip().to_string());
     ready_event["operations_port"] = json!(operations_address.port());
-    ready_event["term"] = json!(initial_term.get());
-    ready_event["revision"] = json!(initial_revision.get());
     ready_event["runtime"] = json!("rust");
     println!("{ready_event}");
     io::stdout().flush()?;
@@ -319,20 +344,17 @@ where
             // Also ends the Broker listener when operations fails.
             operations_stop.store(true, Ordering::Release);
             result
-        })?;
+        })
+        // Without operations the listener below stops at once and maintenance is still joined.
+        .inspect_err(|_| stop.store(true, Ordering::Release));
     let server_result = server.serve_until(stop.as_ref());
     stop.store(true, Ordering::Release);
     maintenance.thread().unpark();
-    let operations_result = operations.join();
-    // The state owner stops once the server and maintenance have dropped their handles to it.
-    drop(server);
-    let deadline = Instant::now() + server_config.connection_io_timeout;
-    let maintenance_result = join_until(maintenance, deadline);
-    let state_owner_result = join_until(state_owner_thread, deadline);
+    let operations_result = operations.map(thread::JoinHandle::join);
+    let maintenance_result = join_until(maintenance, Instant::now() + STOP_TIMEOUT);
     server_result?;
-    operations_result.map_err(|_| "operations server thread panicked")??;
+    operations_result?.map_err(|_| "operations server thread panicked")??;
     maintenance_result?;
-    state_owner_result?;
     Ok(())
 }
 

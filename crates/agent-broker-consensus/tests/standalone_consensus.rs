@@ -301,7 +301,7 @@ fn standalone_owner_acquisition_retries_exact_tuple_and_survives_restart()
     let owner_b = SessionOwnerInstanceId::new("owner-b")?;
     let owner_c = SessionOwnerInstanceId::new("owner-c")?;
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
     let journal_path = repository.journal_path().to_path_buf();
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
     let skipped_bootstrap = adapter.acquire_command_session_owner(
@@ -364,7 +364,7 @@ fn standalone_owner_acquisition_retries_exact_tuple_and_survives_restart()
         adapter.acquire_command_session_owner(
             session_id.clone(),
             SessionOwnerEpoch::INITIAL,
-            owner_b.clone(),
+            owner_b,
         )?,
         SessionOwnerEpoch::new(2)?,
         "replaying the exact committed takeover must not increment twice"
@@ -984,7 +984,7 @@ fn journaled_authority_fences_survive_restart_and_keep_their_floor() -> Result<(
     assert_eq!(recorded.recorded_revision, AuthorityRevision::new(6)?);
     drop(restarted);
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
+    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
     let mut final_adapter = StandaloneConsensusAdapter::new(repository)?;
     let recovered_revision = final_adapter.revision();
     final_adapter.propose(record(6, "authority-b", "process-b")?)?;

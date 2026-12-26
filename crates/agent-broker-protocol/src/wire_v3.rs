@@ -256,6 +256,11 @@ impl OwnerIdentifiedBrokerRequestV3 {
     }
 
     #[must_use]
+    pub fn into_parts(self) -> (CommandIdentity, BrokerRequest) {
+        (self.identity, self.request)
+    }
+
+    #[must_use]
     pub fn request_id(&self) -> &RequestId {
         self.request.request_id()
     }

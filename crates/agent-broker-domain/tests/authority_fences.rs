@@ -179,7 +179,7 @@ fn same_authority_different_revision_is_conflict() -> Result<(), Box<dyn Error>>
     assert_authority_error(
         conflict,
         &AuthorityFenceError::ReplayConflict {
-            key: fence_key.clone(),
+            key: fence_key,
             recorded: revision(10)?,
             requested: revision(11)?,
         },

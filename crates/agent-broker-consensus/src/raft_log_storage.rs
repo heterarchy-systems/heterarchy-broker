@@ -1,7 +1,6 @@
 use std::fmt::Debug;
 use std::io;
 use std::ops::{Bound, RangeBounds};
-use std::sync::Arc;
 
 use openraft::storage::{LogFlushed, RaftLogStorage};
 use openraft::{
@@ -19,15 +18,11 @@ const LAST_PURGED_KEY: &str = "last_purged_v1";
 #[derive(Debug, Clone)]
 pub(crate) struct AgentBrokerRaftLogStorage {
     persistence: RedbRaftPersistence,
-    write_serial: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AgentBrokerRaftLogStorage {
     pub(crate) fn new(persistence: RedbRaftPersistence) -> Self {
-        Self {
-            persistence,
-            write_serial: Arc::new(tokio::sync::Mutex::new(())),
-        }
+        Self { persistence }
     }
 
     #[allow(clippy::unused_async_trait_impl)]
@@ -125,7 +120,6 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         &mut self,
         vote: &Vote<AgentBrokerRaftNodeId>,
     ) -> Result<(), StorageError<AgentBrokerRaftNodeId>> {
-        let _write_guard = self.write_serial.lock().await;
         let encoded =
             serde_json::to_vec(vote).map_err(|error| StorageIOError::write_vote(&error))?;
         let persistence = self.persistence.clone();
@@ -151,7 +145,6 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         &mut self,
         committed: Option<LogId<AgentBrokerRaftNodeId>>,
     ) -> Result<(), StorageError<AgentBrokerRaftNodeId>> {
-        let _write_guard = self.write_serial.lock().await;
         self.write_meta(COMMITTED_KEY, &committed).await
     }
 
@@ -170,7 +163,6 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         I: IntoIterator<Item = Entry<AgentBrokerRaftTypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let _write_guard = self.write_serial.lock().await;
         let mut encoded = Vec::new();
         for entry in entries {
             let log_id = *entry.get_log_id();
@@ -210,7 +202,6 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         &mut self,
         log_id: LogId<AgentBrokerRaftNodeId>,
     ) -> Result<(), StorageError<AgentBrokerRaftNodeId>> {
-        let _write_guard = self.write_serial.lock().await;
         let persistence = self.persistence.clone();
         run_blocking(move || persistence.truncate_from(log_id.index))
             .await
@@ -221,7 +212,6 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         &mut self,
         log_id: LogId<AgentBrokerRaftNodeId>,
     ) -> Result<(), StorageError<AgentBrokerRaftNodeId>> {
-        let _write_guard = self.write_serial.lock().await;
         let encoded = serde_json::to_vec(&log_id).map_err(write_storage_error)?;
         let persistence = self.persistence.clone();
         run_blocking(move || {

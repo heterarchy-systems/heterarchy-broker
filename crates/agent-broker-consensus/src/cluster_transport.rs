@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Cursor;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -208,6 +209,14 @@ pub(crate) struct RaftRpcServerHandle {
 struct RaftRpcLoad {
     queued_connections: AtomicUsize,
     active_connections: AtomicUsize,
+    /// The socket each worker is serving, by worker index.
+    serving: Mutex<BTreeMap<usize, TcpStream>>,
+}
+
+impl RaftRpcLoad {
+    fn serving(&self) -> MutexGuard<'_, BTreeMap<usize, TcpStream>> {
+        self.serving.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl RaftRpcServerHandle {
@@ -225,6 +234,10 @@ impl RaftRpcServerHandle {
 
     pub(crate) fn stop(mut self) -> io::Result<()> {
         self.stop.store(true, Ordering::Release);
+        // A stalled peer would otherwise hold its worker for the whole I/O timeout.
+        for socket in self.load.serving().values() {
+            let _shutdown_result = socket.shutdown(std::net::Shutdown::Both);
+        }
         let accept_result = join_rpc_thread(self.accept_thread, "Raft RPC accept thread panicked");
         let mut worker_result = Ok(());
         for thread in self.worker_threads.drain(..) {
@@ -263,6 +276,7 @@ pub(crate) fn start_raft_rpc_server(
             .name(format!("agent-broker-raft-rpc-{worker_index}"))
             .spawn(move || {
                 serve_rpc_connections(
+                    worker_index,
                     &worker_receiver,
                     &worker_raft,
                     &worker_runtime,
@@ -384,6 +398,7 @@ pub fn is_accept_resource_exhaustion(error: &io::Error) -> bool {
 }
 
 fn serve_rpc_connections(
+    worker_index: usize,
     receiver: &Mutex<Receiver<TcpStream>>,
     raft: &Raft<AgentBrokerRaftTypeConfig>,
     runtime: &tokio::runtime::Handle,
@@ -400,6 +415,14 @@ fn serve_rpc_connections(
             return Ok(());
         };
         load.queued_connections.fetch_sub(1, Ordering::AcqRel);
+        match stream.try_clone() {
+            Ok(socket) => load.serving().insert(worker_index, socket),
+            Err(error) => {
+                eprintln!("agent-broker Raft RPC connection failed: {error}");
+                continue;
+            }
+        };
+        // Checked after the socket is listed: `stop` sets the flag before it closes listed sockets.
         if stop.load(Ordering::Acquire) {
             let _shutdown_result = stream.shutdown(std::net::Shutdown::Both);
             continue;
@@ -408,6 +431,7 @@ fn serve_rpc_connections(
         if let Err(error) = handle_connection(stream, raft, runtime, tls) {
             eprintln!("agent-broker Raft RPC connection failed: {error}");
         }
+        load.serving().remove(&worker_index);
         load.active_connections.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -844,8 +868,12 @@ mod tests {
             let _ = cancel.send(());
             returned.recv().map_err(io::Error::other)?;
             let mut socket = stream.sock;
-            let received = io::copy(&mut socket, &mut io::sink())?;
-            assert!(received < LARGE_SNAPSHOT_BYTES as u64);
+            match io::copy(&mut socket, &mut io::sink()) {
+                Ok(received) => assert!(received < LARGE_SNAPSHOT_BYTES as u64),
+                // Closing with an unread TLS session ticket resets the connection instead.
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                Err(error) => return Err(error),
+            }
             Ok(())
         });
 

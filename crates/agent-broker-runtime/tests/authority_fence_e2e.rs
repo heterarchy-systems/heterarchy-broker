@@ -104,8 +104,8 @@ fn authority_record_replay_release_and_aba_protection_over_real_tcp() -> Result<
     let conflict = client.authority_record(
         key.clone(),
         AuthorityRevision::new(42)?,
-        authority_id.clone(),
-        owner.clone(),
+        authority_id,
+        owner,
     );
     let Err(error) = conflict else {
         return Err("same-authority revision change must fail over TCP".into());
@@ -143,7 +143,7 @@ fn authority_record_replay_release_and_aba_protection_over_real_tcp() -> Result<
     let aba = client.authority_record(
         key.clone(),
         AuthorityRevision::new(42)?,
-        successor.clone(),
+        successor,
         AuthorityOwnerId::new("process-c")?,
     );
     let Err(error) = aba else {

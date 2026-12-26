@@ -228,15 +228,15 @@ impl BrokerStateMachine {
             }
         }
 
+        let affected_group_count = affected_group_ids.len();
         if reaped_count > 0 {
             self.state.revision = next_global_revision;
-            self.changed_groups
-                .extend(affected_group_ids.iter().cloned());
+            self.changed_groups.extend(affected_group_ids);
         }
         Ok(StaleMembersReapedResult {
             metadata: self.metadata(),
             reaped_count,
-            affected_group_count: affected_group_ids.len(),
+            affected_group_count,
         })
     }
 

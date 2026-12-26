@@ -258,7 +258,7 @@ pub(crate) fn serve_connections(
 /// # Errors
 ///
 /// Returns [`RuntimeError`] when the thread panicked or was still running at the deadline.
-pub fn join_until(thread: JoinHandle<()>, deadline: Instant) -> Result<(), RuntimeError> {
+pub fn join_until<T>(thread: JoinHandle<T>, deadline: Instant) -> Result<T, RuntimeError> {
     while !thread.is_finished() {
         if Instant::now() >= deadline {
             return Err(RuntimeError::io(

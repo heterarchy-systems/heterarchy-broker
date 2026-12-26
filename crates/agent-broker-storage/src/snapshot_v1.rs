@@ -209,7 +209,7 @@ fn snapshot_from_wire(wire: SnapshotWire) -> Result<BrokerCheckpoint, StorageErr
         }
         _ => return Err(StorageError::UnsupportedSchemaVersion(wire.schema_version)),
     };
-    let checkpoint = BrokerCheckpoint {
+    let mut checkpoint = BrokerCheckpoint {
         term: Term::new(wire.term).map_err(invalid_value("term"))?,
         revision: Revision::new(wire.revision),
         standalone_commit_position,
@@ -233,11 +233,11 @@ fn snapshot_from_wire(wire: SnapshotWire) -> Result<BrokerCheckpoint, StorageErr
             .into_iter()
             .map(authority_fence_from_wire)
             .collect::<Result<_, _>>()?,
-        command_session_owners,
+        command_session_owners: Vec::new(),
     };
-    let mut domain_checkpoint = checkpoint.clone();
-    domain_checkpoint.command_session_owners.clear();
-    BrokerStateMachine::from_checkpoint(domain_checkpoint)?;
+    // The domain state holds no command-session owners, so check it before they are added.
+    BrokerStateMachine::from_checkpoint(checkpoint.clone())?;
+    checkpoint.command_session_owners = command_session_owners;
     reject_duplicate_command_session_owners(&checkpoint.command_session_owners)?;
     validate_standalone_commit_position(&checkpoint)?;
     Ok(checkpoint)

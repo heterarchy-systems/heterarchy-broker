@@ -416,7 +416,7 @@ fn measure_storage() -> Result<StorageMetrics, Box<dyn Error>> {
     let last_index = SNAPSHOT_TASK_COUNT - 1;
     let last_task_id = TaskId::new(format!("snapshot-{last_index}"))?;
     let last_applied = machine.apply(BrokerCommand::PublishTask(PublishTaskCommand {
-        namespace_id: namespace_id.clone(),
+        namespace_id,
         task_id: last_task_id.clone(),
         objective: TaskObjective::new("snapshot")?,
         created_at_ms: TimestampMs::new(u64::from(last_index)),

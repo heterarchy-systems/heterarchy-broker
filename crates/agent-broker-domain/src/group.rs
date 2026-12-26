@@ -86,12 +86,7 @@ impl Capabilities {
         for value in values {
             normalized.insert(Capability::new(value)?);
         }
-        Ok(Self(
-            normalized
-                .into_iter()
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ))
+        Ok(Self(normalized.into_iter().collect()))
     }
 
     /// Borrow normalized capabilities in deterministic sorted order.
@@ -695,8 +690,8 @@ mod tests {
         let worker_b = ConsumerId::new("worker-b")?;
         let worker_c = ConsumerId::new("worker-c")?;
         for (member_id, timestamp) in [
-            (worker_a.clone(), 1_000),
-            (worker_b.clone(), 1_100),
+            (worker_a, 1_000),
+            (worker_b, 1_100),
             (worker_c.clone(), 5_000),
         ] {
             group.join(

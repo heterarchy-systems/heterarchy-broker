@@ -101,7 +101,7 @@ fn expect_rejected_write(mut args: impl Iterator<Item = String>) -> Result<(), B
     let started = Instant::now();
     match client.ensure_namespace(namespace) {
         Ok(_) => Err("isolated cluster member unexpectedly ACKed a mutation".into()),
-        Err(ClientError::Broker(error)) if error.code() == BrokerErrorCode::TransportError => {
+        Err(ClientError::Broker(error)) if is_uncommitted(error.code()) => {
             println!(
                 "{}",
                 json!({
@@ -110,7 +110,7 @@ fn expect_rejected_write(mut args: impl Iterator<Item = String>) -> Result<(), B
                     "term_before": before.term.get(),
                     "revision_before": before.revision.get(),
                     "elapsed_ms": started.elapsed().as_millis(),
-                    "failure": "broker_transport_error",
+                    "failure": error.code().as_str(),
                 })
             );
             Ok(())
@@ -206,6 +206,14 @@ fn assert_exact_convergence(mut args: impl Iterator<Item = String>) -> Result<()
     }
 }
 
+/// Whether a node answered that it could not commit the write.
+fn is_uncommitted(code: BrokerErrorCode) -> bool {
+    matches!(
+        code,
+        BrokerErrorCode::TransportError | BrokerErrorCode::CommitOutcomeUnknown
+    )
+}
+
 fn try_commit(
     namespace: &NamespaceId,
     addresses: &[SocketAddr],
@@ -225,7 +233,7 @@ fn try_commit(
                     revision: health.revision.get(),
                 }));
             }
-            Err(ClientError::Broker(error)) if error.code() == BrokerErrorCode::TransportError => {}
+            Err(ClientError::Broker(error)) if is_uncommitted(error.code()) => {}
             Err(ClientError::Transport(_)) => {}
             Err(error) => return Err(error.into()),
         }

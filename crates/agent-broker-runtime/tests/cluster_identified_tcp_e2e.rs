@@ -93,6 +93,10 @@ impl<C: ConsensusAdapter> ConsensusAdapter for BlockingConsensus<C> {
         }
         self.inner.propose(command)
     }
+
+    fn stop(&mut self) -> Result<(), BrokerError> {
+        self.inner.stop()
+    }
 }
 
 struct RunningTcpCluster {
@@ -876,7 +880,7 @@ fn durable_retry_policy_handles_response_loss_committed_error_and_rejection()
     let owner_a = SessionOwnerInstanceId::new("durable-retry-owner-a")?;
     let owner_b = SessionOwnerInstanceId::new("durable-retry-owner-b")?;
     let mut store = DurableClientSessionStore::open_or_create(&state_path, session_id.clone())?;
-    let pending = store.begin_owner_acquisition(owner_a.clone())?;
+    let pending = store.begin_owner_acquisition(owner_a)?;
     let owner_epoch = backend_client.acquire_command_session_owner(
         pending.session_id().clone(),
         pending.expected_owner_epoch(),

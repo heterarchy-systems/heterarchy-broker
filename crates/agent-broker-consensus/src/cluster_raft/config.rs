@@ -13,9 +13,12 @@ const DEFAULT_SNAPSHOT_LOG_INTERVAL: u64 = 256;
 const DEFAULT_REPLICATION_LAG_THRESHOLD: u64 = 5_000;
 const DEFAULT_MAX_IN_SNAPSHOT_LOG_TO_KEEP: u64 = 1_000;
 const DEFAULT_IDENTIFIED_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-const DEFAULT_ELECTION_TIMEOUT_MIN_MS: u64 = 1_000;
-const DEFAULT_ELECTION_TIMEOUT_MAX_MS: u64 = 2_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 100;
+// OpenRaft draws the election timeout once at start and checks it every 1.5 heartbeats, so two nodes
+// that wait the same number of ticks split every vote. Keep the ranges more than one tick apart.
+const LOWEST_ELECTION_TIMEOUT_MIN_MS: u64 = 1_500;
+const ELECTION_TIMEOUT_RANK_STEP_MS: u64 = 225;
+const ELECTION_TIMEOUT_SPREAD_MS: u64 = 50;
 const THREE_NODE_CLUSTER_SIZE: usize = 3;
 
 /// Durable configuration for one member of the initial three-node Agent Broker Raft cluster.
@@ -57,6 +60,10 @@ impl ClusterRaftConfig {
             .into_iter()
             .map(|(id, address)| (id, BasicNode::new(address)))
             .collect::<BTreeMap<_, _>>();
+        // The position in the sorted map, because node IDs can be any positive number.
+        let rank = nodes.range(..node_id).count() as u64;
+        let election_timeout_min_ms =
+            LOWEST_ELECTION_TIMEOUT_MIN_MS + ELECTION_TIMEOUT_RANK_STEP_MS * rank;
         let config = Self {
             node_id,
             state_path: state_path.into(),
@@ -68,8 +75,8 @@ impl ClusterRaftConfig {
             replication_lag_threshold: DEFAULT_REPLICATION_LAG_THRESHOLD,
             max_in_snapshot_log_to_keep: DEFAULT_MAX_IN_SNAPSHOT_LOG_TO_KEEP,
             identified_write_timeout: DEFAULT_IDENTIFIED_WRITE_TIMEOUT,
-            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+            election_timeout_min_ms,
+            election_timeout_max_ms: election_timeout_min_ms + ELECTION_TIMEOUT_SPREAD_MS,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
         };
         config.validate()?;
@@ -130,6 +137,7 @@ impl ClusterRaftConfig {
                 "cluster Raft node_id must be greater than zero",
             ));
         }
+        // Derive the election timeouts again if this check changes.
         if self.nodes.len() != THREE_NODE_CLUSTER_SIZE {
             return Err(invalid_topology(
                 "initial Agent Broker cluster topology must contain exactly three nodes",
@@ -155,4 +163,37 @@ impl ClusterRaftConfig {
 
 fn invalid_topology(message: &'static str) -> BrokerError {
     BrokerError::new(BrokerErrorCode::InvalidRequest, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    use std::net::SocketAddr;
+
+    use super::ClusterRaftConfig;
+    use crate::cluster_tls::ClusterRaftTlsConfig;
+
+    #[test]
+    fn election_timeout_ranges_stay_more_than_a_tick_apart() -> Result<(), Box<dyn Error>> {
+        let address = SocketAddr::from(([127, 0, 0, 1], 18_811));
+        // The first and last ID are equal modulo 3.
+        let node_ids = [2, 7, 101];
+        let nodes = BTreeMap::from(node_ids.map(|id| (id, address.to_string())));
+        let mut ranges = Vec::new();
+        for node_id in node_ids {
+            let tls = ClusterRaftTlsConfig::new("unused-tls")?;
+            let config =
+                ClusterRaftConfig::new(node_id, "unused.redb", address, nodes.clone(), tls, false)?;
+            assert!(config.election_timeout_min_ms < config.election_timeout_max_ms);
+            ranges.push((
+                config.election_timeout_min_ms,
+                config.election_timeout_max_ms,
+            ));
+        }
+        for pair in ranges.windows(2) {
+            assert!(pair[1].0 >= pair[0].1 + 175, "{ranges:?}");
+        }
+        Ok(())
+    }
 }

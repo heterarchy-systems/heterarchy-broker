@@ -32,7 +32,7 @@ struct TestServer {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
     handle: thread::JoinHandle<Result<(), RuntimeError>>,
-    state_owner_thread: thread::JoinHandle<()>,
+    state_owner_thread: thread::JoinHandle<Result<(), BrokerError>>,
 }
 
 struct BlockingConsensus {
@@ -81,7 +81,7 @@ impl TestServer {
         join_until(
             self.state_owner_thread,
             Instant::now() + Duration::from_secs(10),
-        )?;
+        )??;
         Ok(())
     }
 }

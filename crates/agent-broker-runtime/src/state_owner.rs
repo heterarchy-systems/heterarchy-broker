@@ -51,8 +51,8 @@ pub struct StateOwnerLoad {
 }
 
 impl StateOwnerHandle {
-    /// Spawn one dedicated state-owner thread around a dispatcher. The thread ends once every clone
-    /// of the returned handle is dropped.
+    /// Spawn one dedicated state-owner thread around a dispatcher. Once every clone of the returned
+    /// handle is dropped, the thread stops the consensus adapter and returns that result.
     ///
     /// # Errors
     ///
@@ -60,7 +60,7 @@ impl StateOwnerHandle {
     pub fn spawn<C>(
         mut dispatcher: BrokerRequestDispatcher<C>,
         max_inflight_requests: usize,
-    ) -> Result<(Self, JoinHandle<()>), RuntimeError>
+    ) -> Result<(Self, JoinHandle<Result<(), BrokerError>>), RuntimeError>
     where
         C: ConsensusAdapter + Send + 'static,
     {
@@ -101,6 +101,7 @@ impl StateOwnerHandle {
                     }
                     owner_load.active_jobs.store(0, Ordering::Release);
                 }
+                dispatcher.application_service_mut().stop()
             })
             .map_err(|error| RuntimeError::io("Broker state-owner thread spawn failed", error))?;
         let handle = Self {
@@ -223,12 +224,10 @@ fn respond<C: ConsensusAdapter>(
                 request.expected_revision(),
                 request.owner_instance_id().clone(),
             ),
-        BrokerWireRequest::V3(BrokerRequestV3::Mutation(request)) => dispatcher
-            .dispatch_identified(
-                request.identity().clone(),
-                request.request().clone(),
-                observed_at_ms,
-            ),
+        BrokerWireRequest::V3(BrokerRequestV3::Mutation(request)) => {
+            let (identity, request) = request.into_parts();
+            dispatcher.dispatch_identified(identity, request, observed_at_ms)
+        }
     };
     match result {
         Ok(result) => BrokerResponse::success(request_id, result),

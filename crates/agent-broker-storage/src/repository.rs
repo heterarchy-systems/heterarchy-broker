@@ -206,7 +206,7 @@ impl JournaledBrokerStateRepository {
     }
 
     fn replay_journal(&self, checkpoint: &mut BrokerCheckpoint) -> Result<u64, RepositoryError> {
-        let mut journal = OpenOptions::new()
+        let journal = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&self.journal_path)
@@ -215,10 +215,7 @@ impl JournaledBrokerStateRepository {
             .metadata()
             .map_err(|error| RepositoryError::io("journal metadata read failed", error))?
             .len();
-        let reader_file = journal
-            .try_clone()
-            .map_err(|error| RepositoryError::io("journal replay handle clone failed", error))?;
-        let mut reader = BufReader::new(reader_file);
+        let mut reader = BufReader::new(&journal);
         let mut offset = 0_u64;
         let mut applied_records = 0_u64;
         let mut line = Vec::new();
@@ -236,7 +233,7 @@ impl JournaledBrokerStateRepository {
             let is_final = next_offset == size;
             if !line.ends_with(b"\n") {
                 if is_final {
-                    truncate_torn_tail(&mut journal, offset)?;
+                    truncate_torn_tail(&journal, offset)?;
                     return Ok(applied_records);
                 }
                 return Err(
@@ -245,7 +242,7 @@ impl JournaledBrokerStateRepository {
             }
             if serde_json::from_slice::<serde_json::Value>(&line).is_err() {
                 if is_final {
-                    truncate_torn_tail(&mut journal, offset)?;
+                    truncate_torn_tail(&journal, offset)?;
                     return Ok(applied_records);
                 }
                 return Err(invalid_format("journal contains invalid JSON before its tail").into());
@@ -399,7 +396,7 @@ fn default_journal_path(snapshot_path: &Path) -> PathBuf {
     snapshot_path.with_extension(extension)
 }
 
-fn truncate_torn_tail(journal: &mut File, offset: u64) -> Result<(), RepositoryError> {
+fn truncate_torn_tail(journal: &File, offset: u64) -> Result<(), RepositoryError> {
     journal
         .set_len(offset)
         .map_err(|error| RepositoryError::io("torn journal tail truncation failed", error))?;

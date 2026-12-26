@@ -141,19 +141,16 @@ fn decode_lifecycle(
             state.version
         )));
     }
-    let stored_session_id =
-        CommandSessionId::new(state.session_id.clone()).map_err(invalid_state)?;
+    let stored_session_id = CommandSessionId::new(state.session_id).map_err(invalid_state)?;
     if &stored_session_id != expected_session_id {
         return Err(ClientSessionStoreError::InvalidState(format!(
-            "session id mismatch: expected {expected_session_id}, found {}",
-            state.session_id
+            "session id mismatch: expected {expected_session_id}, found {stored_session_id}"
         )));
     }
     let next_sequence = CommandSequence::new(state.next_sequence).map_err(invalid_state)?;
-    let owner = state.owner.as_ref().map(decode_owner).transpose()?;
+    let owner = state.owner.map(decode_owner).transpose()?;
     let pending = state
         .pending_owner_acquisition
-        .as_ref()
         .map(|pending| decode_pending(expected_session_id, pending))
         .transpose()?;
     let in_flight = state
@@ -203,23 +200,23 @@ fn decode_lifecycle(
     }
 }
 
-fn decode_owner(owner: &PersistedOwner) -> Result<DurableSessionOwner, ClientSessionStoreError> {
+fn decode_owner(owner: PersistedOwner) -> Result<DurableSessionOwner, ClientSessionStoreError> {
     Ok(DurableSessionOwner {
         owner_epoch: SessionOwnerEpoch::new(owner.owner_epoch).map_err(invalid_state)?,
-        owner_instance_id: SessionOwnerInstanceId::new(owner.owner_instance_id.clone())
+        owner_instance_id: SessionOwnerInstanceId::new(owner.owner_instance_id)
             .map_err(invalid_state)?,
     })
 }
 
 fn decode_pending(
     session_id: &CommandSessionId,
-    pending: &PersistedPendingOwnerAcquisition,
+    pending: PersistedPendingOwnerAcquisition,
 ) -> Result<PendingOwnerAcquisition, ClientSessionStoreError> {
     Ok(PendingOwnerAcquisition {
         session_id: session_id.clone(),
         expected_owner_epoch: SessionOwnerEpoch::new(pending.expected_owner_epoch)
             .map_err(invalid_state)?,
-        owner_instance_id: SessionOwnerInstanceId::new(pending.owner_instance_id.clone())
+        owner_instance_id: SessionOwnerInstanceId::new(pending.owner_instance_id)
             .map_err(invalid_state)?,
     })
 }

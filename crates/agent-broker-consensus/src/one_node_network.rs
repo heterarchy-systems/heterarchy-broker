@@ -47,7 +47,7 @@ impl RaftNetworkFactory<AgentBrokerRaftTypeConfig> for OneNodeRaftNetworkFactory
     ) -> Self::Network {
         OneNodeRaftNetwork {
             target,
-            remote_attempts: self.remote_attempts.clone(),
+            remote_attempts: Arc::clone(&self.remote_attempts),
         }
     }
 }

@@ -19,7 +19,8 @@ use agent_broker_protocol::{
     JoinConsumerGroupRequest, PublishTaskRequest, RequestId, SuccessPayload,
 };
 use agent_broker_runtime::{
-    MaintenanceOutcome, MaintenancePolicy, MaintenanceResult, StateOwnerHandle, spawn_maintenance,
+    MaintenanceOutcome, MaintenancePolicy, MaintenanceResult, StateOwnerHandle, join_until,
+    spawn_maintenance,
 };
 use agent_broker_storage::{JournalCompactionPolicy, JournaledBrokerStateRepository};
 use tempfile::{TempDir, tempdir};
@@ -60,6 +61,13 @@ impl ConsensusAdapter for NonLeaderConsensus {
         Err(BrokerError::new(
             BrokerErrorCode::InternalError,
             "non-leader maintenance attempted a proposal",
+        ))
+    }
+
+    fn stop(&mut self) -> Result<(), BrokerError> {
+        Err(BrokerError::new(
+            BrokerErrorCode::InternalError,
+            "non-leader consensus failed to stop",
         ))
     }
 }
@@ -310,6 +318,26 @@ fn non_leader_maintenance_tick_skips_without_submitting_mutations() -> Result<()
 
     assert_eq!(result, MaintenanceOutcome::SkippedNotLeader);
     assert_eq!(proposal_count.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn a_failed_consensus_stop_is_the_state_owner_join_result() -> Result<(), Box<dyn Error>> {
+    let service = BrokerApplicationService::new(
+        NonLeaderConsensus {
+            proposal_count: Arc::new(AtomicUsize::new(0)),
+        },
+        BrokerCapacityPolicy::default(),
+    );
+    let (owner, thread) = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 1)?;
+
+    drop(owner);
+    let stopped = join_until(thread, Instant::now() + Duration::from_secs(10))?;
+
+    assert_eq!(
+        stopped.err().map(|error| error.code()),
+        Some(BrokerErrorCode::InternalError)
+    );
     Ok(())
 }
 

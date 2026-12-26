@@ -34,15 +34,11 @@ const OPAQUE_SNAPSHOT_CUT_AFTER_CLIENT_BYTES: usize = 8 * 1024;
 const PROXY_IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Mirrors the transport's private `TLS_HANDSHAKE_TIMEOUT`.
 const RAFT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-const IDENTIFIED_TIMEOUT_TEST_DEADLINE: Duration = Duration::from_millis(100);
+/// Has to cover the baseline write through the proxy's relays as well as the suppressed write.
+const IDENTIFIED_TIMEOUT_TEST_DEADLINE: Duration = Duration::from_millis(500);
 const IDENTIFIED_TIMEOUT_TEST_ELECTION_MIN_MS: u64 = 3_000;
 const IDENTIFIED_TIMEOUT_TEST_ELECTION_MAX_MS: u64 = 4_000;
 const IDENTIFIED_TIMEOUT_TEST_HEARTBEAT_MS: u64 = 1_000;
-const FAILOVER_NODE_TWO_ELECTION_MIN_MS: u64 = 2_000;
-const FAILOVER_NODE_TWO_ELECTION_MAX_MS: u64 = 3_000;
-const FAILOVER_NODE_THREE_ELECTION_MIN_MS: u64 = 4_000;
-const FAILOVER_NODE_THREE_ELECTION_MAX_MS: u64 = 5_000;
-const FAILOVER_TEST_HEARTBEAT_MS: u64 = 100;
 const TEST_RAFT_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta_v1");
 
 #[test]
@@ -475,7 +471,7 @@ fn three_node_cluster_re_elects_after_leader_shutdown_and_rejoins() -> Result<()
         mut node_one,
         mut node_two,
         mut node_three,
-    } = open_three_node_cluster_for_failover(directory.path())?;
+    } = open_three_node_cluster(directory.path())?;
 
     node_one.propose(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
         namespace_id: NamespaceId::new("before-leader-shutdown")?,
@@ -599,7 +595,7 @@ fn three_node_session_owner_epoch_fences_stale_owner_after_leader_change()
         mut node_one,
         mut node_two,
         mut node_three,
-    } = open_three_node_cluster_for_failover(directory.path())?;
+    } = open_three_node_cluster(directory.path())?;
 
     let session_id = CommandSessionId::new("three-node-owner-session")?;
     let epoch_one = SessionOwnerEpoch::INITIAL;
@@ -900,10 +896,17 @@ fn identified_write_quorum_ack_loss_reports_commit_outcome_unknown() -> Result<(
     ) = open_three_node_cluster_with_append_response_suppression_proxies(directory.path())?;
 
     let baseline_namespace_id = NamespaceId::new("late-commit-baseline")?;
-    let revision_before = namespace_revision(
-        node_one.propose(ensure_namespace_command(&baseline_namespace_id))?,
-        "baseline namespace proposal",
-    )?;
+    // The proxy can misread a stalled message as complete and hold the RPC for PROXY_IO_TIMEOUT.
+    let baseline_deadline = Instant::now() + CLUSTER_WAIT;
+    let baseline = loop {
+        match node_one.propose(ensure_namespace_command(&baseline_namespace_id)) {
+            Err(error)
+                if error.code() == BrokerErrorCode::CommitOutcomeUnknown
+                    && Instant::now() < baseline_deadline => {}
+            outcome => break outcome?,
+        }
+    };
+    let revision_before = namespace_revision(baseline, "baseline namespace proposal")?;
     wait_for_three_node_revision(
         &mut node_one,
         &mut node_two,
@@ -1032,7 +1035,7 @@ fn three_node_cluster_raft_connection_queue_saturates_with_bounded_rejection()
     let directory = tempdir()?;
     let (reservations, addresses) = reserve_three_ports()?;
     let [node_one_config, node_two_config, node_three_config] =
-        three_node_configs(directory.path(), None, addresses, addresses, None, false)?;
+        three_node_configs(directory.path(), None, addresses, addresses, None)?;
     let [node_one_port, node_two_port, node_three_port]: [TcpListener; 3] = reservations
         .try_into()
         .map_err(|_| "expected exactly three port reservations")?;
@@ -1173,19 +1176,6 @@ fn open_three_node_cluster(root: &Path) -> Result<RunningCluster, Box<dyn Error>
     open_three_node_cluster_with_policy(root, None)
 }
 
-fn open_three_node_cluster_for_failover(root: &Path) -> Result<RunningCluster, Box<dyn Error>> {
-    let (reservations, addresses) = reserve_three_ports()?;
-    open_three_node_cluster_with_topology(
-        root,
-        None,
-        reservations,
-        addresses,
-        addresses,
-        None,
-        true,
-    )
-}
-
 fn open_three_node_cluster_with_snapshot_policy(
     root: &Path,
     snapshot_log_interval: u64,
@@ -1214,7 +1204,6 @@ fn open_three_node_cluster_with_policy(
         addresses,
         addresses,
         None,
-        false,
     )
 }
 
@@ -1237,7 +1226,6 @@ fn open_three_node_cluster_with_snapshot_proxy(
         addresses,
         [addresses[0], addresses[1], proxy.local_addr()],
         None,
-        false,
     )?;
     Ok((cluster, proxy))
 }
@@ -1260,7 +1248,6 @@ fn open_three_node_cluster_with_append_response_suppression_proxies(
             proxy_three.local_addr(),
         ],
         Some(IDENTIFIED_TIMEOUT_TEST_DEADLINE),
-        false,
     )?;
     Ok((cluster, [proxy_one, proxy_two, proxy_three]))
 }
@@ -1271,7 +1258,6 @@ fn three_node_configs(
     addresses: [SocketAddr; 3],
     advertised_addresses: [SocketAddr; 3],
     identified_write_timeout: Option<Duration>,
-    stagger_survivor_elections: bool,
 ) -> Result<[ClusterRaftConfig; 3], Box<dyn Error>> {
     let tls_directory = root.join("raft-tls");
     tls_fixture::write_cluster_tls_fixture(&tls_directory, &[1, 2, 3])?;
@@ -1306,22 +1292,9 @@ fn three_node_configs(
         }
         configs.push(config);
     }
-    let [node_one_config, mut node_two_config, mut node_three_config] = configs
+    configs
         .try_into()
-        .map_err(|_| "expected exactly three cluster configs")?;
-    if stagger_survivor_elections {
-        node_two_config = node_two_config.with_raft_timing_ms(
-            FAILOVER_NODE_TWO_ELECTION_MIN_MS,
-            FAILOVER_NODE_TWO_ELECTION_MAX_MS,
-            FAILOVER_TEST_HEARTBEAT_MS,
-        );
-        node_three_config = node_three_config.with_raft_timing_ms(
-            FAILOVER_NODE_THREE_ELECTION_MIN_MS,
-            FAILOVER_NODE_THREE_ELECTION_MAX_MS,
-            FAILOVER_TEST_HEARTBEAT_MS,
-        );
-    }
-    Ok([node_one_config, node_two_config, node_three_config])
+        .map_err(|_| "expected exactly three cluster configs".into())
 }
 
 fn open_three_node_cluster_with_topology(
@@ -1331,7 +1304,6 @@ fn open_three_node_cluster_with_topology(
     addresses: [SocketAddr; 3],
     advertised_addresses: [SocketAddr; 3],
     identified_write_timeout: Option<Duration>,
-    stagger_survivor_elections: bool,
 ) -> Result<RunningCluster, Box<dyn Error>> {
     let [node_one_config, node_two_config, node_three_config] = three_node_configs(
         root,
@@ -1339,7 +1311,6 @@ fn open_three_node_cluster_with_topology(
         addresses,
         advertised_addresses,
         identified_write_timeout,
-        stagger_survivor_elections,
     )?;
     let mut reservations = reservations.into_iter();
     let node_one_port = reservations
@@ -1364,7 +1335,7 @@ fn open_three_node_cluster_with_topology(
     wait_for_cluster(&mut node_three, &expected_voters, 1)?;
     Ok(RunningCluster {
         bootstrap_config: node_one_config,
-        node_two_config: node_two_config.clone(),
+        node_two_config,
         node_three_config,
         node_one,
         node_two,
@@ -1412,6 +1383,8 @@ fn saturate_raft_rpc(
     let deadline = Instant::now() + CLUSTER_WAIT;
     let mut held = Vec::new();
     let mut rejected = false;
+    let mut previous_matched = false;
+    let mut previous_overfull = false;
     loop {
         let opened_at = Instant::now();
         // Invalid plaintext would fail the mandatory TLS handshake at once, so send nothing.
@@ -1428,15 +1401,24 @@ fn saturate_raft_rpc(
             open
         });
         let progress = node.progress()?;
-        if rejected
+        // The count passes the limit for a moment while the listener offers a connection to the full
+        // queue, or a worker has taken one and not counted it yet.
+        let overfull = progress.raft_rpc_queued_connections > queued;
+        if progress.raft_rpc_active_connections > active || (overfull && previous_overfull) {
+            return Err(format!("Raft RPC load exceeded its bounds: {progress:?}").into());
+        }
+        previous_overfull = overfull;
+        let matched = rejected
             && progress.raft_rpc_active_connections == active
-            && progress.raft_rpc_queued_connections == queued
-        {
+            && progress.raft_rpc_queued_connections == queued;
+        // One match can be a transient state on the way to another limit.
+        if matched && previous_matched {
             return Ok(held
                 .into_iter()
                 .map(|(_opened_at, stream)| stream)
                 .collect());
         }
+        previous_matched = matched;
         if Instant::now() >= deadline {
             return Err(format!(
                 "Raft RPC queue did not saturate at bounded limits: rejected={rejected} {progress:?}"
@@ -1742,49 +1724,44 @@ fn wait_for_common_running_leader(
     nodes: &mut BTreeMap<u64, ClusterRaftConsensusAdapter>,
 ) -> Result<u64, Box<dyn Error>> {
     let deadline = Instant::now() + CLUSTER_WAIT;
-    let running_ids = nodes.keys().copied().collect::<BTreeSet<_>>();
     let mut stable_leader = None;
     let mut stable_observations = 0_u8;
     loop {
-        let mut common_leader = None;
-        let mut converged = true;
-        for node in nodes.values_mut() {
-            let progress = node.progress()?;
-            let Some(leader) = progress.current_leader else {
-                converged = false;
-                break;
-            };
-            if !running_ids.contains(&leader) {
-                converged = false;
-                break;
-            }
-            match common_leader {
-                None => common_leader = Some(leader),
-                Some(expected) if expected == leader => {}
-                Some(_) => {
-                    converged = false;
-                    break;
-                }
-            }
-        }
-        if converged && common_leader.is_some() {
-            if stable_leader == common_leader {
-                stable_observations = stable_observations.saturating_add(1);
-            } else {
-                stable_leader = common_leader;
-                stable_observations = 1;
-            }
-            if stable_observations >= 3 {
-                return common_leader.ok_or_else(|| "common leader disappeared".into());
-            }
-        } else {
-            stable_leader = None;
+        let progress = nodes
+            .values_mut()
+            .map(ClusterRaftConsensusAdapter::progress)
+            .collect::<Result<Vec<_>, _>>()?;
+        let common_leader = progress
+            .first()
+            .and_then(|first| first.current_leader)
+            .filter(|leader| {
+                nodes.contains_key(leader)
+                    && progress
+                        .iter()
+                        .all(|node| node.current_leader == Some(*leader))
+            });
+        if common_leader != stable_leader {
+            stable_leader = common_leader;
             stable_observations = 0;
         }
+        if let Some(leader) = common_leader {
+            stable_observations += 1;
+            if stable_observations >= 3 {
+                return Ok(leader);
+            }
+        }
         if Instant::now() >= deadline {
-            return Err(
-                format!("running cluster leader did not stabilize: nodes={running_ids:?}").into(),
-            );
+            let states = progress
+                .iter()
+                .map(|node| {
+                    format!(
+                        "node {}: raft_term={} current_leader={:?} last_log_index={:?}",
+                        node.node_id, node.raft_term, node.current_leader, node.last_log_index
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("running cluster leader did not stabilize: {states}").into());
         }
         thread::sleep(POLL_INTERVAL);
     }

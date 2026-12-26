@@ -52,8 +52,9 @@ pub trait ConsensusAdapter {
     /// # Errors
     ///
     /// Returns [`BrokerError`] when validation, persistence, consensus, or fencing rejects the
-    /// proposal. An adapter must not acknowledge a mutation before its own authority contract is
-    /// satisfied.
+    /// proposal, or `COMMIT_OUTCOME_UNKNOWN` when a submitted proposal is unresolved at the
+    /// adapter's deadline. An adapter must not acknowledge a mutation before its own authority
+    /// contract is satisfied.
     fn propose(&mut self, command: BrokerCommand) -> Result<BrokerMutationResult, BrokerError>;
 
     /// Propose a mutation with a stable session/sequence identity that permits safe replay after an
@@ -82,8 +83,8 @@ pub trait ConsensusAdapter {
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] if unsupported, stale expected epoch, session capacity exhausted, or
-    /// consensus/persistence fails.
+    /// Returns [`BrokerError`] if unsupported, stale expected epoch, session capacity exhausted,
+    /// consensus/persistence fails, or `COMMIT_OUTCOME_UNKNOWN` as for [`Self::propose`].
     fn acquire_command_session_owner(
         &mut self,
         _session_id: CommandSessionId,
@@ -113,5 +114,15 @@ pub trait ConsensusAdapter {
             BrokerErrorCode::InvalidRequest,
             "command-session owner status is not supported by this adapter",
         ))
+    }
+
+    /// Stop and join whatever this adapter runs in the background. Called once, after the last
+    /// other call. Adapters that own no thread or task need not override it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrokerError`] when the background work failed to stop cleanly.
+    fn stop(&mut self) -> Result<(), BrokerError> {
+        Ok(())
     }
 }

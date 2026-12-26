@@ -34,7 +34,8 @@ const DEFAULT_READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 pub struct ClusterRaftConsensusAdapter {
     node_id: AgentBrokerRaftNodeId,
     requests: SyncSender<ControllerRequest>,
-    controller: JoinHandle<()>,
+    /// `None` once the controller has been told to stop and joined.
+    controller: Option<JoinHandle<()>>,
     observation: Arc<RaftBrokerObservation>,
     fail_stopped: Arc<AtomicBool>,
 }
@@ -82,7 +83,7 @@ impl ClusterRaftConsensusAdapter {
             Ok(Ok(_progress)) => Ok(Self {
                 node_id,
                 requests,
-                controller,
+                controller: Some(controller),
                 observation,
                 fail_stopped,
             }),
@@ -126,23 +127,8 @@ impl ClusterRaftConsensusAdapter {
     /// # Errors
     ///
     /// Returns [`BrokerError`] when shutdown or controller joining fails.
-    pub fn shutdown(self) -> Result<(), BrokerError> {
-        // Observers keep the queue open, so even a fail-stopped controller must be told to stop or
-        // the join below would never return.
-        let stopped = self.request(|reply| ControllerRequest::Shutdown { reply });
-        let shutdown_result = if self.fail_stopped.load(Ordering::Acquire) {
-            Ok(())
-        } else {
-            stopped.and_then(std::convert::identity)
-        };
-        drop(self.requests);
-        let join_result = self.controller.join().map_err(|_| {
-            BrokerError::new(
-                BrokerErrorCode::InternalError,
-                "cluster Raft controller thread panicked",
-            )
-        });
-        shutdown_result.and(join_result)
+    pub fn shutdown(mut self) -> Result<(), BrokerError> {
+        self.stop()
     }
 
     fn ensure_available(&self) -> Result<(), BrokerError> {
@@ -192,6 +178,16 @@ impl ClusterRaftConsensusAdapter {
             self.fail_stopped.store(true, Ordering::Release);
         }
         reply
+    }
+}
+
+/// Safety net for an owner that failed before it could call `stop`: the engine must be done with the
+/// durable store before the state lock is released.
+impl Drop for ClusterRaftConsensusAdapter {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            eprintln!("cluster Raft controller stop failed: {error}");
+        }
     }
 }
 
@@ -260,6 +256,27 @@ impl ConsensusAdapter for ClusterRaftConsensusAdapter {
             reply,
         })
     }
+
+    fn stop(&mut self) -> Result<(), BrokerError> {
+        let Some(controller) = self.controller.take() else {
+            return Ok(());
+        };
+        // Observers keep the queue open, so even a fail-stopped controller must be told to stop or
+        // the join below would never return.
+        let stopped = self.request(|reply| ControllerRequest::Shutdown { reply });
+        let shutdown_result = if self.fail_stopped.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            stopped.and_then(std::convert::identity)
+        };
+        let join_result = controller.join().map_err(|_| {
+            BrokerError::new(
+                BrokerErrorCode::InternalError,
+                "cluster Raft controller thread panicked",
+            )
+        });
+        shutdown_result.and(join_result)
+    }
 }
 
 fn reject_manual_term_advance(command: &BrokerCommand) -> Result<(), BrokerError> {
@@ -296,9 +313,8 @@ fn ensure_parent_directory(path: &Path) -> Result<(), BrokerError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
 
     use agent_broker_domain::BrokerState;
 
@@ -308,24 +324,43 @@ mod tests {
         ClusterRaftReadinessStatus, RaftBrokerObservation,
     };
 
-    #[test]
-    fn fail_stopped_shutdown_joins_the_controller_while_an_observer_is_alive() {
+    /// An adapter whose controller only serves `Shutdown`, and a flag set as that thread ends.
+    fn stoppable_adapter(fail_stopped: bool) -> (ClusterRaftConsensusAdapter, Arc<AtomicBool>) {
         let (requests, receiver) = mpsc::sync_channel(CONTROL_QUEUE_CAPACITY);
+        let ended = Arc::new(AtomicBool::new(false));
+        let controller_ended = Arc::clone(&ended);
         let controller = std::thread::spawn(move || {
             while let Ok(request) = receiver.recv() {
                 if let ControllerRequest::Shutdown { reply } = request {
                     let _ = reply.send(Ok(()));
-                    return;
+                    break;
                 }
             }
+            controller_ended.store(true, Ordering::Release);
         });
         let adapter = ClusterRaftConsensusAdapter {
             node_id: 1,
             requests,
-            controller,
+            controller: Some(controller),
             observation: Arc::new(RaftBrokerObservation::new(&BrokerState::default(), None)),
-            fail_stopped: Arc::new(AtomicBool::new(true)),
+            fail_stopped: Arc::new(AtomicBool::new(fail_stopped)),
         };
+        (adapter, ended)
+    }
+
+    #[test]
+    fn dropping_the_adapter_joins_the_controller_while_an_observer_is_alive() {
+        let (adapter, ended) = stoppable_adapter(false);
+        let _observer = adapter.observer();
+
+        drop(adapter);
+
+        assert!(ended.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fail_stopped_shutdown_joins_the_controller_while_an_observer_is_alive() {
+        let (adapter, _ended) = stoppable_adapter(true);
         let observer = adapter.observer();
 
         assert!(adapter.shutdown().is_ok());

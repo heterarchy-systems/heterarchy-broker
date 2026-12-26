@@ -75,8 +75,9 @@ pub struct CompleteTaskInput {
 
 /// Typed application use-case boundary above consensus and the deterministic state machine.
 ///
-/// Client mutations take an optional [`CommandIdentity`]. With an identity, a post-submit deadline
-/// may return `COMMIT_OUTCOME_UNKNOWN`; retry only with the same identity and command content.
+/// Any mutation, including owner acquisition, may return `COMMIT_OUTCOME_UNKNOWN` at a post-submit
+/// deadline and still commit later. A mutation carrying a [`CommandIdentity`] is safe to retry with
+/// the same identity and command content.
 pub struct BrokerApplicationService<C> {
     consensus: C,
     capacity: BrokerCapacityPolicy,
@@ -121,6 +122,15 @@ where
     /// Returns [`BrokerError`] when consensus cannot determine current maintenance authority.
     pub fn maintenance_authority(&mut self) -> Result<bool, BrokerError> {
         self.consensus.maintenance_authority()
+    }
+
+    /// Stop the consensus adapter once no further use case will run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrokerError`] when the adapter failed to stop cleanly.
+    pub fn stop(&mut self) -> Result<(), BrokerError> {
+        self.consensus.stop()
     }
 
     /// Acquire command-session ownership through the authoritative consensus path.
