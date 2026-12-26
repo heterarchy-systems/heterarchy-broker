@@ -33,54 +33,18 @@ const OPAQUE_PROXY_BURST_GAP: Duration = Duration::from_millis(20);
 const OPAQUE_SNAPSHOT_CUT_AFTER_CLIENT_BYTES: usize = 8 * 1024;
 const PROXY_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const IDENTIFIED_TIMEOUT_TEST_DEADLINE: Duration = Duration::from_millis(100);
-const IDENTIFIED_TIMEOUT_TEST_ELECTION_MIN: Duration = Duration::from_secs(3);
-const IDENTIFIED_TIMEOUT_TEST_ELECTION_MAX: Duration = Duration::from_secs(4);
-const IDENTIFIED_TIMEOUT_TEST_HEARTBEAT: Duration = Duration::from_secs(1);
-const FAILOVER_NODE_TWO_ELECTION_MIN: Duration = Duration::from_secs(2);
-const FAILOVER_NODE_TWO_ELECTION_MAX: Duration = Duration::from_secs(3);
-const FAILOVER_NODE_THREE_ELECTION_MIN: Duration = Duration::from_secs(4);
-const FAILOVER_NODE_THREE_ELECTION_MAX: Duration = Duration::from_secs(5);
-const FAILOVER_TEST_HEARTBEAT: Duration = Duration::from_millis(100);
+const IDENTIFIED_TIMEOUT_TEST_ELECTION_MIN_MS: u64 = 3_000;
+const IDENTIFIED_TIMEOUT_TEST_ELECTION_MAX_MS: u64 = 4_000;
+const IDENTIFIED_TIMEOUT_TEST_HEARTBEAT_MS: u64 = 1_000;
+const FAILOVER_NODE_TWO_ELECTION_MIN_MS: u64 = 2_000;
+const FAILOVER_NODE_TWO_ELECTION_MAX_MS: u64 = 3_000;
+const FAILOVER_NODE_THREE_ELECTION_MIN_MS: u64 = 4_000;
+const FAILOVER_NODE_THREE_ELECTION_MAX_MS: u64 = 5_000;
+const FAILOVER_TEST_HEARTBEAT_MS: u64 = 100;
 const TEST_RAFT_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta_v1");
 
-fn validation_tls() -> Result<ClusterRaftTlsConfig, Box<dyn Error>> {
-    Ok(ClusterRaftTlsConfig::new("unused-cluster-tls")?)
-}
-
 #[test]
-fn snapshot_catch_up_policy_rejects_invalid_threshold_relationships() -> Result<(), Box<dyn Error>>
-{
-    let nodes = BTreeMap::from([
-        (1, "127.0.0.1:18001".to_owned()),
-        (2, "127.0.0.1:18002".to_owned()),
-        (3, "127.0.0.1:18003".to_owned()),
-    ]);
-    let base = ClusterRaftConfig::new(
-        1,
-        "unused-snapshot-policy-validation.redb",
-        "127.0.0.1:18001".parse()?,
-        nodes,
-        validation_tls()?,
-        true,
-    )?;
-
-    assert!(
-        base.clone()
-            .with_snapshot_catch_up_policy(0, 16, 2)
-            .is_err()
-    );
-    assert!(base.clone().with_snapshot_catch_up_policy(8, 8, 2).is_err());
-    assert!(base.clone().with_snapshot_catch_up_policy(8, 7, 2).is_err());
-    assert!(
-        base.clone()
-            .with_rpc_connect_timeout(Duration::ZERO)
-            .is_err()
-    );
-    assert!(
-        base.with_rpc_connect_timeout(Duration::from_secs(31))
-            .is_err()
-    );
-
+fn cluster_config_rejects_unresolved_hostname_peers() -> Result<(), Box<dyn Error>> {
     let hostname_nodes = BTreeMap::from([
         (1, "raft-node-1:18001".to_owned()),
         (2, "127.0.0.1:18002".to_owned()),
@@ -91,7 +55,7 @@ fn snapshot_catch_up_policy_rejects_invalid_threshold_relationships() -> Result<
         "unused-hostname-validation.redb",
         "127.0.0.1:18001".parse()?,
         hostname_nodes,
-        validation_tls()?,
+        ClusterRaftTlsConfig::new("unused-cluster-tls")?,
         true,
     ) else {
         return Err("cluster config unexpectedly accepted a DNS hostname peer".into());
@@ -1361,16 +1325,16 @@ fn open_three_node_cluster_with_topology(
             id == 1,
         )?;
         if let Some((interval, threshold, keep)) = snapshot_policy {
-            config = config.with_snapshot_catch_up_policy(interval, threshold, keep)?;
+            config = config.with_snapshot_catch_up_policy(interval, threshold, keep);
         }
         if let Some(timeout) = identified_write_timeout {
             config = config
-                .with_identified_write_timeout(timeout)?
-                .with_raft_timing(
-                    IDENTIFIED_TIMEOUT_TEST_ELECTION_MIN,
-                    IDENTIFIED_TIMEOUT_TEST_ELECTION_MAX,
-                    IDENTIFIED_TIMEOUT_TEST_HEARTBEAT,
-                )?;
+                .with_identified_write_timeout(timeout)
+                .with_raft_timing_ms(
+                    IDENTIFIED_TIMEOUT_TEST_ELECTION_MIN_MS,
+                    IDENTIFIED_TIMEOUT_TEST_ELECTION_MAX_MS,
+                    IDENTIFIED_TIMEOUT_TEST_HEARTBEAT_MS,
+                );
         }
         configs.push(config);
     }
@@ -1378,8 +1342,16 @@ fn open_three_node_cluster_with_topology(
         .try_into()
         .map_err(|_| "expected exactly three cluster configs")?;
     if stagger_survivor_elections {
-        (node_two_config, node_three_config) =
-            with_staggered_survivor_election_timing(node_two_config, node_three_config)?;
+        node_two_config = node_two_config.with_raft_timing_ms(
+            FAILOVER_NODE_TWO_ELECTION_MIN_MS,
+            FAILOVER_NODE_TWO_ELECTION_MAX_MS,
+            FAILOVER_TEST_HEARTBEAT_MS,
+        );
+        node_three_config = node_three_config.with_raft_timing_ms(
+            FAILOVER_NODE_THREE_ELECTION_MIN_MS,
+            FAILOVER_NODE_THREE_ELECTION_MAX_MS,
+            FAILOVER_TEST_HEARTBEAT_MS,
+        );
     }
     let mut reservations = reservations.into_iter();
     let node_one_port = reservations
@@ -1410,23 +1382,6 @@ fn open_three_node_cluster_with_topology(
         node_two,
         node_three,
     })
-}
-
-fn with_staggered_survivor_election_timing(
-    node_two_config: ClusterRaftConfig,
-    node_three_config: ClusterRaftConfig,
-) -> Result<(ClusterRaftConfig, ClusterRaftConfig), Box<dyn Error>> {
-    let node_two_config = node_two_config.with_raft_timing(
-        FAILOVER_NODE_TWO_ELECTION_MIN,
-        FAILOVER_NODE_TWO_ELECTION_MAX,
-        FAILOVER_TEST_HEARTBEAT,
-    )?;
-    let node_three_config = node_three_config.with_raft_timing(
-        FAILOVER_NODE_THREE_ELECTION_MIN,
-        FAILOVER_NODE_THREE_ELECTION_MAX,
-        FAILOVER_TEST_HEARTBEAT,
-    )?;
-    Ok((node_two_config, node_three_config))
 }
 
 fn wait_for_snapshot_purge_past(

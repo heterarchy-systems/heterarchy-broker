@@ -1,4 +1,5 @@
 use std::io;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -7,10 +8,9 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 const RAFT_LOG_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_log_v1");
 const RAFT_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta_v1");
 
-/// Crash-safe byte persistence shared by the one-node `OpenRaft` log and snapshot adapters.
+/// Crash-safe byte persistence shared by the `OpenRaft` log and snapshot adapters.
 ///
-/// `redb` owns transactional durability. `OpenRaft` serialization stays in the higher consensus layer so
-/// this type does not become a second interpretation of Raft data structures.
+/// `redb` owns transactional durability; callers own the `OpenRaft` serialization.
 #[derive(Debug, Clone)]
 pub(crate) struct RedbRaftPersistence {
     database: Arc<Database>,
@@ -44,22 +44,18 @@ impl RedbRaftPersistence {
     ) -> io::Result<Vec<(u64, Vec<u8>)>> {
         let transaction = self.database.begin_read().map_err(io_other)?;
         let table = transaction.open_table(RAFT_LOG_TABLE).map_err(io_other)?;
-        let mut output = Vec::new();
-        match end_exclusive {
-            Some(end) => {
-                for item in table.range(start_inclusive..end).map_err(io_other)? {
-                    let (key, value) = item.map_err(io_other)?;
-                    output.push((key.value(), value.value().to_vec()));
-                }
-            }
-            None => {
-                for item in table.range(start_inclusive..).map_err(io_other)? {
-                    let (key, value) = item.map_err(io_other)?;
-                    output.push((key.value(), value.value().to_vec()));
-                }
-            }
-        }
-        Ok(output)
+        let range = (
+            Bound::Included(start_inclusive),
+            end_exclusive.map_or(Bound::Unbounded, Bound::Excluded),
+        );
+        table
+            .range::<u64>(range)
+            .map_err(io_other)?
+            .map(|item| {
+                let (key, value) = item.map_err(io_other)?;
+                Ok((key.value(), value.value().to_vec()))
+            })
+            .collect()
     }
 
     pub(crate) fn read_last_log(&self) -> io::Result<Option<(u64, Vec<u8>)>> {
@@ -98,9 +94,7 @@ impl RedbRaftPersistence {
         let transaction = self.database.begin_write().map_err(io_other)?;
         {
             let mut table = transaction.open_table(RAFT_LOG_TABLE).map_err(io_other)?;
-            table
-                .retain(|stored_index, _| stored_index < index)
-                .map_err(io_other)?;
+            table.retain_in(index.., |_, _| false).map_err(io_other)?;
         }
         transaction.commit().map_err(io_other)
     }
@@ -115,7 +109,7 @@ impl RedbRaftPersistence {
         {
             let mut log_table = transaction.open_table(RAFT_LOG_TABLE).map_err(io_other)?;
             log_table
-                .retain(|stored_index, _| stored_index > index)
+                .retain_in(..=index, |_, _| false)
                 .map_err(io_other)?;
             let mut meta_table = transaction.open_table(RAFT_META_TABLE).map_err(io_other)?;
             meta_table.insert(meta_key, meta_value).map_err(io_other)?;
@@ -137,41 +131,35 @@ impl RedbRaftPersistence {
     ) -> io::Result<OptionalMetaPair> {
         let transaction = self.database.begin_read().map_err(io_other)?;
         let table = transaction.open_table(RAFT_META_TABLE).map_err(io_other)?;
-        let first = table
-            .get(first_key)
-            .map_err(io_other)?
-            .map(|value| value.value().to_vec());
-        let second = table
-            .get(second_key)
-            .map_err(io_other)?
-            .map(|value| value.value().to_vec());
-        Ok((first, second))
+        let read = |key| -> io::Result<Option<Vec<u8>>> {
+            let value = table.get(key).map_err(io_other)?;
+            Ok(value.map(|value| value.value().to_vec()))
+        };
+        Ok((read(first_key)?, read(second_key)?))
     }
 
-    pub(crate) fn write_meta(&self, key: &'static str, value: &[u8]) -> io::Result<()> {
+    /// Write every entry in one transaction.
+    pub(crate) fn write_meta(&self, entries: &[(&'static str, &[u8])]) -> io::Result<()> {
         let transaction = self.database.begin_write().map_err(io_other)?;
         {
             let mut table = transaction.open_table(RAFT_META_TABLE).map_err(io_other)?;
-            table.insert(key, value).map_err(io_other)?;
+            for (key, value) in entries {
+                table.insert(*key, *value).map_err(io_other)?;
+            }
         }
         transaction.commit().map_err(io_other)
     }
+}
 
-    pub(crate) fn write_meta_pair(
-        &self,
-        first_key: &'static str,
-        first_value: &[u8],
-        second_key: &'static str,
-        second_value: &[u8],
-    ) -> io::Result<()> {
-        let transaction = self.database.begin_write().map_err(io_other)?;
-        {
-            let mut table = transaction.open_table(RAFT_META_TABLE).map_err(io_other)?;
-            table.insert(first_key, first_value).map_err(io_other)?;
-            table.insert(second_key, second_value).map_err(io_other)?;
-        }
-        transaction.commit().map_err(io_other)
-    }
+/// Run one blocking persistence operation off the async executor.
+pub(crate) async fn run_blocking<T, F>(operation: F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(io::Error::other)?
 }
 
 fn io_other(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {

@@ -26,31 +26,18 @@ use crate::raft_type_config::{AgentBrokerRaftNodeId, AgentBrokerRaftTypeConfig};
 const MAX_RAFT_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const MAX_RAFT_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 const SNAPSHOT_IO_CHUNK_BYTES: usize = 64 * 1024;
+const RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const RPC_CONNECTION_WORKERS: usize = 8;
 const RPC_CONNECTION_QUEUE_CAPACITY: usize = 64;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const TLS_HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 #[derive(Debug, Clone)]
 pub(crate) struct TcpRaftNetworkFactory {
-    source_node_id: AgentBrokerRaftNodeId,
-    connect_timeout: Duration,
-    tls: Arc<LoadedClusterRaftTls>,
-}
-
-impl TcpRaftNetworkFactory {
-    pub(crate) fn new(
-        source_node_id: AgentBrokerRaftNodeId,
-        connect_timeout: Duration,
-        tls: Arc<LoadedClusterRaftTls>,
-    ) -> Self {
-        Self {
-            source_node_id,
-            connect_timeout,
-            tls,
-        }
-    }
+    pub(crate) source_node_id: AgentBrokerRaftNodeId,
+    pub(crate) tls: Arc<LoadedClusterRaftTls>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,7 +45,6 @@ pub(crate) struct TcpRaftNetwork {
     target: AgentBrokerRaftNodeId,
     node: BasicNode,
     source_node_id: AgentBrokerRaftNodeId,
-    connect_timeout: Duration,
     tls: Arc<LoadedClusterRaftTls>,
 }
 
@@ -75,7 +61,6 @@ impl RaftNetworkFactory<AgentBrokerRaftTypeConfig> for TcpRaftNetworkFactory {
             target,
             node: node.clone(),
             source_node_id: self.source_node_id,
-            connect_timeout: self.connect_timeout,
             tls: Arc::clone(&self.tls),
         }
     }
@@ -91,9 +76,13 @@ impl RaftNetwork<AgentBrokerRaftTypeConfig> for TcpRaftNetwork {
         RPCError<AgentBrokerRaftNodeId, BasicNode, RaftError<AgentBrokerRaftNodeId>>,
     > {
         let response = self
-            .request(ClusterRpcRequest::AppendEntries(rpc), &option)
+            .call(
+                ClusterRpcRequest::AppendEntries(rpc),
+                Vec::new(),
+                bounded_rpc_io_timeout(&option),
+            )
             .await
-            .map_err(|error| unreachable_rpc_error(&error))?;
+            .map_err(|error| Unreachable::new(&error))?;
         match response {
             ClusterRpcResponse::AppendEntries(Ok(response)) => Ok(response),
             ClusterRpcResponse::AppendEntries(Err(error)) => Err(RemoteError::new_with_node(
@@ -115,9 +104,13 @@ impl RaftNetwork<AgentBrokerRaftTypeConfig> for TcpRaftNetwork {
         RPCError<AgentBrokerRaftNodeId, BasicNode, RaftError<AgentBrokerRaftNodeId>>,
     > {
         let response = self
-            .request(ClusterRpcRequest::Vote(rpc), &option)
+            .call(
+                ClusterRpcRequest::Vote(rpc),
+                Vec::new(),
+                bounded_rpc_io_timeout(&option),
+            )
             .await
-            .map_err(|error| unreachable_rpc_error(&error))?;
+            .map_err(|error| Unreachable::new(&error))?;
         match response {
             ClusterRpcResponse::Vote(Ok(response)) => Ok(response),
             ClusterRpcResponse::Vote(Err(error)) => Err(RemoteError::new_with_node(
@@ -140,9 +133,14 @@ impl RaftNetwork<AgentBrokerRaftTypeConfig> for TcpRaftNetwork {
         SnapshotResponse<AgentBrokerRaftNodeId>,
         StreamingError<AgentBrokerRaftTypeConfig, Fatal<AgentBrokerRaftNodeId>>,
     > {
-        let data = (*snapshot.snapshot).into_inner();
+        let data = snapshot.snapshot.into_inner();
+        let request = ClusterRpcRequest::FullSnapshot {
+            vote,
+            meta: snapshot.meta,
+            data_len: data.len() as u64,
+        };
         let response = self
-            .snapshot_request(vote, snapshot.meta, data)
+            .call(request, data, RPC_IO_TIMEOUT)
             .await
             .map_err(|error| StreamingError::Unreachable(Unreachable::new(&error)))?;
         match response {
@@ -162,53 +160,20 @@ impl RaftNetwork<AgentBrokerRaftTypeConfig> for TcpRaftNetwork {
 }
 
 impl TcpRaftNetwork {
-    async fn request(
+    /// Exchange one RPC on a fresh mTLS connection. `snapshot` is empty unless the request is a
+    /// `FullSnapshot` header.
+    async fn call(
         &self,
         request: ClusterRpcRequest,
-        option: &RPCOption,
+        snapshot: Vec<u8>,
+        io_timeout: Duration,
     ) -> io::Result<ClusterRpcResponse> {
-        let address = self.node.addr.clone();
-        let source_node_id = self.source_node_id;
-        let target = self.target;
-        let tls = Arc::clone(&self.tls);
-        let io_timeout = bounded_rpc_io_timeout(option);
-        let connect_timeout = self.connect_timeout.min(io_timeout);
+        let network = self.clone();
         tokio::task::spawn_blocking(move || {
-            blocking_request(
-                &address,
-                source_node_id,
-                target,
-                connect_timeout,
-                io_timeout,
-                tls.as_ref(),
-                &request,
-            )
-        })
-        .await
-        .map_err(io::Error::other)?
-    }
-
-    async fn snapshot_request(
-        &self,
-        vote: Vote<AgentBrokerRaftNodeId>,
-        meta: SnapshotMeta<AgentBrokerRaftNodeId, BasicNode>,
-        data: Vec<u8>,
-    ) -> io::Result<ClusterRpcResponse> {
-        let address = self.node.addr.clone();
-        let source_node_id = self.source_node_id;
-        let target = self.target;
-        let tls = Arc::clone(&self.tls);
-        let connect_timeout = self.connect_timeout;
-        let snapshot = SnapshotRequest { vote, meta, data };
-        tokio::task::spawn_blocking(move || {
-            blocking_snapshot_request(
-                &address,
-                source_node_id,
-                target,
-                connect_timeout,
-                tls.as_ref(),
-                snapshot,
-            )
+            let mut stream =
+                connect_tls_peer(&network.node.addr, network.target, io_timeout, &network.tls)?;
+            write_request(&mut stream, network.source_node_id, &request, &snapshot)?;
+            serde_json::from_slice(&read_frame(&mut stream)?).map_err(invalid_data)
         })
         .await
         .map_err(io::Error::other)?
@@ -340,9 +305,11 @@ fn serve_rpc(
     load: &RaftRpcLoad,
     stop: &AtomicBool,
 ) -> io::Result<()> {
+    let mut exhausted = false;
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _peer)) => {
+                exhausted = false;
                 load.queued_connections.fetch_add(1, Ordering::AcqRel);
                 match connections.try_send(stream) {
                     Ok(()) => {}
@@ -359,13 +326,46 @@ fn serve_rpc(
                     }
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(error) if is_retryable_accept_error(&error) => {
+                if !exhausted && is_accept_resource_exhaustion(&error) {
+                    exhausted = true;
+                    eprintln!(
+                        "agent-broker Raft RPC accept is out of resources, retrying: {error}"
+                    );
+                }
                 thread::sleep(ACCEPT_POLL_INTERVAL);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                eprintln!("agent-broker Raft RPC accept failed, listener stopped: {error}");
+                return Err(error);
+            }
         }
     }
     Ok(())
+}
+
+/// Whether a failed `accept` leaves the listener usable: nothing pending, a connection the peer
+/// aborted, an interrupted call, or descriptors, buffers or memory exhausted for now.
+#[must_use]
+pub fn is_retryable_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+    ) || is_accept_resource_exhaustion(error)
+}
+
+/// Whether `accept` failed because descriptors, buffers or memory are exhausted for now.
+#[must_use]
+pub fn is_accept_resource_exhaustion(error: &io::Error) -> bool {
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    const ENOBUFS: i32 = if cfg!(target_vendor = "apple") {
+        55
+    } else {
+        105
+    };
+    error.kind() == io::ErrorKind::OutOfMemory
+        || matches!(error.raw_os_error(), Some(ENFILE | EMFILE | ENOBUFS))
 }
 
 fn serve_rpc_connections(
@@ -413,13 +413,10 @@ fn handle_connection(
     runtime: &tokio::runtime::Handle,
     tls: &LoadedClusterRaftTls,
 ) -> io::Result<()> {
-    // The listener is nonblocking so shutdown can poll the stop flag. On some Unix platforms an
-    // accepted socket can inherit nonblocking mode, which would turn a bounded blocking read into
-    // immediate EAGAIN and defeat both timeout semantics and slow-peer backpressure accounting.
     let mut stream = accept_tls_peer(stream, tls)?;
     let frame = read_frame(&mut stream)?;
     let envelope: ClusterRpcEnvelope = serde_json::from_slice(&frame).map_err(invalid_data)?;
-    verify_claimed_peer_certificate(
+    verify_peer_certificate(
         tls,
         envelope.source_node_id,
         stream.conn.peer_certificates(),
@@ -454,26 +451,6 @@ fn handle_connection(
     write_frame(&mut stream, &encoded)
 }
 
-fn blocking_request(
-    address: &str,
-    source_node_id: AgentBrokerRaftNodeId,
-    target_node_id: AgentBrokerRaftNodeId,
-    connect_timeout: Duration,
-    io_timeout: Duration,
-    tls: &LoadedClusterRaftTls,
-    request: &ClusterRpcRequest,
-) -> io::Result<ClusterRpcResponse> {
-    let mut stream = connect_tls_peer(address, target_node_id, connect_timeout, io_timeout, tls)?;
-    let envelope = ClusterRpcEnvelope {
-        source_node_id,
-        request,
-    };
-    let encoded = serde_json::to_vec(&envelope).map_err(invalid_data)?;
-    write_frame(&mut stream, &encoded)?;
-    let response = read_frame(&mut stream)?;
-    serde_json::from_slice(&response).map_err(invalid_data)
-}
-
 fn bounded_rpc_io_timeout(option: &RPCOption) -> Duration {
     let hard_ttl = option.hard_ttl();
     if hard_ttl.is_zero() {
@@ -482,55 +459,21 @@ fn bounded_rpc_io_timeout(option: &RPCOption) -> Duration {
     hard_ttl.min(RPC_IO_TIMEOUT)
 }
 
-fn blocking_snapshot_request(
-    address: &str,
-    source_node_id: AgentBrokerRaftNodeId,
-    target_node_id: AgentBrokerRaftNodeId,
-    connect_timeout: Duration,
-    tls: &LoadedClusterRaftTls,
-    snapshot: SnapshotRequest,
-) -> io::Result<ClusterRpcResponse> {
-    let mut stream = connect_tls_peer(
-        address,
-        target_node_id,
-        connect_timeout,
-        RPC_IO_TIMEOUT,
-        tls,
-    )?;
-    write_snapshot_request(
-        &mut stream,
-        source_node_id,
-        snapshot.vote,
-        snapshot.meta,
-        &snapshot.data,
-    )?;
-    let response = read_frame(&mut stream)?;
-    serde_json::from_slice(&response).map_err(invalid_data)
-}
-
-struct SnapshotRequest {
-    vote: Vote<AgentBrokerRaftNodeId>,
-    meta: SnapshotMeta<AgentBrokerRaftNodeId, BasicNode>,
-    data: Vec<u8>,
-}
-
 fn connect_tls_peer(
     address: &str,
     target_node_id: AgentBrokerRaftNodeId,
-    connect_timeout: Duration,
     io_timeout: Duration,
     tls: &LoadedClusterRaftTls,
 ) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
-    let mut socket = connect_peer(address, connect_timeout)?;
+    let mut socket = connect_peer(address, RPC_CONNECT_TIMEOUT.min(io_timeout))?;
     socket.set_nodelay(true)?;
     let server_name = peer_server_name(target_node_id).map_err(|_error| {
         io::Error::new(io::ErrorKind::InvalidInput, "Raft TLS peer name invalid")
     })?;
     let mut connection = ClientConnection::new(tls.client_config(), server_name)
         .map_err(|_error| io::Error::other("Raft TLS client configuration failed"))?;
-    complete_client_tls_handshake(&mut connection, &mut socket, tls.handshake_timeout())?;
-    verify_pinned_peer_certificate(tls, target_node_id, connection.peer_certificates())?;
-    socket.set_nonblocking(false)?;
+    complete_tls_handshake(&mut connection, &mut socket)?;
+    verify_peer_certificate(tls, target_node_id, connection.peer_certificates())?;
     socket.set_read_timeout(Some(io_timeout))?;
     socket.set_write_timeout(Some(io_timeout))?;
     Ok(StreamOwned::new(connection, socket))
@@ -543,99 +486,58 @@ fn accept_tls_peer(
     socket.set_nodelay(true)?;
     let mut connection = ServerConnection::new(tls.server_config())
         .map_err(|_error| io::Error::other("Raft TLS server configuration failed"))?;
-    complete_server_tls_handshake(&mut connection, &mut socket, tls.handshake_timeout())?;
-    socket.set_nonblocking(false)?;
+    complete_tls_handshake(&mut connection, &mut socket)?;
     socket.set_read_timeout(Some(RPC_IO_TIMEOUT))?;
     socket.set_write_timeout(Some(RPC_IO_TIMEOUT))?;
     Ok(StreamOwned::new(connection, socket))
 }
 
-fn complete_client_tls_handshake(
-    connection: &mut ClientConnection,
+/// Drive the handshake under one overall deadline, then restore blocking mode so the per-operation
+/// socket timeouts apply (accepted sockets can inherit the listener's nonblocking mode).
+fn complete_tls_handshake<Side: rustls::SideData>(
+    connection: &mut rustls::ConnectionCommon<Side>,
     socket: &mut TcpStream,
-    timeout: Duration,
 ) -> io::Result<()> {
     socket.set_nonblocking(true)?;
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + TLS_HANDSHAKE_TIMEOUT;
     while connection.is_handshaking() {
         match connection.complete_io(socket) {
             Ok(_progress) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_error) => return Err(io::Error::other("Raft TLS client handshake failed")),
+            Err(_error) => return Err(io::Error::other("Raft TLS handshake failed")),
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Raft TLS client handshake timed out",
+                "Raft TLS handshake timed out",
             ));
         }
         if connection.is_handshaking() {
             thread::sleep(TLS_HANDSHAKE_POLL_INTERVAL);
         }
     }
-    Ok(())
+    socket.set_nonblocking(false)
 }
 
-fn complete_server_tls_handshake(
-    connection: &mut ServerConnection,
-    socket: &mut TcpStream,
-    timeout: Duration,
-) -> io::Result<()> {
-    socket.set_nonblocking(true)?;
-    let deadline = Instant::now() + timeout;
-    while connection.is_handshaking() {
-        match connection.complete_io(socket) {
-            Ok(_progress) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_error) => return Err(io::Error::other("Raft TLS server handshake failed")),
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Raft TLS server handshake timed out",
-            ));
-        }
-        if connection.is_handshaking() {
-            thread::sleep(TLS_HANDSHAKE_POLL_INTERVAL);
-        }
-    }
-    Ok(())
-}
-
-fn verify_pinned_peer_certificate(
+/// Require the peer to present exactly the certificate pinned for `node_id`.
+fn verify_peer_certificate(
     tls: &LoadedClusterRaftTls,
     node_id: AgentBrokerRaftNodeId,
     peer_certificates: Option<&[rustls::pki_types::CertificateDer<'_>]>,
 ) -> io::Result<()> {
-    if tls.pinned_peer_certificate(node_id).is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Raft TLS peer identity is unknown",
-        ));
-    }
+    let denied = |message| io::Error::new(io::ErrorKind::PermissionDenied, message);
+    let pinned = tls
+        .pinned_peer_certificate(node_id)
+        .ok_or_else(|| denied("Raft TLS peer identity is unknown"))?;
     let actual = peer_certificates
-        .and_then(|certificates| certificates.first())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Raft TLS peer certificate is missing",
-            )
-        })?;
-    if !tls.matches_pinned_peer_certificate(node_id, actual) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
+        .and_then(<[_]>::first)
+        .ok_or_else(|| denied("Raft TLS peer certificate is missing"))?;
+    if pinned.as_ref() != actual.as_ref() {
+        return Err(denied(
             "Raft TLS peer certificate does not match configured node identity",
         ));
     }
     Ok(())
-}
-
-fn verify_claimed_peer_certificate(
-    tls: &LoadedClusterRaftTls,
-    claimed_node_id: AgentBrokerRaftNodeId,
-    peer_certificates: Option<&[rustls::pki_types::CertificateDer<'_>]>,
-) -> io::Result<()> {
-    verify_pinned_peer_certificate(tls, claimed_node_id, peer_certificates)
 }
 
 fn connect_peer(address: &str, timeout: Duration) -> io::Result<TcpStream> {
@@ -648,36 +550,31 @@ fn connect_peer(address: &str, timeout: Duration) -> io::Result<TcpStream> {
     TcpStream::connect_timeout(&socket_addr, timeout)
 }
 
-fn write_snapshot_request(
+/// Write one request frame, followed by the raw snapshot body when there is one.
+fn write_request(
     stream: &mut impl Write,
     source_node_id: AgentBrokerRaftNodeId,
-    vote: Vote<AgentBrokerRaftNodeId>,
-    meta: SnapshotMeta<AgentBrokerRaftNodeId, BasicNode>,
-    data: &[u8],
+    request: &ClusterRpcRequest,
+    snapshot: &[u8],
 ) -> io::Result<()> {
-    if data.len() > MAX_RAFT_SNAPSHOT_BYTES {
+    if snapshot.len() > MAX_RAFT_SNAPSHOT_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Raft snapshot exceeds the configured byte limit",
         ));
     }
-    let data_len = u64::try_from(data.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Raft snapshot length cannot be represented as u64",
-        )
-    })?;
-    let header = ClusterRpcEnvelope {
+    let envelope = ClusterRpcEnvelope {
         source_node_id,
-        request: ClusterRpcRequest::FullSnapshot {
-            vote,
-            meta,
-            data_len,
-        },
+        request,
     };
-    let encoded = serde_json::to_vec(&header).map_err(invalid_data)?;
-    write_frame(stream, &encoded)?;
-    write_snapshot_body(stream, data)
+    write_frame(
+        stream,
+        &serde_json::to_vec(&envelope).map_err(invalid_data)?,
+    )?;
+    for chunk in snapshot.chunks(SNAPSHOT_IO_CHUNK_BYTES) {
+        stream.write_all(chunk)?;
+    }
+    stream.flush()
 }
 
 fn raft_error_to_fatal(error: RaftError<AgentBrokerRaftNodeId>) -> Fatal<AgentBrokerRaftNodeId> {
@@ -719,19 +616,6 @@ fn read_frame(stream: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut payload = vec![0_u8; length];
     stream.read_exact(&mut payload)?;
     Ok(payload)
-}
-
-fn write_snapshot_body(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
-    if data.len() > MAX_RAFT_SNAPSHOT_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Raft snapshot exceeds the configured byte limit",
-        ));
-    }
-    for chunk in data.chunks(SNAPSHOT_IO_CHUNK_BYTES) {
-        stream.write_all(chunk)?;
-    }
-    stream.flush()
 }
 
 fn read_snapshot_body(stream: &mut impl Read, data_len: u64) -> io::Result<Vec<u8>> {
@@ -787,12 +671,6 @@ enum ClusterRpcResponse {
     FullSnapshot(Result<SnapshotResponse<AgentBrokerRaftNodeId>, Fatal<AgentBrokerRaftNodeId>>),
 }
 
-fn unreachable_rpc_error(
-    error: &io::Error,
-) -> RPCError<AgentBrokerRaftNodeId, BasicNode, RaftError<AgentBrokerRaftNodeId>> {
-    Unreachable::new(error).into()
-}
-
 fn protocol_rpc_error(
     operation: &'static str,
     response: &ClusterRpcResponse,
@@ -823,12 +701,37 @@ mod tests {
     use openraft::{BasicNode, SnapshotMeta, Vote};
 
     use super::{
-        ClusterRpcEnvelope, ClusterRpcRequest, read_frame, read_snapshot_body_into,
-        write_snapshot_request,
+        ClusterRpcEnvelope, ClusterRpcRequest, is_retryable_accept_error, read_frame,
+        read_snapshot_body_into, verify_peer_certificate, write_request,
     };
+    use crate::cluster_tls::{ClusterRaftTlsConfig, read_certificates};
+
+    mod tls_fixture {
+        include!("../test_support/tls_fixture.rs");
+    }
 
     const LARGE_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
     const MAX_TRANSFER_RSS_DELTA_BYTES: u64 = 64 * 1024 * 1024;
+
+    #[test]
+    fn accept_retries_resource_exhaustion_but_not_a_broken_listener() {
+        let enobufs = if cfg!(target_vendor = "apple") {
+            55
+        } else {
+            105
+        };
+        for code in [4, 12, 23, 24, enobufs] {
+            assert!(is_retryable_accept_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        // EBADF and EINVAL mean the listener itself is unusable.
+        for code in [9, 22] {
+            assert!(!is_retryable_accept_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+    }
 
     #[test]
     fn raft_peer_connect_rejects_unresolved_hostname_before_os_resolution()
@@ -837,6 +740,25 @@ mod tests {
             return Err("hostname unexpectedly reached the connect path".into());
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    #[test]
+    fn peer_certificate_must_match_the_exact_pinned_node() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        tls_fixture::write_cluster_tls_fixture(directory.path(), &[1, 2, 3])?;
+        let tls = ClusterRaftTlsConfig::new(directory.path())?.load(1, [1, 2, 3].into_iter())?;
+        let node_two = read_certificates(&directory.path().join("node-2.pem"))?;
+
+        assert!(verify_peer_certificate(&tls, 2, Some(&node_two)).is_ok());
+        for (node_id, presented) in [
+            (3, Some(node_two.as_slice())),
+            (99, Some(&node_two)),
+            (2, None),
+        ] {
+            assert!(verify_peer_certificate(&tls, node_id, presented).is_err());
+        }
         Ok(())
     }
 
@@ -927,13 +849,12 @@ mod tests {
             let mut stream = TcpStream::connect(address)?;
             stream.set_nodelay(true)?;
             stream.set_write_timeout(Some(super::RPC_IO_TIMEOUT))?;
-            write_snapshot_request(
-                &mut stream,
-                1,
-                Vote::new(1, 1),
-                SnapshotMeta::<u64, BasicNode>::default(),
-                &data,
-            )
+            let request = ClusterRpcRequest::FullSnapshot {
+                vote: Vote::new(1, 1),
+                meta: SnapshotMeta::<u64, BasicNode>::default(),
+                data_len: data.len() as u64,
+            };
+            write_request(&mut stream, 1, &request, &data)
         });
 
         resident_receiver

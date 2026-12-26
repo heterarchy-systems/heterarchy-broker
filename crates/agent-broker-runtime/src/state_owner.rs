@@ -6,42 +6,26 @@ use std::thread;
 use agent_broker_application::{BrokerError, ConsensusAdapter};
 use agent_broker_domain::{ConsumerGroupDirectory, TimestampMs};
 use agent_broker_protocol::{
-    BrokerRequest, BrokerRequestDispatcher, BrokerResponse, BrokerWireRequest,
+    BrokerRequestDispatcher, BrokerRequestV3, BrokerResponse, BrokerWireRequest,
 };
 
 use crate::RuntimeError;
-use crate::standalone_maintenance::{
-    LeaderMaintenanceResult, MaintenanceRunError, StandaloneMaintenancePolicy,
-    StandaloneMaintenanceResult, run_once, run_once_if_authoritative,
-};
-
-struct DispatchJob {
-    request: BrokerWireRequest,
-    observed_at_ms: TimestampMs,
-    reply: SyncSender<BrokerResponse>,
-}
-
-struct MaintenanceJob {
-    policy: StandaloneMaintenancePolicy,
-    now_ms: TimestampMs,
-    reply: SyncSender<Result<StandaloneMaintenanceResult, agent_broker_application::BrokerError>>,
-}
-
-struct LeaderMaintenanceJob {
-    policy: StandaloneMaintenancePolicy,
-    now_ms: TimestampMs,
-    reply: SyncSender<Result<LeaderMaintenanceResult, agent_broker_application::BrokerError>>,
-}
-
-struct GroupDirectoryJob {
-    reply: SyncSender<Result<ConsumerGroupDirectory, BrokerError>>,
-}
+use crate::maintenance::{MaintenanceOutcome, MaintenancePolicy, MaintenanceRunError, run_once};
 
 enum StateOwnerJob {
-    Dispatch(DispatchJob),
-    Maintenance(MaintenanceJob),
-    LeaderMaintenance(LeaderMaintenanceJob),
-    GroupDirectory(GroupDirectoryJob),
+    Dispatch {
+        request: BrokerWireRequest,
+        observed_at_ms: TimestampMs,
+        reply: SyncSender<BrokerResponse>,
+    },
+    Maintenance {
+        policy: MaintenancePolicy,
+        now_ms: TimestampMs,
+        reply: SyncSender<Result<MaintenanceOutcome, BrokerError>>,
+    },
+    GroupDirectory {
+        reply: SyncSender<Result<ConsumerGroupDirectory, BrokerError>>,
+    },
 }
 
 /// Cloneable bounded submission handle to the single mutable Broker state owner.
@@ -93,74 +77,25 @@ impl StateOwnerHandle {
                 while let Ok(job) = receiver.recv() {
                     owner_load.queued_jobs.fetch_sub(1, Ordering::AcqRel);
                     owner_load.active_jobs.store(1, Ordering::Release);
+                    // A dropped receiver only means the requester went away.
                     match job {
-                        StateOwnerJob::Dispatch(job) => {
-                            let request_id = job.request.request_id().clone();
-                            let result = match job.request {
-                                BrokerWireRequest::V1(request) => {
-                                    dispatcher.dispatch(request, job.observed_at_ms)
-                                }
-                                BrokerWireRequest::V2(request) => {
-                                    let (identity, request) = request.into_parts();
-                                    dispatcher.dispatch_identified(
-                                        identity,
-                                        request,
-                                        job.observed_at_ms,
-                                    )
-                                }
-                                BrokerWireRequest::V3(request) => match request {
-                                    agent_broker_protocol::BrokerRequestV3::AcquireOwner(
-                                        request,
-                                    ) => dispatcher.dispatch_owner_acquisition(
-                                        request.session_id().clone(),
-                                        request.expected_owner_epoch(),
-                                        request.owner_instance_id().clone(),
-                                    ),
-                                    agent_broker_protocol::BrokerRequestV3::OwnerStatus(
-                                        request,
-                                    ) => dispatcher.dispatch_owner_status(request.session_id()),
-                                    agent_broker_protocol::BrokerRequestV3::AuthorityRecord(
-                                        request,
-                                    ) => dispatcher.dispatch_authority_record(
-                                        request.key().clone(),
-                                        request.revision(),
-                                        request.authority_id().clone(),
-                                        request.owner_instance_id().clone(),
-                                    ),
-                                    agent_broker_protocol::BrokerRequestV3::AuthorityRelease(
-                                        request,
-                                    ) => dispatcher.dispatch_authority_release(
-                                        request.key().clone(),
-                                        request.expected_revision(),
-                                        request.owner_instance_id().clone(),
-                                    ),
-                                    agent_broker_protocol::BrokerRequestV3::Mutation(request) => {
-                                        dispatcher.dispatch_identified(
-                                            request.identity().clone(),
-                                            request.request().clone(),
-                                            job.observed_at_ms,
-                                        )
-                                    }
-                                },
-                            };
-                            let response = match result {
-                                Ok(result) => BrokerResponse::success(request_id, result),
-                                Err(error) => BrokerResponse::error(request_id, error),
-                            };
-                            let _ = job.reply.send(response);
+                        StateOwnerJob::Dispatch {
+                            request,
+                            observed_at_ms,
+                            reply,
+                        } => {
+                            let _ = reply.send(respond(&mut dispatcher, request, observed_at_ms));
                         }
-                        StateOwnerJob::Maintenance(job) => {
-                            let result = run_once(&mut dispatcher, job.policy, job.now_ms);
-                            let _ = job.reply.send(result);
+                        StateOwnerJob::Maintenance {
+                            policy,
+                            now_ms,
+                            reply,
+                        } => {
+                            let _ = reply.send(run_once(&mut dispatcher, policy, now_ms));
                         }
-                        StateOwnerJob::LeaderMaintenance(job) => {
-                            let result =
-                                run_once_if_authoritative(&mut dispatcher, job.policy, job.now_ms);
-                            let _ = job.reply.send(result);
-                        }
-                        StateOwnerJob::GroupDirectory(job) => {
-                            let result = dispatcher.application_service_mut().group_directory();
-                            let _ = job.reply.send(result);
+                        StateOwnerJob::GroupDirectory { reply } => {
+                            let _ =
+                                reply.send(dispatcher.application_service_mut().group_directory());
                         }
                     }
                     owner_load.active_jobs.store(0, Ordering::Release);
@@ -193,24 +128,7 @@ impl StateOwnerHandle {
     pub fn group_directory(
         &self,
     ) -> Result<Result<ConsumerGroupDirectory, BrokerError>, RuntimeError> {
-        let (reply, receiver) = mpsc::sync_channel(1);
-        self.try_send(StateOwnerJob::GroupDirectory(GroupDirectoryJob { reply }))?;
-        receiver
-            .recv()
-            .map_err(|_| RuntimeError::StateOwnerReplyDropped)
-    }
-
-    /// Dispatch one request through the single state owner and wait for its typed response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError`] when the state-owner thread is no longer available.
-    pub fn dispatch(
-        &self,
-        request: BrokerRequest,
-        observed_at_ms: TimestampMs,
-    ) -> Result<BrokerResponse, RuntimeError> {
-        self.dispatch_wire(BrokerWireRequest::V1(request), observed_at_ms)
+        self.submit(|reply| StateOwnerJob::GroupDirectory { reply })
     }
 
     /// Dispatch one already-versioned wire request through the single state owner.
@@ -223,76 +141,95 @@ impl StateOwnerHandle {
         request: BrokerWireRequest,
         observed_at_ms: TimestampMs,
     ) -> Result<BrokerResponse, RuntimeError> {
-        let (reply, receiver) = mpsc::sync_channel(1);
-        self.try_send(StateOwnerJob::Dispatch(DispatchJob {
+        self.submit(|reply| StateOwnerJob::Dispatch {
             request,
             observed_at_ms,
             reply,
-        }))?;
-        receiver
-            .recv()
-            .map_err(|_| RuntimeError::StateOwnerReplyDropped)
+        })
     }
 
-    /// Run one bounded maintenance tick through the same single mutable state owner as client
-    /// requests.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MaintenanceRunError`] when the state owner is unavailable or a maintenance
-    /// proposal is rejected by application/consensus.
-    pub fn run_maintenance(
-        &self,
-        policy: StandaloneMaintenancePolicy,
-        now_ms: TimestampMs,
-    ) -> Result<StandaloneMaintenanceResult, MaintenanceRunError> {
-        let (reply, receiver) = mpsc::sync_channel(1);
-        self.try_send(StateOwnerJob::Maintenance(MaintenanceJob {
-            policy,
-            now_ms,
-            reply,
-        }))?;
-        receiver
-            .recv()
-            .map_err(|_| RuntimeError::StateOwnerReplyDropped)?
-            .map_err(MaintenanceRunError::from)
-    }
-
-    /// Run one bounded maintenance tick only when consensus reports this process as authoritative.
+    /// Run one bounded maintenance tick when consensus reports this process as authoritative.
     ///
     /// # Errors
     ///
     /// Returns [`MaintenanceRunError`] when the state owner is unavailable, authority cannot be
-    /// determined, or an authoritative maintenance proposal fails.
-    pub fn run_leader_maintenance(
+    /// determined, or a maintenance proposal fails.
+    pub fn run_maintenance(
         &self,
-        policy: StandaloneMaintenancePolicy,
+        policy: MaintenancePolicy,
         now_ms: TimestampMs,
-    ) -> Result<LeaderMaintenanceResult, MaintenanceRunError> {
-        let (reply, receiver) = mpsc::sync_channel(1);
-        self.try_send(StateOwnerJob::LeaderMaintenance(LeaderMaintenanceJob {
+    ) -> Result<MaintenanceOutcome, MaintenanceRunError> {
+        self.submit(|reply| StateOwnerJob::Maintenance {
             policy,
             now_ms,
             reply,
-        }))?;
-        receiver
-            .recv()
-            .map_err(|_| RuntimeError::StateOwnerReplyDropped)?
-            .map_err(MaintenanceRunError::from)
+        })?
+        .map_err(MaintenanceRunError::from)
     }
 
-    fn try_send(&self, job: StateOwnerJob) -> Result<(), RuntimeError> {
+    /// Queue one job without blocking on a full queue, then wait for its reply.
+    fn submit<T>(
+        &self,
+        job: impl FnOnce(SyncSender<T>) -> StateOwnerJob,
+    ) -> Result<T, RuntimeError> {
+        let (reply, receiver) = mpsc::sync_channel(1);
         self.load.queued_jobs.fetch_add(1, Ordering::AcqRel);
-        match self.sender.try_send(job) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                self.load.queued_jobs.fetch_sub(1, Ordering::AcqRel);
-                Err(RuntimeError::StateOwnerSaturated)
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                self.load.queued_jobs.fetch_sub(1, Ordering::AcqRel);
-                Err(RuntimeError::StateOwnerStopped)
-            }
+        if let Err(error) = self.sender.try_send(job(reply)) {
+            self.load.queued_jobs.fetch_sub(1, Ordering::AcqRel);
+            return Err(match error {
+                TrySendError::Full(_) => RuntimeError::StateOwnerSaturated,
+                TrySendError::Disconnected(_) => RuntimeError::StateOwnerStopped,
+            });
         }
+        receiver
+            .recv()
+            .map_err(|_| RuntimeError::StateOwnerReplyDropped)
+    }
+}
+
+fn respond<C: ConsensusAdapter>(
+    dispatcher: &mut BrokerRequestDispatcher<C>,
+    request: BrokerWireRequest,
+    observed_at_ms: TimestampMs,
+) -> BrokerResponse {
+    let request_id = request.request_id().clone();
+    let result = match request {
+        BrokerWireRequest::V1(request) => dispatcher.dispatch(request, observed_at_ms),
+        BrokerWireRequest::V2(request) => {
+            let (identity, request) = request.into_parts();
+            dispatcher.dispatch_identified(identity, request, observed_at_ms)
+        }
+        BrokerWireRequest::V3(BrokerRequestV3::AcquireOwner(request)) => dispatcher
+            .dispatch_owner_acquisition(
+                request.session_id().clone(),
+                request.expected_owner_epoch(),
+                request.owner_instance_id().clone(),
+            ),
+        BrokerWireRequest::V3(BrokerRequestV3::OwnerStatus(request)) => {
+            dispatcher.dispatch_owner_status(request.session_id())
+        }
+        BrokerWireRequest::V3(BrokerRequestV3::AuthorityRecord(request)) => dispatcher
+            .dispatch_authority_record(
+                request.key().clone(),
+                request.revision(),
+                request.authority_id().clone(),
+                request.owner_instance_id().clone(),
+            ),
+        BrokerWireRequest::V3(BrokerRequestV3::AuthorityRelease(request)) => dispatcher
+            .dispatch_authority_release(
+                request.key().clone(),
+                request.expected_revision(),
+                request.owner_instance_id().clone(),
+            ),
+        BrokerWireRequest::V3(BrokerRequestV3::Mutation(request)) => dispatcher
+            .dispatch_identified(
+                request.identity().clone(),
+                request.request().clone(),
+                observed_at_ms,
+            ),
+    };
+    match result {
+        Ok(result) => BrokerResponse::success(request_id, result),
+        Err(error) => BrokerResponse::error(request_id, error),
     }
 }

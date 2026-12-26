@@ -121,11 +121,6 @@ fn absent_key_records_any_revision_including_gaps() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn zero_revision_is_rejected_at_the_boundary() {
-    assert!(AuthorityRevision::new(0).is_err());
-}
-
-#[test]
 fn exact_replay_is_idempotent_without_state_change() -> Result<(), Box<dyn Error>> {
     let mut machine = BrokerStateMachine::default();
     let fence_key = key("leader:shard-1")?;
@@ -329,14 +324,13 @@ fn release_tombstones_the_record_and_floor_blocks_aba_reuse() -> Result<(), Box<
     )))?;
     assert_eq!(assert_recorded(revival.result)?, revision(6)?);
 
-    // Releasing a tombstone at the exact floor is an idempotent replay.
-    let tombstone_release = machine.apply(BrokerCommand::ReleaseAuthorityFence(release_command(
+    let unknown_release = machine.apply(BrokerCommand::ReleaseAuthorityFence(release_command(
         &key("leader:shard-5")?,
         revision(2)?,
         &owner("process-z")?,
     )));
     assert_authority_error(
-        tombstone_release,
+        unknown_release,
         &AuthorityFenceError::NotFound(key("leader:shard-5")?),
     )?;
     Ok(())

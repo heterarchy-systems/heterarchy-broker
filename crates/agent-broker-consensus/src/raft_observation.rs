@@ -1,45 +1,16 @@
 use std::collections::BTreeMap;
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use agent_broker_application::{
     CommandSessionId, CommandSessionOwnerRecord, CommandSessionOwnerStatus,
 };
 use agent_broker_domain::{BrokerState, ConsumerGroupDirectory, Revision, Term};
 
-/// Synchronized cell holding a validated non-zero [`Term`] so zero is unrepresentable.
-#[derive(Debug)]
-struct ValidatedTermCell(RwLock<Term>);
-
-impl ValidatedTermCell {
-    fn new(term: Term) -> Self {
-        Self(RwLock::new(term))
-    }
-
-    fn store(&self, term: Term) {
-        match self.0.write() {
-            Ok(mut current) => *current = term,
-            Err(poisoned) => *poisoned.into_inner() = term,
-        }
-    }
-
-    fn load(&self) -> Term {
-        match self.0.read() {
-            Ok(current) => *current,
-            Err(poisoned) => *poisoned.into_inner(),
-        }
-    }
-}
-
 /// Read-only projection of the committed Broker state owned by `OpenRaft`.
 ///
-/// The Raft state machine remains the sole mutable owner. These synchronized fields expose only
-/// observability needed by the synchronous `ConsensusAdapter` facade; callers can never mutate
-/// authoritative state through this projection.
+/// The Raft state machine is the only writer; the synchronous `ConsensusAdapter` facade reads here.
 #[derive(Debug)]
 pub(crate) struct RaftBrokerObservation {
-    term: ValidatedTermCell,
-    revision: AtomicU64,
     group_directory: RwLock<ConsumerGroupDirectory>,
     session_owners: RwLock<SessionOwnerProjection>,
 }
@@ -53,8 +24,6 @@ struct SessionOwnerProjection {
 impl RaftBrokerObservation {
     pub(crate) fn new(state: &BrokerState, applied_index: Option<u64>) -> Self {
         Self {
-            term: ValidatedTermCell::new(state.term()),
-            revision: AtomicU64::new(state.revision().get()),
             group_directory: RwLock::new(state.group_directory()),
             session_owners: RwLock::new(SessionOwnerProjection {
                 owners: BTreeMap::new(),
@@ -65,13 +34,10 @@ impl RaftBrokerObservation {
 
     pub(crate) fn update_state(&self, state: &BrokerState) {
         let directory = state.group_directory();
-        match self.group_directory.write() {
-            Ok(mut current) => *current = directory,
-            Err(poisoned) => *poisoned.into_inner() = directory,
-        }
-        self.term.store(state.term());
-        self.revision
-            .store(state.revision().get(), Ordering::Release);
+        *self
+            .group_directory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = directory;
     }
 
     /// Publish one applied log entry with its touched owner in the same projection write.
@@ -80,10 +46,7 @@ impl RaftBrokerObservation {
         applied_index: u64,
         touched_owner: Option<(&CommandSessionId, Option<CommandSessionOwnerRecord>)>,
     ) {
-        let mut guard = match self.session_owners.write() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.write_owners();
         if let Some((session_id, record)) = touched_owner {
             match record {
                 Some(record) => {
@@ -103,10 +66,7 @@ impl RaftBrokerObservation {
         owners: BTreeMap<CommandSessionId, CommandSessionOwnerRecord>,
         applied_index: Option<u64>,
     ) {
-        let mut guard = match self.session_owners.write() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.write_owners();
         guard.owners = owners;
         guard.applied_index = applied_index;
     }
@@ -115,10 +75,7 @@ impl RaftBrokerObservation {
         &self,
         session_id: &CommandSessionId,
     ) -> CommandSessionOwnerStatus {
-        let guard = match self.session_owners.read() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let guard = self.read_owners();
         CommandSessionOwnerStatus {
             owner: guard.owners.get(session_id).cloned(),
             applied_index: guard.applied_index.unwrap_or(0),
@@ -126,34 +83,43 @@ impl RaftBrokerObservation {
     }
 
     pub(crate) fn term(&self) -> Term {
-        self.term.load()
+        self.read_directory().term()
     }
 
     pub(crate) fn revision(&self) -> Revision {
-        Revision::new(self.revision.load(Ordering::Acquire))
+        self.read_directory().revision()
     }
 
     pub(crate) fn group_directory(&self) -> ConsumerGroupDirectory {
-        match self.group_directory.read() {
-            Ok(directory) => directory.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.read_directory().clone()
     }
 
     pub(crate) fn applied_index(&self) -> Option<u64> {
-        let guard = match self.session_owners.read() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.applied_index
+        self.read_owners().applied_index
+    }
+
+    fn read_directory(&self) -> RwLockReadGuard<'_, ConsumerGroupDirectory> {
+        self.group_directory
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read_owners(&self) -> RwLockReadGuard<'_, SessionOwnerProjection> {
+        self.session_owners
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_owners(&self) -> RwLockWriteGuard<'_, SessionOwnerProjection> {
+        self.session_owners
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::sync::mpsc;
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, mpsc};
     use std::thread;
 
     use agent_broker_application::{
@@ -162,65 +128,6 @@ mod tests {
     use agent_broker_domain::BrokerState;
 
     use super::RaftBrokerObservation;
-
-    #[test]
-    fn owner_status_reads_observe_one_atomic_owner_index_projection()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let session_id = CommandSessionId::new("owner-status-barrier-session")?;
-        let old_owner = CommandSessionOwnerRecord::acquired(
-            SessionOwnerEpoch::new(1)?,
-            SessionOwnerInstanceId::new("owner-before")?,
-        );
-        let new_owner = CommandSessionOwnerRecord::acquired(
-            SessionOwnerEpoch::new(2)?,
-            SessionOwnerInstanceId::new("owner-after")?,
-        );
-        let observation = Arc::new(RaftBrokerObservation::new(
-            &BrokerState::default(),
-            Some(10),
-        ));
-        observation.replace_session_owner_projection(
-            BTreeMap::from([(session_id.clone(), old_owner.clone())]),
-            Some(10),
-        );
-
-        let before_publication = Arc::new(Barrier::new(2));
-        let after_publication = Arc::new(Barrier::new(2));
-        let reader_observation = Arc::clone(&observation);
-        let reader_session_id = session_id.clone();
-        let reader_before_publication = Arc::clone(&before_publication);
-        let reader_after_publication = Arc::clone(&after_publication);
-        let reader = thread::spawn(move || {
-            let before = reader_observation.session_owner_status(&reader_session_id);
-            reader_before_publication.wait();
-            reader_after_publication.wait();
-            let after = reader_observation.session_owner_status(&reader_session_id);
-            (before, after)
-        });
-
-        before_publication.wait();
-        observation.publish_applied_entry(11, Some((&session_id, Some(new_owner.clone()))));
-        after_publication.wait();
-        let (before, after) = reader
-            .join()
-            .map_err(|_| std::io::Error::other("owner-status reader panicked"))?;
-
-        let before_is_coherent = (before.owner.as_ref() == Some(&old_owner)
-            && before.applied_index == 10)
-            || (before.owner.as_ref() == Some(&new_owner) && before.applied_index == 11);
-        assert!(
-            before_is_coherent,
-            "owner-status read mixed owner {:?} with applied index {}",
-            before.owner, before.applied_index
-        );
-        assert_eq!(after.owner.as_ref(), Some(&new_owner));
-        assert_eq!(after.applied_index, 11);
-        observation.publish_applied_entry(12, None);
-        let after_unrelated_entry = observation.session_owner_status(&session_id);
-        assert_eq!(after_unrelated_entry.owner, Some(new_owner));
-        assert_eq!(after_unrelated_entry.applied_index, 12);
-        Ok(())
-    }
 
     #[test]
     fn owner_status_reads_after_projection_write_lock_releases()

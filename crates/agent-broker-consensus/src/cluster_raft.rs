@@ -127,10 +127,13 @@ impl ClusterRaftConsensusAdapter {
     ///
     /// Returns [`BrokerError`] when shutdown or controller joining fails.
     pub fn shutdown(self) -> Result<(), BrokerError> {
+        // Observers keep the queue open, so even a fail-stopped controller must be told to stop or
+        // the join below would never return.
+        let stopped = self.request(|reply| ControllerRequest::Shutdown { reply });
         let shutdown_result = if self.fail_stopped.load(Ordering::Acquire) {
             Ok(())
         } else {
-            self.request(|reply| ControllerRequest::Shutdown { reply })?
+            stopped.and_then(std::convert::identity)
         };
         drop(self.requests);
         let join_result = self.controller.join().map_err(|_| {
@@ -297,7 +300,40 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
 
-    use super::{CONTROL_QUEUE_CAPACITY, ClusterRaftObserver, ClusterRaftReadinessStatus};
+    use agent_broker_domain::BrokerState;
+
+    use super::controller::ControllerRequest;
+    use super::{
+        CONTROL_QUEUE_CAPACITY, ClusterRaftConsensusAdapter, ClusterRaftObserver,
+        ClusterRaftReadinessStatus, RaftBrokerObservation,
+    };
+
+    #[test]
+    fn fail_stopped_shutdown_joins_the_controller_while_an_observer_is_alive() {
+        let (requests, receiver) = mpsc::sync_channel(CONTROL_QUEUE_CAPACITY);
+        let controller = std::thread::spawn(move || {
+            while let Ok(request) = receiver.recv() {
+                if let ControllerRequest::Shutdown { reply } = request {
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
+            }
+        });
+        let adapter = ClusterRaftConsensusAdapter {
+            node_id: 1,
+            requests,
+            controller,
+            observation: Arc::new(RaftBrokerObservation::new(&BrokerState::default(), None)),
+            fail_stopped: Arc::new(AtomicBool::new(true)),
+        };
+        let observer = adapter.observer();
+
+        assert!(adapter.shutdown().is_ok());
+        assert_eq!(
+            observer.readiness().status(),
+            ClusterRaftReadinessStatus::ConsensusFailStopped
+        );
+    }
 
     #[test]
     fn readiness_fails_closed_when_consensus_fail_stop_is_latched() {

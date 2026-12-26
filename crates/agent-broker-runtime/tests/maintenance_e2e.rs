@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use agent_broker_application::{
     BrokerApplicationService, BrokerError, BrokerErrorCode, ConsensusAdapter,
@@ -13,12 +14,12 @@ use agent_broker_domain::{
     LeaseId, NamespaceId, Revision, TaskId, TaskObjective, TaskResult, Term, TimestampMs,
 };
 use agent_broker_protocol::{
-    BrokerRequest, BrokerRequestDispatcher, BrokerResponse, ClaimTaskRequest, CompleteTaskRequest,
-    DeclaredCapabilities, EnsureConsumerGroupRequest, EnsureNamespaceRequest,
+    BrokerRequest, BrokerRequestDispatcher, BrokerResponse, BrokerWireRequest, ClaimTaskRequest,
+    CompleteTaskRequest, DeclaredCapabilities, EnsureConsumerGroupRequest, EnsureNamespaceRequest,
     JoinConsumerGroupRequest, PublishTaskRequest, RequestId, SuccessPayload,
 };
 use agent_broker_runtime::{
-    LeaderMaintenanceResult, StandaloneMaintenancePolicy, StateOwnerHandle,
+    MaintenanceOutcome, MaintenancePolicy, MaintenanceResult, StateOwnerHandle, spawn_maintenance,
 };
 use agent_broker_storage::{JournalCompactionPolicy, JournaledBrokerStateRepository};
 use tempfile::{TempDir, tempdir};
@@ -72,7 +73,10 @@ fn dispatch(
     request: BrokerRequest,
     observed_at_ms: u64,
 ) -> Result<SuccessPayload, Box<dyn Error>> {
-    match owner.dispatch(request, TimestampMs::new(observed_at_ms))? {
+    match owner.dispatch_wire(
+        BrokerWireRequest::V1(request),
+        TimestampMs::new(observed_at_ms),
+    )? {
         BrokerResponse::Success { result, .. } => Ok(result),
         BrokerResponse::Error { error, .. } => Err(format!(
             "unexpected Broker error {}: {}",
@@ -151,11 +155,15 @@ fn maintenance_reaps_stale_member_and_requeues_owned_lease() -> Result<(), Box<d
         2_000,
     )?;
 
-    let policy =
-        StandaloneMaintenancePolicy::new(24 * 60 * 60 * 1_000, 45_000, 5_000, 1_024, 4, 1_024, 4)?;
+    let policy = MaintenancePolicy::new(24 * 60 * 60 * 1_000, 45_000, 5_000, 1_024, 4, 1_024, 4)?;
     let result = owner.run_maintenance(policy, TimestampMs::new(50_000))?;
-    assert_eq!(result.reaped_stale_members, 1);
-    assert_eq!(result.pruned_completed_tasks, 0);
+    assert_eq!(
+        result,
+        MaintenanceOutcome::Applied(MaintenanceResult {
+            pruned_completed_tasks: 0,
+            reaped_stale_members: 1,
+        })
+    );
 
     let member_b = ConsumerId::new("worker-b")?;
     let joined_b = dispatch(
@@ -254,10 +262,15 @@ fn maintenance_prunes_expired_completed_task_and_releases_identity() -> Result<(
         3_000,
     )?;
 
-    let policy = StandaloneMaintenancePolicy::new(1_000, 1_000_000, 5_000, 1_024, 4, 1_024, 4)?;
+    let policy = MaintenancePolicy::new(1_000, 1_000_000, 5_000, 1_024, 4, 1_024, 4)?;
     let result = owner.run_maintenance(policy, TimestampMs::new(10_000))?;
-    assert_eq!(result.reaped_stale_members, 0);
-    assert_eq!(result.pruned_completed_tasks, 1);
+    assert_eq!(
+        result,
+        MaintenanceOutcome::Applied(MaintenanceResult {
+            pruned_completed_tasks: 1,
+            reaped_stale_members: 0,
+        })
+    );
 
     let republished = dispatch(
         &owner,
@@ -275,10 +288,10 @@ fn maintenance_prunes_expired_completed_task_and_releases_identity() -> Result<(
 
 #[test]
 fn maintenance_policy_rejects_unbounded_or_zero_batches() {
-    assert!(StandaloneMaintenancePolicy::new(0, 0, 99, 1, 1, 1, 1).is_err());
-    assert!(StandaloneMaintenancePolicy::new(0, 0, 100, 0, 1, 1, 1).is_err());
-    assert!(StandaloneMaintenancePolicy::new(0, 0, 100, 1, 65, 1, 1).is_err());
-    assert!(StandaloneMaintenancePolicy::new(0, 0, 100, 1, 1, 4_097, 1).is_err());
+    assert!(MaintenancePolicy::new(0, 0, 99, 1, 1, 1, 1).is_err());
+    assert!(MaintenancePolicy::new(0, 0, 100, 0, 1, 1, 1).is_err());
+    assert!(MaintenancePolicy::new(0, 0, 100, 1, 65, 1, 1).is_err());
+    assert!(MaintenancePolicy::new(0, 0, 100, 1, 1, 4_097, 1).is_err());
 }
 
 #[test]
@@ -291,11 +304,31 @@ fn non_leader_maintenance_tick_skips_without_submitting_mutations() -> Result<()
         BrokerCapacityPolicy::default(),
     );
     let owner = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 4)?;
-    let policy = StandaloneMaintenancePolicy::new(1_000, 1_000, 100, 1, 1, 1, 1)?;
+    let policy = MaintenancePolicy::new(1_000, 1_000, 100, 1, 1, 1, 1)?;
 
-    let result = owner.run_leader_maintenance(policy, TimestampMs::new(10_000))?;
+    let result = owner.run_maintenance(policy, TimestampMs::new(10_000))?;
 
-    assert_eq!(result, LeaderMaintenanceResult::SkippedNotLeader);
+    assert_eq!(result, MaintenanceOutcome::SkippedNotLeader);
     assert_eq!(proposal_count.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn unparked_maintenance_thread_stops_without_waiting_for_its_interval() -> Result<(), Box<dyn Error>>
+{
+    const INTERVAL: Duration = Duration::from_secs(30);
+    let (owner, _directory) = state_owner()?;
+    let policy = MaintenancePolicy::new(1_000, 1_000, 30_000, 1, 1, 1, 1)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
+    let maintenance = spawn_maintenance(owner, policy, Arc::clone(&stop))?;
+
+    stop.store(true, Ordering::Release);
+    maintenance.thread().unpark();
+    maintenance
+        .join()
+        .map_err(|_| "maintenance thread panicked")?;
+
+    assert!(started.elapsed() < INTERVAL);
     Ok(())
 }

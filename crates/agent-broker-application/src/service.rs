@@ -1,15 +1,14 @@
 use agent_broker_domain::commands::{
-    AdvanceTermCommand, BrokerCommand, ClaimTaskCommand, CompleteTaskCommand,
-    EnsureConsumerGroupCommand, EnsureNamespaceCommand, HeartbeatCommand, JoinConsumerGroupCommand,
-    LeaveConsumerGroupCommand, PruneCompletedTasksCommand, PublishTaskCommand,
-    ReapStaleMembersCommand, RecordAuthorityFenceCommand, ReleaseAuthorityFenceCommand,
-    RenewTaskLeaseCommand,
+    BrokerCommand, ClaimTaskCommand, CompleteTaskCommand, EnsureConsumerGroupCommand,
+    EnsureNamespaceCommand, HeartbeatCommand, JoinConsumerGroupCommand, LeaveConsumerGroupCommand,
+    PruneCompletedTasksCommand, PublishTaskCommand, ReapStaleMembersCommand,
+    RecordAuthorityFenceCommand, ReleaseAuthorityFenceCommand, RenewTaskLeaseCommand,
 };
 use agent_broker_domain::results::{
     AuthorityRecordedResult, AuthorityReleasedResult, BrokerMutationResult,
     CompletedTasksPrunedResult, ConsumerGroupResult, HeartbeatResult, NamespaceResult,
     StaleMembersReapedResult, TaskClaimResult, TaskCompletedResult, TaskLeaseRenewedResult,
-    TaskPublishedResult, TermAdvancedResult,
+    TaskPublishedResult,
 };
 use agent_broker_domain::{
     AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision, BrokerCapacityPolicy,
@@ -75,6 +74,9 @@ pub struct CompleteTaskInput {
 }
 
 /// Typed application use-case boundary above consensus and the deterministic state machine.
+///
+/// Client mutations take an optional [`CommandIdentity`]. With an identity, a post-submit deadline
+/// may return `COMMIT_OUTCOME_UNKNOWN`; retry only with the same identity and command content.
 pub struct BrokerApplicationService<C> {
     consensus: C,
     capacity: BrokerCapacityPolicy,
@@ -121,25 +123,6 @@ where
         self.consensus.maintenance_authority()
     }
 
-    /// Submit one validated domain mutation with a durable command identity.
-    ///
-    /// Legacy protocol-v1 use cases continue to call the operation-specific methods below. This
-    /// boundary exists for newer protocol generations that can safely retry an ambiguous
-    /// post-submit consensus response with the same session/sequence identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] for application or consensus rejection. In replicated mode a
-    /// post-submit response deadline may return `COMMIT_OUTCOME_UNKNOWN`; callers must retry only
-    /// with the exact same identity and command content.
-    pub fn propose_identified(
-        &mut self,
-        identity: CommandIdentity,
-        command: BrokerCommand,
-    ) -> Result<BrokerMutationResult, BrokerError> {
-        self.consensus.propose_identified(identity, command)
-    }
-
     /// Acquire command-session ownership through the authoritative consensus path.
     ///
     /// # Errors
@@ -172,18 +155,28 @@ where
         self.consensus.command_session_owner_status(session_id)
     }
 
-    /// Identified variant of [`Self::ensure_namespace`].
+    fn submit(
+        &mut self,
+        identity: Option<CommandIdentity>,
+        command: BrokerCommand,
+    ) -> Result<BrokerMutationResult, BrokerError> {
+        match identity {
+            Some(identity) => self.consensus.propose_identified(identity, command),
+            None => self.consensus.propose(command),
+        }
+    }
+
+    /// Idempotently ensure a namespace using the configured hot-state capacity.
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] under the same conditions as [`Self::ensure_namespace`], including
-    /// `COMMIT_OUTCOME_UNKNOWN` after a post-submit response deadline.
-    pub fn ensure_namespace_identified(
+    /// Returns [`BrokerError`] when consensus or state-machine validation rejects the proposal.
+    pub fn ensure_namespace(
         &mut self,
-        identity: CommandIdentity,
+        identity: Option<CommandIdentity>,
         namespace_id: NamespaceId,
     ) -> Result<NamespaceResult, BrokerError> {
-        expect_namespace(self.propose_identified(
+        expect_namespace(self.submit(
             identity,
             BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
                 namespace_id,
@@ -192,20 +185,20 @@ where
         )?)
     }
 
-    /// Identified variant of [`Self::publish_task`].
+    /// Idempotently publish a Task using configured per-namespace capacity.
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] under the same conditions as [`Self::publish_task`].
-    pub fn publish_task_identified(
+    /// Returns [`BrokerError`] when consensus or state-machine validation rejects the proposal.
+    pub fn publish_task(
         &mut self,
-        identity: CommandIdentity,
+        identity: Option<CommandIdentity>,
         namespace_id: NamespaceId,
         task_id: TaskId,
         objective: TaskObjective,
         created_at_ms: TimestampMs,
     ) -> Result<TaskPublishedResult, BrokerError> {
-        expect_task_published(self.propose_identified(
+        expect_task_published(self.submit(
             identity,
             BrokerCommand::PublishTask(PublishTaskCommand {
                 namespace_id,
@@ -217,18 +210,18 @@ where
         )?)
     }
 
-    /// Identified variant of [`Self::ensure_consumer_group`].
+    /// Idempotently ensure a Consumer Group using configured per-namespace capacity.
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] under the same conditions as [`Self::ensure_consumer_group`].
-    pub fn ensure_consumer_group_identified(
+    /// Returns [`BrokerError`] when consensus or state-machine validation rejects the proposal.
+    pub fn ensure_consumer_group(
         &mut self,
-        identity: CommandIdentity,
+        identity: Option<CommandIdentity>,
         namespace_id: NamespaceId,
         group_id: ConsumerGroupId,
     ) -> Result<ConsumerGroupResult, BrokerError> {
-        expect_consumer_group(self.propose_identified(
+        expect_consumer_group(self.submit(
             identity,
             BrokerCommand::EnsureConsumerGroup(EnsureConsumerGroupCommand {
                 namespace_id,
@@ -238,20 +231,21 @@ where
         )?)
     }
 
-    /// Identified variant of [`Self::join_consumer_group`].
+    /// Join or idempotently refresh one Consumer Group member.
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] under the same conditions as [`Self::join_consumer_group`].
-    pub fn join_consumer_group_identified(
+    /// Returns [`BrokerError`] for missing groups, capability conflicts, capacity, or consensus
+    /// failures.
+    pub fn join_consumer_group(
         &mut self,
-        identity: CommandIdentity,
+        identity: Option<CommandIdentity>,
         group_id: ConsumerGroupId,
         member_id: ConsumerId,
         capabilities: Capabilities,
         now_ms: TimestampMs,
     ) -> Result<ConsumerGroupResult, BrokerError> {
-        expect_consumer_group(self.propose_identified(
+        expect_consumer_group(self.submit(
             identity,
             BrokerCommand::JoinConsumerGroup(JoinConsumerGroupCommand {
                 group_id,
@@ -263,20 +257,20 @@ where
         )?)
     }
 
-    /// Identified variant of [`Self::heartbeat`].
+    /// Record a member heartbeat against the current Consumer Group generation.
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] under the same conditions as [`Self::heartbeat`].
-    pub fn heartbeat_identified(
+    /// Returns [`BrokerError`] for stale generations, missing members/groups, or consensus errors.
+    pub fn heartbeat(
         &mut self,
-        identity: CommandIdentity,
+        identity: Option<CommandIdentity>,
         group_id: ConsumerGroupId,
         member_id: ConsumerId,
         expected_generation: Generation,
         now_ms: TimestampMs,
     ) -> Result<HeartbeatResult, BrokerError> {
-        expect_heartbeat(self.propose_identified(
+        expect_heartbeat(self.submit(
             identity,
             BrokerCommand::Heartbeat(HeartbeatCommand {
                 group_id,
@@ -287,216 +281,6 @@ where
         )?)
     }
 
-    /// Identified variant of [`Self::leave_consumer_group`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] under the same conditions as [`Self::leave_consumer_group`].
-    pub fn leave_consumer_group_identified(
-        &mut self,
-        identity: CommandIdentity,
-        group_id: ConsumerGroupId,
-        member_id: ConsumerId,
-        expected_generation: Generation,
-    ) -> Result<ConsumerGroupResult, BrokerError> {
-        expect_consumer_group(self.propose_identified(
-            identity,
-            BrokerCommand::LeaveConsumerGroup(LeaveConsumerGroupCommand {
-                group_id,
-                member_id,
-                expected_generation,
-            }),
-        )?)
-    }
-
-    /// Identified variant of [`Self::claim_task`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] under the same conditions as [`Self::claim_task`].
-    pub fn claim_task_identified(
-        &mut self,
-        identity: CommandIdentity,
-        input: ClaimTaskInput,
-    ) -> Result<TaskClaimResult, BrokerError> {
-        expect_task_claim(self.propose_identified(
-            identity,
-            BrokerCommand::ClaimTask(ClaimTaskCommand {
-                group_id: input.group_id,
-                member_id: input.member_id,
-                expected_term: input.expected_term,
-                expected_generation: input.expected_generation,
-                lease_id: input.lease_id,
-                now_ms: input.now_ms,
-                lease_duration_ms: input.lease_duration.get(),
-            }),
-        )?)
-    }
-
-    /// Identified variant of [`Self::renew_task_lease`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] under the same conditions as [`Self::renew_task_lease`].
-    pub fn renew_task_lease_identified(
-        &mut self,
-        identity: CommandIdentity,
-        input: RenewTaskLeaseInput,
-    ) -> Result<TaskLeaseRenewedResult, BrokerError> {
-        expect_task_lease_renewed(self.propose_identified(
-            identity,
-            BrokerCommand::RenewTaskLease(RenewTaskLeaseCommand {
-                task_id: input.task_id,
-                group_id: input.group_id,
-                member_id: input.member_id,
-                expected_term: input.expected_term,
-                expected_generation: input.expected_generation,
-                expected_lease_epoch: input.expected_lease_epoch,
-                lease_id: input.lease_id,
-                now_ms: input.now_ms,
-                lease_duration_ms: input.lease_duration.get(),
-            }),
-        )?)
-    }
-
-    /// Identified variant of [`Self::complete_task`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] under the same conditions as [`Self::complete_task`].
-    pub fn complete_task_identified(
-        &mut self,
-        identity: CommandIdentity,
-        input: CompleteTaskInput,
-    ) -> Result<TaskCompletedResult, BrokerError> {
-        expect_task_completed(self.propose_identified(
-            identity,
-            BrokerCommand::CompleteTask(CompleteTaskCommand {
-                task_id: input.task_id,
-                group_id: input.group_id,
-                member_id: input.member_id,
-                expected_term: input.expected_term,
-                expected_generation: input.expected_generation,
-                expected_lease_epoch: input.expected_lease_epoch,
-                lease_id: input.lease_id,
-                result: input.result,
-                completed_at_ms: input.completed_at_ms,
-            }),
-        )?)
-    }
-
-    /// Return the underlying consensus adapter, for runtime composition/shutdown only.
-    #[must_use]
-    pub fn into_consensus(self) -> C {
-        self.consensus
-    }
-
-    /// Idempotently ensure a namespace using the configured hot-state capacity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] when consensus or state-machine validation rejects the proposal.
-    pub fn ensure_namespace(
-        &mut self,
-        namespace_id: NamespaceId,
-    ) -> Result<NamespaceResult, BrokerError> {
-        expect_namespace(self.consensus.propose(BrokerCommand::EnsureNamespace(
-            EnsureNamespaceCommand {
-                namespace_id,
-                max_namespaces: self.capacity.max_namespaces(),
-            },
-        ))?)
-    }
-
-    /// Idempotently publish a Task using configured per-namespace capacity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] when consensus or state-machine validation rejects the proposal.
-    pub fn publish_task(
-        &mut self,
-        namespace_id: NamespaceId,
-        task_id: TaskId,
-        objective: TaskObjective,
-        created_at_ms: TimestampMs,
-    ) -> Result<TaskPublishedResult, BrokerError> {
-        expect_task_published(self.consensus.propose(BrokerCommand::PublishTask(
-            PublishTaskCommand {
-                namespace_id,
-                task_id,
-                objective,
-                created_at_ms,
-                max_namespace_tasks: self.capacity.max_tasks_per_namespace(),
-            },
-        ))?)
-    }
-
-    /// Idempotently ensure a Consumer Group using configured per-namespace capacity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] when consensus or state-machine validation rejects the proposal.
-    pub fn ensure_consumer_group(
-        &mut self,
-        namespace_id: NamespaceId,
-        group_id: ConsumerGroupId,
-    ) -> Result<ConsumerGroupResult, BrokerError> {
-        expect_consumer_group(self.consensus.propose(BrokerCommand::EnsureConsumerGroup(
-            EnsureConsumerGroupCommand {
-                namespace_id,
-                group_id,
-                max_namespace_groups: self.capacity.max_groups_per_namespace(),
-            },
-        ))?)
-    }
-
-    /// Join or idempotently refresh one Consumer Group member.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] for missing groups, capability conflicts, capacity, or consensus
-    /// failures.
-    pub fn join_consumer_group(
-        &mut self,
-        group_id: ConsumerGroupId,
-        member_id: ConsumerId,
-        capabilities: Capabilities,
-        now_ms: TimestampMs,
-    ) -> Result<ConsumerGroupResult, BrokerError> {
-        expect_consumer_group(self.consensus.propose(BrokerCommand::JoinConsumerGroup(
-            JoinConsumerGroupCommand {
-                group_id,
-                member_id,
-                capabilities,
-                now_ms,
-                max_group_members: self.capacity.max_members_per_group(),
-            },
-        ))?)
-    }
-
-    /// Record a member heartbeat against the current Consumer Group generation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] for stale generations, missing members/groups, or consensus errors.
-    pub fn heartbeat(
-        &mut self,
-        group_id: ConsumerGroupId,
-        member_id: ConsumerId,
-        expected_generation: Generation,
-        now_ms: TimestampMs,
-    ) -> Result<HeartbeatResult, BrokerError> {
-        expect_heartbeat(
-            self.consensus
-                .propose(BrokerCommand::Heartbeat(HeartbeatCommand {
-                    group_id,
-                    member_id,
-                    expected_generation,
-                    now_ms,
-                }))?,
-        )
-    }
-
     /// Leave a member from the current Consumer Group generation.
     ///
     /// # Errors
@@ -504,17 +288,19 @@ where
     /// Returns [`BrokerError`] for stale generations, missing members/groups, or consensus errors.
     pub fn leave_consumer_group(
         &mut self,
+        identity: Option<CommandIdentity>,
         group_id: ConsumerGroupId,
         member_id: ConsumerId,
         expected_generation: Generation,
     ) -> Result<ConsumerGroupResult, BrokerError> {
-        expect_consumer_group(self.consensus.propose(BrokerCommand::LeaveConsumerGroup(
-            LeaveConsumerGroupCommand {
+        expect_consumer_group(self.submit(
+            identity,
+            BrokerCommand::LeaveConsumerGroup(LeaveConsumerGroupCommand {
                 group_id,
                 member_id,
                 expected_generation,
-            },
-        ))?)
+            }),
+        )?)
     }
 
     /// Reap a bounded number of globally stale members.
@@ -541,19 +327,23 @@ where
     ///
     /// Returns [`BrokerError`] for stale fencing, conflicts, missing membership, or consensus
     /// failures.
-    pub fn claim_task(&mut self, input: ClaimTaskInput) -> Result<TaskClaimResult, BrokerError> {
-        expect_task_claim(
-            self.consensus
-                .propose(BrokerCommand::ClaimTask(ClaimTaskCommand {
-                    group_id: input.group_id,
-                    member_id: input.member_id,
-                    expected_term: input.expected_term,
-                    expected_generation: input.expected_generation,
-                    lease_id: input.lease_id,
-                    now_ms: input.now_ms,
-                    lease_duration_ms: input.lease_duration.get(),
-                }))?,
-        )
+    pub fn claim_task(
+        &mut self,
+        identity: Option<CommandIdentity>,
+        input: ClaimTaskInput,
+    ) -> Result<TaskClaimResult, BrokerError> {
+        expect_task_claim(self.submit(
+            identity,
+            BrokerCommand::ClaimTask(ClaimTaskCommand {
+                group_id: input.group_id,
+                member_id: input.member_id,
+                expected_term: input.expected_term,
+                expected_generation: input.expected_generation,
+                lease_id: input.lease_id,
+                now_ms: input.now_ms,
+                lease_duration_ms: input.lease_duration.get(),
+            }),
+        )?)
     }
 
     /// Renew one matching active Task lease.
@@ -563,10 +353,12 @@ where
     /// Returns [`BrokerError`] for stale fencing, missing resources, or consensus failures.
     pub fn renew_task_lease(
         &mut self,
+        identity: Option<CommandIdentity>,
         input: RenewTaskLeaseInput,
     ) -> Result<TaskLeaseRenewedResult, BrokerError> {
-        expect_task_lease_renewed(self.consensus.propose(BrokerCommand::RenewTaskLease(
-            RenewTaskLeaseCommand {
+        expect_task_lease_renewed(self.submit(
+            identity,
+            BrokerCommand::RenewTaskLease(RenewTaskLeaseCommand {
                 task_id: input.task_id,
                 group_id: input.group_id,
                 member_id: input.member_id,
@@ -576,8 +368,8 @@ where
                 lease_id: input.lease_id,
                 now_ms: input.now_ms,
                 lease_duration_ms: input.lease_duration.get(),
-            },
-        ))?)
+            }),
+        )?)
     }
 
     /// Complete one matching active Task lease.
@@ -588,10 +380,12 @@ where
     /// failures.
     pub fn complete_task(
         &mut self,
+        identity: Option<CommandIdentity>,
         input: CompleteTaskInput,
     ) -> Result<TaskCompletedResult, BrokerError> {
-        expect_task_completed(self.consensus.propose(BrokerCommand::CompleteTask(
-            CompleteTaskCommand {
+        expect_task_completed(self.submit(
+            identity,
+            BrokerCommand::CompleteTask(CompleteTaskCommand {
                 task_id: input.task_id,
                 group_id: input.group_id,
                 member_id: input.member_id,
@@ -601,8 +395,8 @@ where
                 lease_id: input.lease_id,
                 result: input.result,
                 completed_at_ms: input.completed_at_ms,
-            },
-        ))?)
+            }),
+        )?)
     }
 
     /// Prune a bounded number of retained completed Tasks.
@@ -621,25 +415,6 @@ where
                 max_tasks: max_tasks.get(),
             }),
         )?)
-    }
-
-    /// Advance the Broker term through the consensus authority boundary.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] when the expected term is stale, the new term is not increasing, or
-    /// consensus rejects the proposal.
-    pub fn advance_term(
-        &mut self,
-        expected_term: Term,
-        new_term: Term,
-    ) -> Result<TermAdvancedResult, BrokerError> {
-        expect_term_advanced(self.consensus.propose(BrokerCommand::AdvanceTerm(
-            AdvanceTermCommand {
-                expected_term,
-                new_term,
-            },
-        ))?)
     }
 
     /// Record or supersede a generic authority fence with the caller's exact monotonic `revision`.
@@ -751,12 +526,6 @@ expect_result!(
     CompletedTasksPruned,
     CompletedTasksPrunedResult,
     "CompletedTasksPruned"
-);
-expect_result!(
-    expect_term_advanced,
-    TermAdvanced,
-    TermAdvancedResult,
-    "TermAdvanced"
 );
 expect_result!(
     expect_authority_recorded,

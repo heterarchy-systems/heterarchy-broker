@@ -1,5 +1,4 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
 
 use crate::commands::{
     ClaimTaskCommand, CompleteTaskCommand, PruneCompletedTasksCommand, PublishTaskCommand,
@@ -10,11 +9,18 @@ use crate::results::{
     TaskLeaseRenewedResult, TaskPublishedResult,
 };
 use crate::{
-    CompletionOutcome, ConsumerGroupId, ConsumerId, LeaseFence, LeaseGrant, NamespaceId, Task,
-    TaskId, TaskState, TaskStatus, TaskTransitionError, TimestampMs,
+    CompletionOutcome, ConsumerGroupId, ConsumerId, LeaseFence, LeaseGrant, LeasedTask,
+    NamespaceId, Task, TaskId, TaskState, TaskStatus, TaskTransitionError, TimestampMs,
 };
 
 use super::{BrokerStateMachine, StateMachineError};
+
+fn active_lease(task: &Task) -> Option<&LeasedTask> {
+    match task.state() {
+        TaskState::Leased(lease) => Some(lease),
+        TaskState::Queued(_) | TaskState::Completed(_) => None,
+    }
+}
 
 impl BrokerStateMachine {
     pub(super) fn publish_task(
@@ -85,11 +91,11 @@ impl BrokerStateMachine {
         command: ClaimTaskCommand,
     ) -> Result<TaskClaimResult, StateMachineError> {
         self.require_term(command.expected_term)?;
-        let (namespace_id, generation) = self.require_group_member(
-            &command.group_id,
-            &command.member_id,
-            command.expected_generation,
-        )?;
+        let group = self.group(&command.group_id)?;
+        group.require_generation(command.expected_generation)?;
+        group.require_member(&command.member_id)?;
+        let namespace_id = group.namespace_id().clone();
+        let generation = group.generation();
 
         if let Some(existing_task_id) = self.active_lease_tasks.get(&command.lease_id) {
             let task = self
@@ -115,6 +121,12 @@ impl BrokerStateMachine {
                 });
             }
             return Err(StateMachineError::LeaseIdConflict(command.lease_id));
+        }
+
+        if self.has_claimable_task(&namespace_id, command.now_ms) {
+            // An overflow must fail before a lease is recovered or a Task leaves the ready queue.
+            Self::checked_deadline(command.now_ms, command.lease_duration_ms)?;
+            self.state.revision.next()?;
         }
 
         let recovered = self.recover_expired_leases(&namespace_id, command.now_ms)?;
@@ -170,11 +182,7 @@ impl BrokerStateMachine {
         self.lease_expirations
             .entry(namespace_id)
             .or_default()
-            .push(Reverse((
-                expires_at_ms,
-                task_id.clone(),
-                claimed.lease_epoch,
-            )));
+            .insert((expires_at_ms, task_id.clone()));
         self.changed_tasks.insert(task_id);
         self.state.revision = next_global_revision;
 
@@ -190,45 +198,36 @@ impl BrokerStateMachine {
         command: RenewTaskLeaseCommand,
     ) -> Result<TaskLeaseRenewedResult, StateMachineError> {
         self.require_term(command.expected_term)?;
-        self.require_current_group_member(&command.group_id, &command.member_id)?;
+        self.group(&command.group_id)?
+            .require_member(&command.member_id)?;
         let expires_at_ms = Self::checked_deadline(command.now_ms, command.lease_duration_ms)?;
         let next_global_revision = self.state.revision.next()?;
-        let (namespace_id, task_revision, lease_epoch) = {
-            let task = self
-                .state
-                .tasks
-                .get_mut(&command.task_id)
-                .ok_or_else(|| StateMachineError::TaskNotFound(command.task_id.clone()))?;
-            let namespace_id = task.namespace_id().clone();
-            task.renew(
-                LeaseFence::new(
-                    &command.lease_id,
-                    &command.member_id,
-                    &command.group_id,
-                    command.expected_generation,
-                    command.expected_lease_epoch,
-                    command.now_ms,
-                ),
-                expires_at_ms,
-            )?;
-            let TaskState::Leased(lease) = task.state() else {
-                return Err(StateMachineError::TaskTransition(
-                    TaskTransitionError::NotLeased {
-                        status: task.status(),
-                    },
-                ));
-            };
-            (namespace_id, task.revision(), lease.lease_epoch())
-        };
-
-        self.lease_expirations
-            .entry(namespace_id)
-            .or_default()
-            .push(Reverse((
-                expires_at_ms,
-                command.task_id.clone(),
-                lease_epoch,
-            )));
+        let task = self
+            .state
+            .tasks
+            .get_mut(&command.task_id)
+            .ok_or_else(|| StateMachineError::TaskNotFound(command.task_id.clone()))?;
+        let previous_expires_at_ms = active_lease(task).map(LeasedTask::expires_at_ms);
+        task.renew(
+            LeaseFence::new(
+                &command.lease_id,
+                &command.member_id,
+                &command.group_id,
+                command.expected_generation,
+                command.expected_lease_epoch,
+                command.now_ms,
+            ),
+            expires_at_ms,
+        )?;
+        let task_revision = task.revision();
+        let expirations = self
+            .lease_expirations
+            .entry(task.namespace_id().clone())
+            .or_default();
+        if let Some(previous_expires_at_ms) = previous_expires_at_ms {
+            expirations.remove(&(previous_expires_at_ms, command.task_id.clone()));
+        }
+        expirations.insert((expires_at_ms, command.task_id.clone()));
         self.changed_tasks.insert(command.task_id.clone());
         self.state.revision = next_global_revision;
         Ok(TaskLeaseRenewedResult {
@@ -236,7 +235,7 @@ impl BrokerStateMachine {
             task_id: command.task_id,
             task_revision,
             lease_id: command.lease_id,
-            lease_epoch,
+            lease_epoch: command.expected_lease_epoch,
             lease_expires_at_ms: expires_at_ms,
             generation: command.expected_generation,
         })
@@ -247,33 +246,34 @@ impl BrokerStateMachine {
         command: CompleteTaskCommand,
     ) -> Result<TaskCompletedResult, StateMachineError> {
         self.require_term(command.expected_term)?;
-        self.require_current_group_member(&command.group_id, &command.member_id)?;
+        self.group(&command.group_id)?
+            .require_member(&command.member_id)?;
         let next_global_revision = self.state.revision.next()?;
-        let (outcome, task_revision, status) = {
-            let task = self
-                .state
-                .tasks
-                .get_mut(&command.task_id)
-                .ok_or_else(|| StateMachineError::TaskNotFound(command.task_id.clone()))?;
-            let outcome = task.complete(
-                LeaseFence::new(
-                    &command.lease_id,
-                    &command.member_id,
-                    &command.group_id,
-                    command.expected_generation,
-                    command.expected_lease_epoch,
-                    command.completed_at_ms,
-                ),
-                command.result,
-            )?;
-            (outcome, task.revision(), task.status())
-        };
+        let task = self
+            .state
+            .tasks
+            .get_mut(&command.task_id)
+            .ok_or_else(|| StateMachineError::TaskNotFound(command.task_id.clone()))?;
+        let finished_lease = active_lease(task).cloned();
+        let outcome = task.complete(
+            LeaseFence::new(
+                &command.lease_id,
+                &command.member_id,
+                &command.group_id,
+                command.expected_generation,
+                command.expected_lease_epoch,
+                command.completed_at_ms,
+            ),
+            command.result,
+        )?;
+        let task_revision = task.revision();
+        let status = task.status();
+        let namespace_id = task.namespace_id().clone();
 
-        if outcome == CompletionOutcome::Completed {
-            self.active_lease_tasks.remove(&command.lease_id);
-            self.remove_member_lease_task(&command.group_id, &command.member_id, &command.task_id);
+        if let (CompletionOutcome::Completed, Some(lease)) = (outcome, finished_lease) {
+            self.unindex_lease(&namespace_id, &command.task_id, &lease);
             self.completed_tasks
-                .push(Reverse((command.completed_at_ms, command.task_id.clone())));
+                .insert((command.completed_at_ms, command.task_id.clone()));
             self.changed_tasks.insert(command.task_id.clone());
             self.state.revision = next_global_revision;
         }
@@ -293,81 +293,26 @@ impl BrokerStateMachine {
             return Err(StateMachineError::InvalidCapacity { field: "max_tasks" });
         }
 
-        let mut probe = self.completed_tasks.clone();
-        let mut selected = Vec::new();
-        while selected.len() < command.max_tasks {
-            let Some(Reverse((completed_at_ms, task_id))) = probe.pop() else {
-                break;
-            };
-            if completed_at_ms > command.completed_before_ms {
-                break;
-            }
-            let Some(task) = self.state.tasks.get(&task_id) else {
-                continue;
-            };
-            let TaskState::Completed(completed) = task.state() else {
-                continue;
-            };
-            if completed.completed_at_ms() == completed_at_ms {
-                selected.push((completed_at_ms, task_id, task.namespace_id().clone()));
-            }
+        let selected = self
+            .completed_tasks
+            .iter()
+            .take_while(|(completed_at_ms, _)| *completed_at_ms <= command.completed_before_ms)
+            .take(command.max_tasks)
+            .cloned()
+            .collect::<Vec<_>>();
+        if !selected.is_empty() {
+            self.state.revision = self.state.revision.next()?;
         }
-        if selected.is_empty() {
-            return Ok(CompletedTasksPrunedResult {
-                metadata: self.metadata(),
-                pruned_count: 0,
-            });
-        }
-
-        let mut per_namespace = BTreeMap::<NamespaceId, usize>::new();
-        for (_, _, namespace_id) in &selected {
-            *per_namespace.entry(namespace_id.clone()).or_default() += 1;
-        }
-        for (namespace_id, selected_count) in &per_namespace {
-            let current_count = self
-                .namespace_task_counts
-                .get(namespace_id)
-                .copied()
-                .unwrap_or(0);
-            if current_count < *selected_count {
-                return Err(StateMachineError::TaskCountUnderflow(namespace_id.clone()));
+        let pruned_count = selected.len();
+        for entry in selected {
+            self.completed_tasks.remove(&entry);
+            let (_, task_id) = entry;
+            if let Some(task) = self.state.tasks.remove(&task_id)
+                && let Some(count) = self.namespace_task_counts.get_mut(task.namespace_id())
+            {
+                *count -= 1;
             }
-        }
-        let next_global_revision = self.state.revision.next()?;
-
-        let mut pruned_count = 0;
-        while pruned_count < selected.len() {
-            let Some(Reverse((completed_at_ms, task_id))) = self.completed_tasks.pop() else {
-                break;
-            };
-            if completed_at_ms > command.completed_before_ms {
-                self.completed_tasks
-                    .push(Reverse((completed_at_ms, task_id)));
-                break;
-            }
-            let namespace_id = self.state.tasks.get(&task_id).and_then(|task| {
-                let TaskState::Completed(completed) = task.state() else {
-                    return None;
-                };
-                (completed.completed_at_ms() == completed_at_ms)
-                    .then(|| task.namespace_id().clone())
-            });
-            let Some(namespace_id) = namespace_id else {
-                continue;
-            };
-            self.state.tasks.remove(&task_id);
-            let current_count = self
-                .namespace_task_counts
-                .get(&namespace_id)
-                .copied()
-                .ok_or_else(|| StateMachineError::TaskCountUnderflow(namespace_id.clone()))?;
-            self.namespace_task_counts
-                .insert(namespace_id, current_count - 1);
             self.deleted_tasks.insert(task_id);
-            pruned_count += 1;
-        }
-        if pruned_count > 0 {
-            self.state.revision = next_global_revision;
         }
         Ok(CompletedTasksPrunedResult {
             metadata: self.metadata(),
@@ -384,6 +329,24 @@ impl BrokerStateMachine {
             .checked_add(duration_ms)
             .map(TimestampMs::new)
             .ok_or(StateMachineError::TimestampOverflow)
+    }
+
+    /// Whether a claim at `now_ms` would find a ready Task or an expired lease to recover.
+    fn has_claimable_task(&self, namespace_id: &NamespaceId, now_ms: TimestampMs) -> bool {
+        let is_queued = |task_id| {
+            self.state
+                .tasks
+                .get(task_id)
+                .is_some_and(|task| task.status() == TaskStatus::Queued)
+        };
+        self.ready_tasks
+            .get(namespace_id)
+            .is_some_and(|heap| heap.iter().any(|Reverse((_, task_id))| is_queued(task_id)))
+            || self
+                .lease_expirations
+                .get(namespace_id)
+                .and_then(|expirations| expirations.first())
+                .is_some_and(|(expires_at_ms, _)| *expires_at_ms <= now_ms)
     }
 
     fn pop_ready_task(&mut self, namespace_id: &NamespaceId) -> Option<TaskId> {
@@ -406,75 +369,62 @@ impl BrokerStateMachine {
         namespace_id: &NamespaceId,
         now_ms: TimestampMs,
     ) -> Result<usize, StateMachineError> {
-        let Some(heap) = self.lease_expirations.get_mut(namespace_id) else {
+        let Some(expirations) = self.lease_expirations.get(namespace_id) else {
             return Ok(0);
         };
-        let mut candidates = BTreeSet::new();
-        while let Some(Reverse((expires_at_ms, task_id, lease_epoch))) = heap.peek().cloned() {
-            if expires_at_ms > now_ms {
-                break;
-            }
-            heap.pop();
-            let Some(task) = self.state.tasks.get(&task_id) else {
-                continue;
-            };
-            let TaskState::Leased(lease) = task.state() else {
-                continue;
-            };
-            if lease.lease_epoch() == lease_epoch && lease.expires_at_ms() == expires_at_ms {
-                candidates.insert(task_id);
-            }
-        }
+        let expired = expirations
+            .iter()
+            .take_while(|(expires_at_ms, _)| *expires_at_ms <= now_ms)
+            .map(|(_, task_id)| task_id.clone())
+            .collect::<Vec<_>>();
         let mut recovered = 0;
-        for task_id in candidates {
-            let lease_identity = self.state.tasks.get(&task_id).and_then(|task| {
-                let TaskState::Leased(lease) = task.state() else {
-                    return None;
-                };
-                Some((
-                    lease.lease_id().clone(),
-                    lease.group_id().clone(),
-                    lease.owner_member_id().clone(),
-                    task.created_at_ms(),
-                ))
-            });
-            let Some((lease_id, group_id, member_id, created_at_ms)) = lease_identity else {
-                continue;
-            };
-            let requeued = self
-                .state
-                .tasks
-                .get_mut(&task_id)
-                .ok_or_else(|| StateMachineError::TaskNotFound(task_id.clone()))?
-                .requeue_if_expired(now_ms)?;
-            if !requeued {
-                continue;
+        for task_id in expired {
+            if self.requeue_task(&task_id, |task| task.requeue_if_expired(now_ms))? {
+                recovered += 1;
             }
-            self.active_lease_tasks.remove(&lease_id);
-            self.remove_member_lease_task(&group_id, &member_id, &task_id);
-            self.ready_tasks
-                .entry(namespace_id.clone())
-                .or_default()
-                .push(Reverse((created_at_ms, task_id.clone())));
-            self.changed_tasks.insert(task_id);
-            recovered += 1;
         }
         Ok(recovered)
     }
 
-    fn remove_member_lease_task(
+    /// Apply one requeue transition and move the Task from the lease indexes to the ready queue.
+    fn requeue_task(
         &mut self,
-        group_id: &ConsumerGroupId,
-        member_id: &ConsumerId,
         task_id: &TaskId,
-    ) {
-        let key = (group_id.clone(), member_id.clone());
-        let should_remove = self.member_lease_tasks.get_mut(&key).is_some_and(|tasks| {
+        requeue: impl FnOnce(&mut Task) -> Result<bool, TaskTransitionError>,
+    ) -> Result<bool, StateMachineError> {
+        let task = self
+            .state
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| StateMachineError::TaskNotFound(task_id.clone()))?;
+        let Some(lease) = active_lease(task).cloned() else {
+            return Ok(false);
+        };
+        if !requeue(task)? {
+            return Ok(false);
+        }
+        let namespace_id = task.namespace_id().clone();
+        let created_at_ms = task.created_at_ms();
+        self.unindex_lease(&namespace_id, task_id, &lease);
+        self.ready_tasks
+            .entry(namespace_id)
+            .or_default()
+            .push(Reverse((created_at_ms, task_id.clone())));
+        self.changed_tasks.insert(task_id.clone());
+        Ok(true)
+    }
+
+    fn unindex_lease(&mut self, namespace_id: &NamespaceId, task_id: &TaskId, lease: &LeasedTask) {
+        self.active_lease_tasks.remove(lease.lease_id());
+        if let Some(expirations) = self.lease_expirations.get_mut(namespace_id) {
+            expirations.remove(&(lease.expires_at_ms(), task_id.clone()));
+        }
+        let member = (lease.group_id().clone(), lease.owner_member_id().clone());
+        if let Some(tasks) = self.member_lease_tasks.get_mut(&member) {
             tasks.remove(task_id);
-            tasks.is_empty()
-        });
-        if should_remove {
-            self.member_lease_tasks.remove(&key);
+            if tasks.is_empty() {
+                self.member_lease_tasks.remove(&member);
+            }
         }
     }
 
@@ -488,13 +438,7 @@ impl BrokerStateMachine {
             return Ok(());
         };
         for task_id in task_ids {
-            let Some(task) = self.state.tasks.get(task_id) else {
-                continue;
-            };
-            let TaskState::Leased(lease) = task.state() else {
-                continue;
-            };
-            if lease.group_id() == group_id && lease.owner_member_id() == member_id {
+            if let Some(task) = self.state.tasks.get(task_id) {
                 task.revision().next()?;
             }
         }
@@ -505,47 +449,13 @@ impl BrokerStateMachine {
         &mut self,
         group_id: &ConsumerGroupId,
         member_id: &ConsumerId,
-    ) -> Result<usize, StateMachineError> {
-        let key = (group_id.clone(), member_id.clone());
-        let task_ids = self.member_lease_tasks.remove(&key).unwrap_or_default();
-        let mut requeued = 0;
-        for task_id in task_ids {
-            let lease_identity = self.state.tasks.get(&task_id).and_then(|task| {
-                let TaskState::Leased(lease) = task.state() else {
-                    return None;
-                };
-                if lease.group_id() != group_id || lease.owner_member_id() != member_id {
-                    return None;
-                }
-                Some((lease.lease_id().clone(), task.created_at_ms()))
-            });
-            let Some((lease_id, created_at_ms)) = lease_identity else {
-                continue;
-            };
-            let did_requeue = self
-                .state
-                .tasks
-                .get_mut(&task_id)
-                .ok_or_else(|| StateMachineError::TaskNotFound(task_id.clone()))?
-                .requeue_for_member(group_id, member_id)?;
-            if !did_requeue {
-                continue;
-            }
-            self.active_lease_tasks.remove(&lease_id);
-            let namespace_id = self
-                .state
-                .tasks
-                .get(&task_id)
-                .ok_or_else(|| StateMachineError::TaskNotFound(task_id.clone()))?
-                .namespace_id()
-                .clone();
-            self.ready_tasks
-                .entry(namespace_id)
-                .or_default()
-                .push(Reverse((created_at_ms, task_id.clone())));
-            self.changed_tasks.insert(task_id);
-            requeued += 1;
+    ) -> Result<(), StateMachineError> {
+        let member = (group_id.clone(), member_id.clone());
+        for task_id in self.member_lease_tasks.remove(&member).unwrap_or_default() {
+            self.requeue_task(&task_id, |task| {
+                task.requeue_for_member(group_id, member_id)
+            })?;
         }
-        Ok(requeued)
+        Ok(())
     }
 }

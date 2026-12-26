@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -17,22 +17,14 @@ use agent_broker_domain::{
     TaskObjective, TaskResult, Term,
 };
 use agent_broker_protocol::{
-    AuthorityRecordRequestV3, AuthorityReleaseRequestV3, OwnerAcquisitionRequestV3,
-    OwnerIdentifiedBrokerRequestV3, decode_authority_record_response_with_limit,
-    decode_authority_release_response_with_limit, decode_owner_acquisition_response_with_limit,
-    decode_owner_mutation_response_with_limit, encode_authority_record_request_with_limit,
-    encode_authority_release_request_with_limit, encode_owner_acquisition_request_with_limit,
-    encode_owner_mutation_request_with_limit,
-};
-use agent_broker_protocol::{
-    BrokerRequest, ClaimTaskRequest, CompleteTaskRequest, DeclaredCapabilities,
-    EnsureConsumerGroupRequest, EnsureNamespaceRequest, HealthRequest, HeartbeatRequest,
-    IdentifiedBrokerRequest, JoinConsumerGroupRequest, LeaveConsumerGroupRequest, Operation,
-    PublishTaskRequest, RenewTaskLeaseRequest, RequestId, ResponseDecodeError, SuccessPayload,
-    decode_response_for_operation_with_limit, decode_response_v2_for_operation_with_limit,
-    encode_identified_request, encode_request,
+    AuthorityRecordRequestV3, AuthorityReleaseRequestV3, BrokerRequest, ClaimTaskRequest,
+    CompleteTaskRequest, DeclaredCapabilities, EnsureConsumerGroupRequest, EnsureNamespaceRequest,
+    HealthRequest, HeartbeatRequest, JoinConsumerGroupRequest, LeaveConsumerGroupRequest,
+    Operation, OwnerAcquisitionRequestV3, ProtocolCodecError, PublishTaskRequest,
+    RenewTaskLeaseRequest, RequestId, SuccessPayload,
 };
 
+use crate::exchange::{self, Exchange, invalid_request, outcome};
 use crate::session_store::{DurableClientSessionStore, ReservedCommand};
 use crate::{ClientError, ClientSessionStoreError, DurableExecutionError};
 
@@ -87,31 +79,23 @@ impl BrokerClientConfig {
     /// range or the address is not loopback.
     pub fn validate(self) -> Result<Self, ClientError> {
         if !self.address.ip().is_loopback() {
-            return Err(ClientError::Protocol(
-                agent_broker_protocol::ProtocolCodecError::InvalidRequest(
-                    "Broker client address must be loopback-only.".to_owned(),
-                ),
+            return Err(invalid_request(
+                "Broker client address must be loopback-only.",
             ));
         }
         if !(MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&self.max_response_frame_bytes) {
-            return Err(ClientError::Protocol(
-                agent_broker_protocol::ProtocolCodecError::InvalidRequest(
-                    "max_response_frame_bytes must be between 4096 and 1048576.".to_owned(),
-                ),
+            return Err(invalid_request(
+                "max_response_frame_bytes must be between 4096 and 1048576.",
             ));
         }
         if self.timeout.is_zero() {
-            return Err(ClientError::Protocol(
-                agent_broker_protocol::ProtocolCodecError::InvalidRequest(
-                    "Broker client timeout must be positive.".to_owned(),
-                ),
-            ));
+            return Err(invalid_request("Broker client timeout must be positive."));
         }
         Ok(self)
     }
 }
 
-/// Typed claim parameters that become one protocol-v1 request without local clock fields.
+/// Typed claim parameters.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ClaimInput {
     pub group_id: ConsumerGroupId,
@@ -122,7 +106,21 @@ pub struct ClaimInput {
     pub lease_duration: LeaseDurationMs,
 }
 
-/// Typed lease-renewal parameters for the synchronous client.
+impl ClaimInput {
+    pub(crate) fn into_request(self, request_id: RequestId) -> BrokerRequest {
+        BrokerRequest::ClaimTask(ClaimTaskRequest {
+            request_id,
+            group_id: self.group_id,
+            member_id: self.member_id,
+            expected_term: self.expected_term,
+            expected_generation: self.expected_generation,
+            lease_id: self.lease_id,
+            lease_duration: self.lease_duration,
+        })
+    }
+}
+
+/// Typed lease-renewal parameters.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct RenewInput {
     pub task_id: TaskId,
@@ -135,7 +133,23 @@ pub struct RenewInput {
     pub lease_duration: LeaseDurationMs,
 }
 
-/// Typed completion parameters for the synchronous client.
+impl RenewInput {
+    pub(crate) fn into_request(self, request_id: RequestId) -> BrokerRequest {
+        BrokerRequest::RenewTaskLease(RenewTaskLeaseRequest {
+            request_id,
+            task_id: self.task_id,
+            group_id: self.group_id,
+            member_id: self.member_id,
+            expected_term: self.expected_term,
+            expected_generation: self.expected_generation,
+            expected_lease_epoch: self.expected_lease_epoch,
+            lease_id: self.lease_id,
+            lease_duration: self.lease_duration,
+        })
+    }
+}
+
+/// Typed completion parameters.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CompleteInput {
     pub task_id: TaskId,
@@ -148,10 +162,25 @@ pub struct CompleteInput {
     pub result: TaskResult,
 }
 
+impl CompleteInput {
+    pub(crate) fn into_request(self, request_id: RequestId) -> BrokerRequest {
+        BrokerRequest::CompleteTask(CompleteTaskRequest {
+            request_id,
+            task_id: self.task_id,
+            group_id: self.group_id,
+            member_id: self.member_id,
+            expected_term: self.expected_term,
+            expected_generation: self.expected_generation,
+            expected_lease_epoch: self.expected_lease_epoch,
+            lease_id: self.lease_id,
+            result: self.result,
+        })
+    }
+}
+
 /// Reusable synchronous protocol-v1/v2/v3 client.
 ///
-/// Legacy/manual mutation APIs never retry automatically. The only automatic mutation retry is the
-/// explicitly opted-in durable protocol-v3 path with a caller-supplied [`DurableRetryPolicy`].
+/// Only the durable protocol-v3 path retries, bounded by the caller's [`DurableRetryPolicy`].
 pub struct BrokerClient {
     config: BrokerClientConfig,
     connection: Option<BufReader<TcpStream>>,
@@ -177,10 +206,6 @@ impl BrokerClient {
         self.connection = None;
     }
 
-    pub(crate) fn round_trip_encoded(&mut self, frame: &[u8]) -> Result<Vec<u8>, ClientError> {
-        self.round_trip_frame(frame)
-    }
-
     /// Send one already-typed request and decode the correlated operation-specific response.
     ///
     /// # Errors
@@ -188,17 +213,10 @@ impl BrokerClient {
     /// Returns [`ClientError`] for connection/write/read failures, protocol mismatch, or a Broker
     /// application error. The method performs no automatic retry.
     pub fn execute(&mut self, request: &BrokerRequest) -> Result<SuccessPayload, ClientError> {
-        let operation = request.operation();
-        let request_id = request.request_id().clone();
-        let frame = encode_request(request).map_err(ClientError::Protocol)?;
-        let result = self.execute_frame(&frame, &request_id, operation);
-        if matches!(
-            result,
-            Err(ClientError::Transport(_) | ClientError::Protocol(_))
-        ) {
-            self.close();
-        }
-        result
+        self.run(&exchange::legacy(
+            request,
+            self.config.max_response_frame_bytes,
+        )?)
     }
 
     /// Send a protocol-v2 mutation with caller-managed durable command identity (no auto-retry).
@@ -212,29 +230,11 @@ impl BrokerClient {
         identity: &CommandIdentity,
         request: &BrokerRequest,
     ) -> Result<SuccessPayload, ClientError> {
-        let identified = IdentifiedBrokerRequest::new(identity.clone(), request.clone())
-            .map_err(ClientError::Protocol)?;
-        let request_id = request.request_id().clone();
-        let operation = request.operation();
-        let frame = encode_identified_request(&identified).map_err(ClientError::Protocol)?;
-        let response = self.round_trip_frame(&frame)?;
-        let result = match decode_response_v2_for_operation_with_limit(
-            &response,
-            &request_id,
-            operation,
+        self.run(&exchange::identified(
+            identity,
+            request,
             self.config.max_response_frame_bytes,
-        ) {
-            Ok(payload) => Ok(payload),
-            Err(ResponseDecodeError::Protocol(error)) => Err(ClientError::Protocol(error)),
-            Err(ResponseDecodeError::Broker(error)) => Err(ClientError::Broker(error)),
-        };
-        if matches!(
-            result,
-            Err(ClientError::Transport(_) | ClientError::Protocol(_))
-        ) {
-            self.close();
-        }
-        result
+        )?)
     }
 
     /// Reserve and execute a protocol-v3 mutation with durable write-ahead state, retrying only
@@ -267,7 +267,7 @@ impl BrokerClient {
         policy: DurableRetryPolicy,
     ) -> Result<SuccessPayload, DurableExecutionError> {
         let reserved = store.in_flight()?.ok_or_else(|| {
-            crate::ClientSessionStoreError::InvalidState(
+            ClientSessionStoreError::InvalidState(
                 "cannot recover durable execution without an in-flight command".to_owned(),
             )
         })?;
@@ -280,34 +280,28 @@ impl BrokerClient {
         reserved: &ReservedCommand,
         policy: DurableRetryPolicy,
     ) -> Result<SuccessPayload, DurableExecutionError> {
-        for attempt in 1..=policy.max_attempts.get() {
-            match self.execute_owned(reserved.identity(), reserved.request()) {
+        let mut remaining = policy.max_attempts.get();
+        loop {
+            remaining -= 1;
+            let error = match self.execute_owned(reserved.identity(), reserved.request()) {
                 Ok(payload) => {
                     store.acknowledge_in_flight_outcome(reserved.identity())?;
                     return Ok(payload);
                 }
-                Err(ClientError::Broker(error)) => match error.disposition() {
-                    BrokerErrorDisposition::Committed => {
-                        store.acknowledge_in_flight_outcome(reserved.identity())?;
-                        return Err(ClientError::Broker(error).into());
-                    }
-                    BrokerErrorDisposition::Rejected => {
-                        store.release_rejected_in_flight(reserved.identity())?;
-                        return Err(ClientError::Broker(error).into());
-                    }
-                    BrokerErrorDisposition::Unknown if attempt < policy.max_attempts.get() => {}
-                    BrokerErrorDisposition::Unknown => {
-                        return Err(ClientError::Broker(error).into());
-                    }
-                },
-                Err(ClientError::Transport(_)) if attempt < policy.max_attempts.get() => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => error,
+            };
+            match outcome(&error) {
+                Some(BrokerErrorDisposition::Committed) => {
+                    store.acknowledge_in_flight_outcome(reserved.identity())?;
+                }
+                Some(BrokerErrorDisposition::Rejected) => {
+                    store.release_rejected_in_flight(reserved.identity())?;
+                }
+                Some(BrokerErrorDisposition::Unknown) if remaining > 0 => continue,
+                Some(BrokerErrorDisposition::Unknown) | None => {}
             }
+            return Err(error.into());
         }
-        Err(ClientSessionStoreError::InvalidState(
-            "durable retry loop exhausted without returning a classified outcome".to_owned(),
-        )
-        .into())
     }
 
     /// Acquire broker-authoritative ownership for one command session through protocol-v3.
@@ -326,35 +320,16 @@ impl BrokerClient {
         expected_owner_epoch: SessionOwnerEpoch,
         owner_instance_id: SessionOwnerInstanceId,
     ) -> Result<SessionOwnerEpoch, ClientError> {
-        let request_id = self.next_request_id()?;
         let request = OwnerAcquisitionRequestV3::new(
-            request_id.clone(),
+            self.next_request_id()?,
             session_id,
             expected_owner_epoch,
             owner_instance_id,
         );
-        let frame = encode_owner_acquisition_request_with_limit(
+        self.run(&exchange::owner_acquisition(
             &request,
             self.config.max_response_frame_bytes,
-        )
-        .map_err(ClientError::Protocol)?;
-        let response = self.round_trip_frame(&frame)?;
-        let result = match decode_owner_acquisition_response_with_limit(
-            &response,
-            &request_id,
-            self.config.max_response_frame_bytes,
-        ) {
-            Ok(owner_epoch) => Ok(owner_epoch),
-            Err(ResponseDecodeError::Protocol(error)) => Err(ClientError::Protocol(error)),
-            Err(ResponseDecodeError::Broker(error)) => Err(ClientError::Broker(error)),
-        };
-        if matches!(
-            result,
-            Err(ClientError::Transport(_) | ClientError::Protocol(_))
-        ) {
-            self.close();
-        }
-        result
+        )?)
     }
 
     /// Record or supersede a generic authority fence via protocol-v3 using the caller's exact
@@ -371,36 +346,17 @@ impl BrokerClient {
         authority_id: AuthorityId,
         owner_instance_id: AuthorityOwnerId,
     ) -> Result<AuthorityRevision, ClientError> {
-        let request_id = self.next_request_id()?;
         let request = AuthorityRecordRequestV3::new(
-            request_id.clone(),
+            self.next_request_id()?,
             key,
             revision,
             authority_id,
             owner_instance_id,
         );
-        let frame = encode_authority_record_request_with_limit(
+        self.run(&exchange::authority_record(
             &request,
             self.config.max_response_frame_bytes,
-        )
-        .map_err(ClientError::Protocol)?;
-        let response = self.round_trip_frame(&frame)?;
-        let result = match decode_authority_record_response_with_limit(
-            &response,
-            &request_id,
-            self.config.max_response_frame_bytes,
-        ) {
-            Ok(revision) => Ok(revision),
-            Err(ResponseDecodeError::Protocol(error)) => Err(ClientError::Protocol(error)),
-            Err(ResponseDecodeError::Broker(error)) => Err(ClientError::Broker(error)),
-        };
-        if matches!(
-            result,
-            Err(ClientError::Transport(_) | ClientError::Protocol(_))
-        ) {
-            self.close();
-        }
-        result
+        )?)
     }
 
     /// Release one generic authority fence through protocol-v3, tombstoning the key at its
@@ -416,35 +372,16 @@ impl BrokerClient {
         expected_revision: AuthorityRevision,
         owner_instance_id: AuthorityOwnerId,
     ) -> Result<AuthorityRevision, ClientError> {
-        let request_id = self.next_request_id()?;
         let request = AuthorityReleaseRequestV3::new(
-            request_id.clone(),
+            self.next_request_id()?,
             key,
             expected_revision,
             owner_instance_id,
         );
-        let frame = encode_authority_release_request_with_limit(
+        self.run(&exchange::authority_release(
             &request,
             self.config.max_response_frame_bytes,
-        )
-        .map_err(ClientError::Protocol)?;
-        let response = self.round_trip_frame(&frame)?;
-        let result = match decode_authority_release_response_with_limit(
-            &response,
-            &request_id,
-            self.config.max_response_frame_bytes,
-        ) {
-            Ok(floor_revision) => Ok(floor_revision),
-            Err(ResponseDecodeError::Protocol(error)) => Err(ClientError::Protocol(error)),
-            Err(ResponseDecodeError::Broker(error)) => Err(ClientError::Broker(error)),
-        };
-        if matches!(
-            result,
-            Err(ClientError::Transport(_) | ClientError::Protocol(_))
-        ) {
-            self.close();
-        }
-        result
+        )?)
     }
 
     /// Send one owner-aware mutation through protocol-v3.
@@ -462,31 +399,11 @@ impl BrokerClient {
         identity: &CommandIdentity,
         request: &BrokerRequest,
     ) -> Result<SuccessPayload, ClientError> {
-        let owned = OwnerIdentifiedBrokerRequestV3::new(identity.clone(), request.clone())
-            .map_err(ClientError::Protocol)?;
-        let request_id = request.request_id().clone();
-        let operation = request.operation();
-        let frame =
-            encode_owner_mutation_request_with_limit(&owned, self.config.max_response_frame_bytes)
-                .map_err(ClientError::Protocol)?;
-        let response = self.round_trip_frame(&frame)?;
-        let result = match decode_owner_mutation_response_with_limit(
-            &response,
-            &request_id,
-            operation,
+        self.run(&exchange::owned(
+            identity,
+            request,
             self.config.max_response_frame_bytes,
-        ) {
-            Ok(payload) => Ok(payload),
-            Err(ResponseDecodeError::Protocol(error)) => Err(ClientError::Protocol(error)),
-            Err(ResponseDecodeError::Broker(error)) => Err(ClientError::Broker(error)),
-        };
-        if matches!(
-            result,
-            Err(ClientError::Transport(_) | ClientError::Protocol(_))
-        ) {
-            self.close();
-        }
-        result
+        )?)
     }
 
     /// Read current Broker health without mutating state.
@@ -496,20 +413,7 @@ impl BrokerClient {
     /// Returns [`ClientError`] on transport/protocol/Broker failure.
     pub fn health(&mut self) -> Result<BrokerHealth, ClientError> {
         let request_id = self.next_request_id()?;
-        let payload = self.execute(&BrokerRequest::Health(HealthRequest { request_id }))?;
-        let SuccessPayload::Health {
-            protocol_version,
-            term,
-            revision,
-        } = payload
-        else {
-            return Err(ClientError::UnexpectedPayload(Operation::Health));
-        };
-        Ok(BrokerHealth {
-            protocol_version,
-            term,
-            revision,
-        })
+        health_result(&self.execute(&BrokerRequest::Health(HealthRequest { request_id }))?)
     }
 
     /// Idempotently ensure one namespace.
@@ -644,17 +548,8 @@ impl BrokerClient {
     ///
     /// Returns [`ClientError`] on transport/protocol/Broker failure.
     pub fn claim_task(&mut self, input: ClaimInput) -> Result<TaskClaimResult, ClientError> {
-        let request_id = self.next_request_id()?;
-        let payload = self.execute(&BrokerRequest::ClaimTask(ClaimTaskRequest {
-            request_id,
-            group_id: input.group_id,
-            member_id: input.member_id,
-            expected_term: input.expected_term,
-            expected_generation: input.expected_generation,
-            lease_id: input.lease_id,
-            lease_duration: input.lease_duration,
-        }))?;
-        task_claim_result(payload)
+        let request = input.into_request(self.next_request_id()?);
+        task_claim_result(self.execute(&request)?)
     }
 
     /// Renew an active Task lease without changing its lease epoch.
@@ -666,19 +561,8 @@ impl BrokerClient {
         &mut self,
         input: RenewInput,
     ) -> Result<TaskLeaseRenewedResult, ClientError> {
-        let request_id = self.next_request_id()?;
-        let payload = self.execute(&BrokerRequest::RenewTaskLease(RenewTaskLeaseRequest {
-            request_id,
-            task_id: input.task_id,
-            group_id: input.group_id,
-            member_id: input.member_id,
-            expected_term: input.expected_term,
-            expected_generation: input.expected_generation,
-            expected_lease_epoch: input.expected_lease_epoch,
-            lease_id: input.lease_id,
-            lease_duration: input.lease_duration,
-        }))?;
-        task_lease_renewed_result(payload)
+        let request = input.into_request(self.next_request_id()?);
+        task_lease_renewed_result(self.execute(&request)?)
     }
 
     /// Complete an active Task lease without automatic retry.
@@ -690,77 +574,41 @@ impl BrokerClient {
         &mut self,
         input: CompleteInput,
     ) -> Result<TaskCompletedResult, ClientError> {
-        let request_id = self.next_request_id()?;
-        let payload = self.execute(&BrokerRequest::CompleteTask(CompleteTaskRequest {
-            request_id,
-            task_id: input.task_id,
-            group_id: input.group_id,
-            member_id: input.member_id,
-            expected_term: input.expected_term,
-            expected_generation: input.expected_generation,
-            expected_lease_epoch: input.expected_lease_epoch,
-            lease_id: input.lease_id,
-            result: input.result,
-        }))?;
-        task_completed_result(payload)
+        let request = input.into_request(self.next_request_id()?);
+        task_completed_result(self.execute(&request)?)
     }
 
-    fn execute_frame(
-        &mut self,
-        frame: &[u8],
-        request_id: &RequestId,
-        operation: Operation,
-    ) -> Result<SuccessPayload, ClientError> {
-        let response = self.round_trip_frame(frame)?;
-        match decode_response_for_operation_with_limit(
-            &response,
-            request_id,
-            operation,
-            self.config.max_response_frame_bytes,
-        ) {
-            Ok(payload) => Ok(payload),
-            Err(ResponseDecodeError::Protocol(error)) => Err(ClientError::Protocol(error)),
-            Err(ResponseDecodeError::Broker(error)) => Err(ClientError::Broker(error)),
-        }
-    }
-
-    fn round_trip_frame(&mut self, frame: &[u8]) -> Result<Vec<u8>, ClientError> {
-        let result = (|| {
-            self.ensure_connection()?;
-            let reader = self.connection.as_mut().ok_or_else(|| {
-                ClientError::Transport(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "Broker connection was not established",
-                ))
-            })?;
-            reader
-                .get_mut()
-                .write_all(frame)
-                .map_err(ClientError::Transport)?;
-            reader.get_mut().flush().map_err(ClientError::Transport)?;
-            read_bounded_frame(reader, self.config.max_response_frame_bytes)
-        })();
-        if result.is_err() {
+    /// Exchange one frame, dropping the connection when it may be out of step with the Broker.
+    fn run<T>(&mut self, exchange: &Exchange<T>) -> Result<T, ClientError> {
+        let response = self.round_trip_encoded(&exchange.frame)?;
+        let result = (exchange.decode)(&response);
+        if matches!(result, Err(ClientError::Protocol(_))) {
             self.close();
         }
         result
     }
 
-    fn ensure_connection(&mut self) -> Result<(), ClientError> {
-        if self.connection.is_some() {
-            return Ok(());
-        }
-        let stream = TcpStream::connect_timeout(&self.config.address, self.config.timeout)
+    pub(crate) fn round_trip_encoded(&mut self, frame: &[u8]) -> Result<Vec<u8>, ClientError> {
+        // Taken out so that every failure below drops the connection.
+        let mut connection = match self.connection.take() {
+            Some(connection) => connection,
+            None => self.connect().map_err(ClientError::Transport)?,
+        };
+        connection
+            .get_mut()
+            .write_all(frame)
             .map_err(ClientError::Transport)?;
-        stream
-            .set_read_timeout(Some(self.config.timeout))
-            .map_err(ClientError::Transport)?;
-        stream
-            .set_write_timeout(Some(self.config.timeout))
-            .map_err(ClientError::Transport)?;
-        stream.set_nodelay(true).map_err(ClientError::Transport)?;
-        self.connection = Some(BufReader::new(stream));
-        Ok(())
+        let response = read_bounded_frame(&mut connection, self.config.max_response_frame_bytes)?;
+        self.connection = Some(connection);
+        Ok(response)
+    }
+
+    fn connect(&self) -> io::Result<BufReader<TcpStream>> {
+        let stream = TcpStream::connect_timeout(&self.config.address, self.config.timeout)?;
+        stream.set_read_timeout(Some(self.config.timeout))?;
+        stream.set_write_timeout(Some(self.config.timeout))?;
+        stream.set_nodelay(true)?;
+        Ok(BufReader::new(stream))
     }
 
     fn next_request_id(&mut self) -> Result<RequestId, ClientError> {
@@ -768,36 +616,31 @@ impl BrokerClient {
             .request_sequence
             .checked_add(1)
             .ok_or(ClientError::RequestIdExhausted)?;
-        RequestId::new(format!("rust-client-{}", self.request_sequence)).map_err(|error| {
-            ClientError::Protocol(agent_broker_protocol::ProtocolCodecError::InvalidRequest(
-                error.to_string(),
-            ))
-        })
+        exchange::request_id("rust-client", self.request_sequence)
     }
 }
 
-fn read_bounded_frame(
-    reader: &mut BufReader<TcpStream>,
+pub(crate) fn read_bounded_frame(
+    reader: &mut impl BufRead,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ClientError> {
     let mut frame = Vec::new();
     loop {
         let available = reader.fill_buf().map_err(ClientError::Transport)?;
         if available.is_empty() {
-            return Err(ClientError::Transport(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
+            return Err(ClientError::Transport(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
                 "Broker closed the connection before a complete response",
             )));
         }
         let newline = available.iter().position(|byte| *byte == b'\n');
         let consumed = newline.map_or(available.len(), |position| position + 1);
-        if frame.len().saturating_add(consumed) > max_bytes {
-            return Err(ClientError::Protocol(
-                agent_broker_protocol::ProtocolCodecError::FrameTooLarge {
-                    actual: frame.len().saturating_add(consumed),
-                    max: max_bytes,
-                },
-            ));
+        let actual = frame.len().saturating_add(consumed);
+        if actual > max_bytes {
+            return Err(ClientError::Protocol(ProtocolCodecError::FrameTooLarge {
+                actual,
+                max: max_bytes,
+            }));
         }
         frame.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);
@@ -805,6 +648,22 @@ fn read_bounded_frame(
             return Ok(frame);
         }
     }
+}
+
+pub(crate) fn health_result(payload: &SuccessPayload) -> Result<BrokerHealth, ClientError> {
+    let SuccessPayload::Health {
+        protocol_version,
+        term,
+        revision,
+    } = *payload
+    else {
+        return Err(ClientError::UnexpectedPayload(Operation::Health));
+    };
+    Ok(BrokerHealth {
+        protocol_version,
+        term,
+        revision,
+    })
 }
 
 fn metadata(term: Term, revision: agent_broker_domain::Revision) -> MutationMetadata {

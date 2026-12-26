@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 //! Provider-neutral Agent Broker protocol contract.
 //!
-//! Wire codecs live at this boundary rather than in the Broker domain. The current migration keeps
-//! the protocol model dependency-light; JSON serialization is added with `serde` only after the
-//! dependency is available through the approved supply-chain path.
+//! Wire codecs live here, not in the Broker domain.
 
 mod dispatch;
 mod request;

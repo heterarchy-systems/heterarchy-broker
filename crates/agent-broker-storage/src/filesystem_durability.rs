@@ -76,9 +76,8 @@ pub(crate) fn sync_directory(directory: &Path) -> Result<(), RepositoryError> {
 pub(crate) fn fsync_compatible(file: &File) -> io::Result<()> {
     #[cfg(target_vendor = "apple")]
     {
-        // Rust std intentionally upgrades `File::sync_all` to `F_FULLFSYNC` on Apple platforms.
-        // The Python reference contract uses POSIX `fsync(2)`, so use rustix's safe wrapper to
-        // preserve the same durability boundary without introducing unsafe code.
+        // `File::sync_all` means `F_FULLFSYNC` on Apple platforms; the durability contract here is
+        // plain POSIX `fsync(2)`.
         rustix::fs::fsync(file).map_err(io::Error::from)
     }
     #[cfg(not(target_vendor = "apple"))]
@@ -88,8 +87,25 @@ pub(crate) fn fsync_compatible(file: &File) -> io::Result<()> {
 }
 
 fn ensure_parent_directory(path: &Path) -> Result<&Path, RepositoryError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|error| RepositoryError::io("storage directory creation failed", error))?;
     Ok(parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{ensure_parent_directory, sync_directory};
+
+    #[test]
+    fn bare_file_name_syncs_the_current_directory() -> Result<(), crate::RepositoryError> {
+        let parent = ensure_parent_directory(Path::new("broker-state.json"))?;
+        assert_eq!(parent, Path::new("."));
+        sync_directory(parent)
+    }
 }

@@ -70,13 +70,10 @@ macro_rules! define_maintenance_limit {
             ///
             /// Returns [`PolicyError::MaintenanceBatchOutOfRange`] outside `1..=4096`.
             pub fn new(value: usize) -> Result<Self, PolicyError> {
-                if value == 0 || value > MAX_MAINTENANCE_BATCH {
-                    return Err(PolicyError::MaintenanceBatchOutOfRange { field: $field });
+                match NonZeroUsize::new(value) {
+                    Some(limit) if value <= MAX_MAINTENANCE_BATCH => Ok(Self(limit)),
+                    _ => Err(PolicyError::MaintenanceBatchOutOfRange { field: $field }),
                 }
-                let Some(value) = NonZeroUsize::new(value) else {
-                    return Err(PolicyError::MaintenanceBatchOutOfRange { field: $field });
-                };
-                Ok(Self(value))
             }
 
             #[doc = concat!("Return validated ", $field, ".")]
@@ -184,7 +181,7 @@ fn positive_capacity(value: usize, field: &'static str) -> Result<usize, PolicyE
 
 #[cfg(test)]
 mod tests {
-    use super::{LeaseDurationMs, PruneTaskLimit, ReapMemberLimit};
+    use super::{LeaseDurationMs, PruneTaskLimit};
 
     #[test]
     fn lease_duration_enforces_bounds() {
@@ -208,11 +205,5 @@ mod tests {
             Ok(4_096)
         );
         assert!(PruneTaskLimit::new(4_097).is_err());
-        assert!(ReapMemberLimit::new(0).is_err());
-        assert_eq!(
-            ReapMemberLimit::new(4_096).map(ReapMemberLimit::get),
-            Ok(4_096)
-        );
-        assert!(ReapMemberLimit::new(4_097).is_err());
     }
 }

@@ -198,7 +198,7 @@ fn idempotent_noop_skips_persistence_even_when_repository_would_fail() -> Result
     }))?;
 
     assert_eq!(adapter.revision(), before_revision);
-    assert!(!adapter.is_poisoned());
+    assert!(adapter.group_directory().is_ok());
     Ok(())
 }
 
@@ -218,7 +218,6 @@ fn durability_failure_poison_stops_all_later_mutations() -> Result<(), Box<dyn E
         return Err("injected commit failure must reject the proposal".into());
     };
     assert_eq!(first_error.code(), BrokerErrorCode::PersistenceError);
-    assert!(adapter.is_poisoned());
     assert_eq!(adapter.revision(), Revision::new(1));
 
     let second = adapter.propose(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
@@ -258,36 +257,35 @@ fn fsynced_standalone_mutations_survive_adapter_restart() -> Result<(), Box<dyn 
     let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
     let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
-    adapter.propose(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
-        namespace_id: NamespaceId::new("project-a")?,
-        max_namespaces: 64,
-    }))?;
-    adapter.propose(BrokerCommand::PublishTask(PublishTaskCommand {
-        namespace_id: NamespaceId::new("project-a")?,
-        task_id: TaskId::new("task-1")?,
-        objective: TaskObjective::new("survive standalone restart")?,
-        created_at_ms: TimestampMs::new(1_000),
-        max_namespace_tasks: 4_096,
-    }))?;
+    let mutations = [
+        BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
+            namespace_id: NamespaceId::new("project-a")?,
+            max_namespaces: 64,
+        }),
+        BrokerCommand::PublishTask(PublishTaskCommand {
+            namespace_id: NamespaceId::new("project-a")?,
+            task_id: TaskId::new("task-1")?,
+            objective: TaskObjective::new("survive standalone restart")?,
+            created_at_ms: TimestampMs::new(1_000),
+            max_namespace_tasks: 4_096,
+        }),
+    ];
+    for mutation in mutations.clone() {
+        adapter.propose(mutation)?;
+    }
     assert_eq!(adapter.revision(), Revision::new(2));
     drop(adapter);
 
     let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
-    let restarted = StandaloneConsensusAdapter::new(repository)?;
+    let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     assert_eq!(restarted.revision(), Revision::new(2));
-    assert!(
-        restarted
-            .state_machine()
-            .state()
-            .namespace(&NamespaceId::new("project-a")?)
-            .is_some()
-    );
-    assert!(
-        restarted
-            .state_machine()
-            .state()
-            .task(&TaskId::new("task-1")?)
-            .is_some()
+    for mutation in mutations {
+        restarted.propose(mutation)?;
+    }
+    assert_eq!(
+        restarted.revision(),
+        Revision::new(2),
+        "recovered entities make an exact replay a no-op"
     );
     Ok(())
 }
@@ -507,10 +505,9 @@ fn standalone_owner_pre_append_failure_does_not_promote_or_acknowledge()
 -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("owner-pre-append.json");
-    let journal_path = directory.path().join("owner-pre-append.journal");
+    let journal_path = directory.path().join("owner-pre-append.json.journal");
     let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy)
-        .with_journal_path(journal_path.clone());
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let repository = OwnerCommitFaultRepository {
         inner: repository,
         fault: OwnerCommitFault::BeforeAppend,
@@ -528,12 +525,11 @@ fn standalone_owner_pre_append_failure_does_not_promote_or_acknowledge()
         return Err("owner persistence failure before append must not be acknowledged".into());
     };
     assert_eq!(error.code(), BrokerErrorCode::PersistenceError);
-    assert!(adapter.is_poisoned());
+    assert!(adapter.group_directory().is_err());
     drop(adapter);
 
     assert!(!journal_path.exists());
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy)
-        .with_journal_path(journal_path.clone());
+    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
     let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     let status = restarted.command_session_owner_status(&session_id)?;
     assert!(status.owner.is_none());
@@ -548,10 +544,9 @@ fn standalone_owner_retries_a_durable_commit_after_lost_response_and_restart()
 
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("owner-response-loss.json");
-    let journal_path = directory.path().join("owner-response-loss.journal");
+    let journal_path = directory.path().join("owner-response-loss.json.journal");
     let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy)
-        .with_journal_path(journal_path.clone());
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let repository = OwnerCommitFaultRepository {
         inner: repository,
         fault: OwnerCommitFault::AfterAppend,
@@ -569,12 +564,11 @@ fn standalone_owner_retries_a_durable_commit_after_lost_response_and_restart()
         return Err("lost owner response must remain unconfirmed to this adapter".into());
     };
     assert_eq!(error.code(), BrokerErrorCode::PersistenceError);
-    assert!(adapter.is_poisoned());
+    assert!(adapter.group_directory().is_err());
     drop(adapter);
 
     let journal_before_retry = fs::read(&journal_path)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy)
-        .with_journal_path(journal_path.clone());
+    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
     let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     assert_owner_status(
         &restarted.command_session_owner_status(&session_id)?,
@@ -802,14 +796,15 @@ fn standalone_owner_compaction_failure_defers_wal_growth_until_recovery()
 
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("deferred-owner-snapshot.json");
-    let journal_path = directory.path().join("deferred-owner.journal");
+    let journal_path = directory
+        .path()
+        .join("deferred-owner-snapshot.json.journal");
     let policy = JournalCompactionPolicy::new(1, 64 * 1024 * 1024)?;
     let session_one = CommandSessionId::new("deferred-owner-one")?;
     let owner_one = SessionOwnerInstanceId::new("deferred-instance-one")?;
     let session_two = CommandSessionId::new("deferred-owner-two")?;
     let owner_two = SessionOwnerInstanceId::new("deferred-instance-two")?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy)
-        .with_journal_path(journal_path.clone());
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut adapter = StandaloneConsensusAdapter::new(repository)?;
 
     // Force snapshot replacement to fail after the transition is fsynced to the WAL.
@@ -839,13 +834,12 @@ fn standalone_owner_compaction_failure_defers_wal_growth_until_recovery()
         return Err("deferred compaction must block another WAL owner transition".into());
     };
     assert_eq!(error.code(), BrokerErrorCode::PersistenceError);
-    assert!(adapter.is_poisoned());
+    assert!(adapter.group_directory().is_err());
     assert_eq!(fs::read(&journal_path)?, journal_after_durable_transition);
     fs::remove_dir(&snapshot_path)?;
     drop(adapter);
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy)
-        .with_journal_path(journal_path.clone());
+    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     assert_owner_status(
         &restarted.command_session_owner_status(&session_one)?,
@@ -932,7 +926,7 @@ fn journaled_authority_fences_survive_restart_and_keep_their_floor() -> Result<(
     };
     use agent_broker_domain::results::BrokerMutationResult;
     use agent_broker_domain::{
-        AuthorityFence, AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision,
+        AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision,
     };
 
     let fence_key = AuthorityFenceKey::new("leader:shard-a")?;
@@ -974,15 +968,6 @@ fn journaled_authority_fences_survive_restart_and_keep_their_floor() -> Result<(
     let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
     let mut restarted = StandaloneConsensusAdapter::new(repository)?;
     assert_eq!(restarted.revision(), revision_after_release);
-    assert_eq!(
-        restarted
-            .state_machine()
-            .state()
-            .authority_fence(&fence_key),
-        Some(&AuthorityFence::Released {
-            revision: AuthorityRevision::new(5)?,
-        })
-    );
 
     // ABA protection survives the restart: revision <= floor stays fenced.
     let stale = restarted.propose(record(5, "authority-a", "process-a")?);
@@ -1000,17 +985,13 @@ fn journaled_authority_fences_survive_restart_and_keep_their_floor() -> Result<(
     drop(restarted);
 
     let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
-    let final_adapter = StandaloneConsensusAdapter::new(repository)?;
+    let mut final_adapter = StandaloneConsensusAdapter::new(repository)?;
+    let recovered_revision = final_adapter.revision();
+    final_adapter.propose(record(6, "authority-b", "process-b")?)?;
     assert_eq!(
-        final_adapter
-            .state_machine()
-            .state()
-            .authority_fence(&fence_key),
-        Some(&AuthorityFence::Record {
-            revision: AuthorityRevision::new(6)?,
-            authority_id: AuthorityId::new("authority-b")?,
-            owner_instance_id: AuthorityOwnerId::new("process-b")?,
-        })
+        final_adapter.revision(),
+        recovered_revision,
+        "the recovered owner record makes an exact replay a no-op"
     );
     Ok(())
 }

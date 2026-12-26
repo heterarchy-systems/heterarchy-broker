@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::{AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision};
 
 /// Default bound on retained authority fence records, including tombstones.
-pub const DEFAULT_MAX_AUTHORITY_FENCES: usize = 4_096;
+pub(crate) const DEFAULT_MAX_AUTHORITY_FENCES: usize = 4_096;
 
 /// Broker-authoritative record for one generic authority fence key.
 ///
@@ -72,7 +72,7 @@ pub enum AuthorityFenceError {
 /// # Errors
 ///
 /// Returns [`AuthorityFenceError`] on replay conflict, stale/superseded revision, or capacity exhaustion.
-pub fn record_authority_fence(
+pub(crate) fn record_authority_fence(
     fences: &BTreeMap<AuthorityFenceKey, AuthorityFence>,
     key: AuthorityFenceKey,
     revision: AuthorityRevision,
@@ -144,7 +144,7 @@ pub fn record_authority_fence(
 /// # Errors
 ///
 /// Returns [`AuthorityFenceError`] on missing key, non-owner release, or mismatched revision.
-pub fn release_authority_fence(
+pub(crate) fn release_authority_fence(
     fences: &BTreeMap<AuthorityFenceKey, AuthorityFence>,
     key: AuthorityFenceKey,
     expected_revision: AuthorityRevision,

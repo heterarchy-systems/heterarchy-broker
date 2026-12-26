@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -6,10 +6,11 @@ use std::thread;
 use std::time::Duration;
 
 use agent_broker_application::{BrokerError, BrokerErrorCode, BrokerErrorDisposition};
+use agent_broker_consensus::{is_accept_resource_exhaustion, is_retryable_accept_error};
 use agent_broker_protocol::{
-    BrokerResponse, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, RequestId,
-    decode_wire_request_with_limit, encode_response_v2_with_limit, encode_response_v3_with_limit,
-    encode_response_with_limit, request_version_hint,
+    BrokerResponse, BrokerWireRequest, PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    RequestId, decode_wire_request_with_limit, encode_response_v2_with_limit,
+    encode_response_v3_with_limit, encode_response_with_limit, request_version_hint,
 };
 
 use crate::clock::system_clock_ms;
@@ -61,10 +62,7 @@ impl BrokerServerObserver {
     }
 }
 
-/// Listener exposure policy.
-///
-/// Local-only binding remains the default. Container composition can explicitly permit a bridge
-/// listener while constraining host publication separately.
+/// Exposure policy shared by the Broker and operations listeners.
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
 pub enum BrokerBindPolicy {
     /// Require a loopback listener address.
@@ -199,50 +197,64 @@ impl TcpBrokerServer {
     pub fn serve_until(&self, stop: &AtomicBool) -> Result<(), RuntimeError> {
         self.observer.serving.store(true, Ordering::Release);
         let _serving_guard = ServingGuard(&self.observer.serving);
-        let active = Arc::clone(&self.observer.active_connections);
-        while !stop.load(Ordering::Acquire) {
-            match self.listener.accept() {
-                Ok((stream, _peer)) => {
-                    if active.fetch_add(1, Ordering::AcqRel) >= self.config.max_connections {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        drop(stream);
-                        continue;
-                    }
-                    let state_owner = self.state_owner.clone();
-                    let active_guard = Arc::clone(&active);
-                    let fallback_request_id = self.fallback_request_id.clone();
-                    let max_frame_bytes = self.config.max_frame_bytes;
-                    let connection_io_timeout = self.config.connection_io_timeout;
-                    let spawn = thread::Builder::new()
-                        .name("agent-broker-connection".to_owned())
-                        .spawn(move || {
-                            let _guard = ConnectionCountGuard(active_guard);
-                            if let Err(error) = handle_connection(
-                                stream,
-                                &state_owner,
-                                &fallback_request_id,
-                                max_frame_bytes,
-                                connection_io_timeout,
-                            ) {
-                                eprintln!("agentbrokerd connection failed: {error}");
-                            }
-                        });
-                    if let Err(error) = spawn {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        return Err(RuntimeError::io(
-                            "Broker connection thread spawn failed",
-                            error,
-                        ));
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(ACCEPT_POLL_INTERVAL);
-                }
-                Err(error) => return Err(RuntimeError::io("Broker TCP accept failed", error)),
-            }
-        }
-        Ok(())
+        let state_owner = self.state_owner.clone();
+        let fallback_request_id = self.fallback_request_id.clone();
+        let config = self.config;
+        serve_connections(
+            &self.listener,
+            stop,
+            &self.observer.active_connections,
+            config.max_connections,
+            "agent-broker-connection",
+            move |stream| handle_connection(stream, &state_owner, &fallback_request_id, config),
+        )
+        .map_err(|error| RuntimeError::io("Broker TCP serving failed", error))
     }
+}
+
+/// Accept connections until `stop` is set, running each on its own thread and closing any beyond
+/// `max_connections`.
+pub(crate) fn serve_connections(
+    listener: &TcpListener,
+    stop: &AtomicBool,
+    active: &Arc<AtomicUsize>,
+    max_connections: usize,
+    thread_name: &'static str,
+    handle: impl Fn(TcpStream) -> Result<(), RuntimeError> + Clone + Send + 'static,
+) -> io::Result<()> {
+    let mut exhausted = false;
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                exhausted = false;
+                let previous = active.fetch_add(1, Ordering::AcqRel);
+                let guard = ConnectionCountGuard(Arc::clone(active));
+                if previous >= max_connections {
+                    continue;
+                }
+                let handle = handle.clone();
+                thread::Builder::new()
+                    .name(thread_name.to_owned())
+                    .spawn(move || {
+                        let _guard = guard;
+                        if let Err(error) = handle(stream) {
+                            eprintln!("agentbrokerd {thread_name} failed: {error}");
+                        }
+                    })?;
+            }
+            Err(error) if is_retryable_accept_error(&error) => {
+                if !exhausted && is_accept_resource_exhaustion(&error) {
+                    exhausted = true;
+                    eprintln!(
+                        "agentbrokerd {thread_name} accept is out of resources, retrying: {error}"
+                    );
+                }
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 struct ServingGuard<'a>(&'a AtomicBool);
@@ -271,100 +283,71 @@ fn handle_connection(
     stream: TcpStream,
     state_owner: &StateOwnerHandle,
     fallback_request_id: &RequestId,
-    max_frame_bytes: usize,
-    connection_io_timeout: Duration,
+    config: BrokerServerConfig,
 ) -> Result<(), RuntimeError> {
-    configure_connection(&stream, connection_io_timeout)?;
+    let max_frame_bytes = config.max_frame_bytes;
+    configure_connection(&stream, config.connection_io_timeout)?;
     let mut reader = BufReader::new(stream);
     loop {
-        match read_request_frame(&mut reader, max_frame_bytes)? {
+        let invalid_request = |message: String| {
+            BrokerResponse::error(
+                fallback_request_id.clone(),
+                BrokerError::new(BrokerErrorCode::InvalidRequest, message),
+            )
+        };
+        let frame = match read_request_frame(&mut reader, max_frame_bytes)? {
             FrameRead::Eof => return Ok(()),
             FrameRead::TooLarge => {
-                let frame = encode_error(
-                    fallback_request_id.clone(),
-                    BrokerErrorCode::InvalidRequest,
-                    "Request frame exceeds the configured byte limit.",
-                    max_frame_bytes,
-                )?;
-                write_frame(reader.get_mut(), &frame)?;
-                return Ok(());
+                let response =
+                    invalid_request("Request frame exceeds the configured byte limit.".to_owned());
+                let encoded = encode_for_version(PROTOCOL_VERSION, &response, max_frame_bytes)?;
+                return write_frame(reader.get_mut(), &encoded);
             }
-            FrameRead::Frame(frame) => {
-                let request = match decode_wire_request_with_limit(&frame, max_frame_bytes) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        let response = encode_error(
-                            fallback_request_id.clone(),
-                            BrokerErrorCode::InvalidRequest,
-                            &error.to_string(),
-                            max_frame_bytes,
-                        )?;
-                        let response = if request_version_hint(&frame) == Some(PROTOCOL_VERSION_V2)
-                        {
-                            encode_error_v2(
-                                fallback_request_id.clone(),
-                                BrokerErrorCode::InvalidRequest,
-                                &error.to_string(),
-                                max_frame_bytes,
-                            )?
-                        } else if request_version_hint(&frame) == Some(PROTOCOL_VERSION_V3) {
-                            encode_error_v3(
-                                fallback_request_id.clone(),
-                                BrokerErrorCode::InvalidRequest,
-                                &error.to_string(),
-                                max_frame_bytes,
-                            )?
-                        } else {
-                            response
-                        };
-                        write_frame(reader.get_mut(), &response)?;
-                        continue;
-                    }
-                };
-                let request_id = request.request_id().clone();
-                let protocol_version = request.protocol_version();
-                let response = match system_clock_ms() {
-                    Ok(observed_at_ms) => {
-                        match state_owner.dispatch_wire(request, observed_at_ms) {
-                            Ok(response) => response,
-                            Err(RuntimeError::StateOwnerSaturated) => BrokerResponse::error(
-                                request_id,
-                                BrokerError::new(
-                                    BrokerErrorCode::CapacityExceeded,
-                                    "Broker request queue is saturated.",
-                                )
-                                .with_disposition(BrokerErrorDisposition::Rejected),
-                            ),
-                            Err(_) => BrokerResponse::error(
-                                request_id,
-                                BrokerError::new(
-                                    BrokerErrorCode::InternalError,
-                                    "Broker request failed unexpectedly.",
-                                ),
-                            ),
-                        }
-                    }
-                    Err(_) => BrokerResponse::error(
-                        request_id,
-                        BrokerError::new(
-                            BrokerErrorCode::InternalError,
-                            "Broker request failed unexpectedly.",
-                        ),
-                    ),
-                };
-                let encoded = match protocol_version {
-                    PROTOCOL_VERSION_V2 => {
-                        encode_response_v2_with_limit(&response, max_frame_bytes)?
-                    }
-                    PROTOCOL_VERSION_V3 => {
-                        encode_response_v3_with_limit(&response, max_frame_bytes)?
-                    }
-                    _ => encode_response_with_limit(&response, max_frame_bytes)?,
-                };
-                write_frame(reader.get_mut(), &encoded)?;
-            }
-        }
+            FrameRead::Frame(frame) => frame,
+        };
+        let (version, response) = match decode_wire_request_with_limit(&frame, max_frame_bytes) {
+            Ok(request) => (request.protocol_version(), respond(state_owner, request)),
+            Err(error) => (
+                request_version_hint(&frame).unwrap_or(PROTOCOL_VERSION),
+                invalid_request(error.to_string()),
+            ),
+        };
+        let encoded = encode_for_version(version, &response, max_frame_bytes)?;
+        write_frame(reader.get_mut(), &encoded)?;
     }
+}
+
+fn respond(state_owner: &StateOwnerHandle, request: BrokerWireRequest) -> BrokerResponse {
+    let request_id = request.request_id().clone();
+    let error = match system_clock_ms()
+        .and_then(|observed_at_ms| state_owner.dispatch_wire(request, observed_at_ms))
+    {
+        Ok(response) => return response,
+        Err(RuntimeError::StateOwnerSaturated) => BrokerError::new(
+            BrokerErrorCode::CapacityExceeded,
+            "Broker request queue is saturated.",
+        )
+        .with_disposition(BrokerErrorDisposition::Rejected),
+        Err(_) => BrokerError::new(
+            BrokerErrorCode::InternalError,
+            "Broker request failed unexpectedly.",
+        ),
+    };
+    BrokerResponse::error(request_id, error)
+}
+
+/// Encode in the request's protocol version; an unknown version is answered in v1.
+fn encode_for_version(
+    version: u32,
+    response: &BrokerResponse,
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, RuntimeError> {
+    match version {
+        PROTOCOL_VERSION_V2 => encode_response_v2_with_limit(response, max_frame_bytes),
+        PROTOCOL_VERSION_V3 => encode_response_v3_with_limit(response, max_frame_bytes),
+        _ => encode_response_with_limit(response, max_frame_bytes),
+    }
+    .map_err(RuntimeError::from)
 }
 
 pub(crate) fn configure_connection(
@@ -418,36 +401,6 @@ pub(crate) fn write_frame(stream: &mut TcpStream, frame: &[u8]) -> Result<(), Ru
     stream
         .flush()
         .map_err(|error| RuntimeError::io("Broker response flush failed", error))
-}
-
-fn encode_error(
-    request_id: RequestId,
-    code: BrokerErrorCode,
-    message: &str,
-    max_frame_bytes: usize,
-) -> Result<Vec<u8>, RuntimeError> {
-    let response = BrokerResponse::error(request_id, BrokerError::new(code, message));
-    encode_response_with_limit(&response, max_frame_bytes).map_err(RuntimeError::from)
-}
-
-fn encode_error_v2(
-    request_id: RequestId,
-    code: BrokerErrorCode,
-    message: &str,
-    max_frame_bytes: usize,
-) -> Result<Vec<u8>, RuntimeError> {
-    let response = BrokerResponse::error(request_id, BrokerError::new(code, message));
-    encode_response_v2_with_limit(&response, max_frame_bytes).map_err(RuntimeError::from)
-}
-
-fn encode_error_v3(
-    request_id: RequestId,
-    code: BrokerErrorCode,
-    message: &str,
-    max_frame_bytes: usize,
-) -> Result<Vec<u8>, RuntimeError> {
-    let response = BrokerResponse::error(request_id, BrokerError::new(code, message));
-    encode_response_v3_with_limit(&response, max_frame_bytes).map_err(RuntimeError::from)
 }
 
 #[cfg(test)]

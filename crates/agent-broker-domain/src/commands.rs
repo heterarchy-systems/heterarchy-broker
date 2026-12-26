@@ -171,7 +171,7 @@ pub struct ReleaseAuthorityFenceCommand {
     pub owner_instance_id: AuthorityOwnerId,
 }
 
-/// Deterministic Broker commands currently implemented by the Rust migration.
+/// Deterministic Broker commands.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum BrokerCommand {
     /// Ensure namespace.

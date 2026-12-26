@@ -10,13 +10,6 @@ pub struct CommandSessionOwnerRecord {
 
 impl CommandSessionOwnerRecord {
     #[must_use]
-    pub const fn legacy_initial() -> Self {
-        Self {
-            binding: SessionOwnerBinding::LegacyInitial,
-        }
-    }
-
-    #[must_use]
     pub const fn acquired(
         owner_epoch: SessionOwnerEpoch,
         owner_instance_id: SessionOwnerInstanceId,

@@ -1,7 +1,7 @@
 use agent_broker_domain::results::ClaimedTaskLease;
 use agent_broker_domain::{
     ConsumerGroupId, ConsumerId, Generation, LeaseEpoch, LeaseId, NamespaceId, Revision, TaskId,
-    TaskObjective, TaskStatus, Term, TimestampMs,
+    TaskStatus, Term, TimestampMs,
 };
 use serde_json::Value;
 
@@ -11,7 +11,8 @@ use crate::{
 };
 
 use super::{
-    DEFAULT_MAX_FRAME_BYTES, ProtocolCodecError, encode_bounded, ensure_error_message_bound, object,
+    DEFAULT_MAX_FRAME_BYTES, ProtocolCodecError, encode_bounded, ensure_error_message_bound,
+    invalid_request, object,
 };
 
 /// Encode one validated request with canonical protocol-v1 key ordering and NDJSON framing.
@@ -34,72 +35,33 @@ pub fn encode_request_with_limit(
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, ProtocolCodecError> {
     let root = object([
-        (
-            "operation",
-            Value::String(request.operation().as_str().to_owned()),
-        ),
+        ("operation", Value::from(request.operation().as_str())),
         ("payload", request_payload(request)),
-        (
-            "request_id",
-            Value::String(request.request_id().as_str().to_owned()),
-        ),
+        ("request_id", Value::from(request.request_id().as_str())),
         ("version", Value::from(PROTOCOL_VERSION)),
     ]);
     encode_bounded(&root, max_frame_bytes)
 }
 
-fn request_payload(request: &BrokerRequest) -> Value {
+pub(crate) fn request_payload(request: &BrokerRequest) -> Value {
     match request {
         BrokerRequest::Health(_) => object([]),
-        BrokerRequest::EnsureNamespace(request) => object([(
-            "namespace_id",
-            Value::String(request.namespace_id.as_str().to_owned()),
-        )]),
+        BrokerRequest::EnsureNamespace(request) => {
+            object([("namespace_id", Value::from(request.namespace_id.as_str()))])
+        }
         BrokerRequest::PublishTask(request) => object([
-            (
-                "namespace_id",
-                Value::String(request.namespace_id.as_str().to_owned()),
-            ),
-            (
-                "objective",
-                Value::String(request.objective.as_str().to_owned()),
-            ),
-            (
-                "task_id",
-                Value::String(request.task_id.as_str().to_owned()),
-            ),
+            ("namespace_id", Value::from(request.namespace_id.as_str())),
+            ("objective", Value::from(request.objective.as_str())),
+            ("task_id", Value::from(request.task_id.as_str())),
         ]),
         BrokerRequest::EnsureConsumerGroup(request) => object([
-            (
-                "group_id",
-                Value::String(request.group_id.as_str().to_owned()),
-            ),
-            (
-                "namespace_id",
-                Value::String(request.namespace_id.as_str().to_owned()),
-            ),
+            ("group_id", Value::from(request.group_id.as_str())),
+            ("namespace_id", Value::from(request.namespace_id.as_str())),
         ]),
         BrokerRequest::JoinConsumerGroup(request) => object([
-            (
-                "capabilities",
-                Value::Array(
-                    request
-                        .capabilities
-                        .as_slice()
-                        .iter()
-                        .cloned()
-                        .map(Value::String)
-                        .collect(),
-                ),
-            ),
-            (
-                "group_id",
-                Value::String(request.group_id.as_str().to_owned()),
-            ),
-            (
-                "member_id",
-                Value::String(request.member_id.as_str().to_owned()),
-            ),
+            ("capabilities", Value::from(request.capabilities.as_slice())),
+            ("group_id", Value::from(request.group_id.as_str())),
+            ("member_id", Value::from(request.member_id.as_str())),
         ]),
         BrokerRequest::Heartbeat(request) => membership_payload(
             &request.group_id,
@@ -124,8 +86,8 @@ fn membership_payload(
 ) -> Value {
     object([
         ("expected_generation", Value::from(expected_generation)),
-        ("group_id", Value::String(group_id.as_str().to_owned())),
-        ("member_id", Value::String(member_id.as_str().to_owned())),
+        ("group_id", Value::from(group_id.as_str())),
+        ("member_id", Value::from(member_id.as_str())),
     ])
 }
 
@@ -136,22 +98,13 @@ fn claim_payload(request: &ClaimTaskRequest) -> Value {
             Value::from(request.expected_generation.get()),
         ),
         ("expected_term", Value::from(request.expected_term.get())),
-        (
-            "group_id",
-            Value::String(request.group_id.as_str().to_owned()),
-        ),
+        ("group_id", Value::from(request.group_id.as_str())),
         (
             "lease_duration_ms",
             Value::from(request.lease_duration.get()),
         ),
-        (
-            "lease_id",
-            Value::String(request.lease_id.as_str().to_owned()),
-        ),
-        (
-            "member_id",
-            Value::String(request.member_id.as_str().to_owned()),
-        ),
+        ("lease_id", Value::from(request.lease_id.as_str())),
+        ("member_id", Value::from(request.member_id.as_str())),
     ])
 }
 
@@ -166,26 +119,14 @@ fn renew_payload(request: &RenewTaskLeaseRequest) -> Value {
             Value::from(request.expected_lease_epoch.get()),
         ),
         ("expected_term", Value::from(request.expected_term.get())),
-        (
-            "group_id",
-            Value::String(request.group_id.as_str().to_owned()),
-        ),
+        ("group_id", Value::from(request.group_id.as_str())),
         (
             "lease_duration_ms",
             Value::from(request.lease_duration.get()),
         ),
-        (
-            "lease_id",
-            Value::String(request.lease_id.as_str().to_owned()),
-        ),
-        (
-            "member_id",
-            Value::String(request.member_id.as_str().to_owned()),
-        ),
-        (
-            "task_id",
-            Value::String(request.task_id.as_str().to_owned()),
-        ),
+        ("lease_id", Value::from(request.lease_id.as_str())),
+        ("member_id", Value::from(request.member_id.as_str())),
+        ("task_id", Value::from(request.task_id.as_str())),
     ])
 }
 
@@ -200,23 +141,11 @@ fn complete_payload(request: &CompleteTaskRequest) -> Value {
             Value::from(request.expected_lease_epoch.get()),
         ),
         ("expected_term", Value::from(request.expected_term.get())),
-        (
-            "group_id",
-            Value::String(request.group_id.as_str().to_owned()),
-        ),
-        (
-            "lease_id",
-            Value::String(request.lease_id.as_str().to_owned()),
-        ),
-        (
-            "member_id",
-            Value::String(request.member_id.as_str().to_owned()),
-        ),
-        ("result", Value::String(request.result.as_str().to_owned())),
-        (
-            "task_id",
-            Value::String(request.task_id.as_str().to_owned()),
-        ),
+        ("group_id", Value::from(request.group_id.as_str())),
+        ("lease_id", Value::from(request.lease_id.as_str())),
+        ("member_id", Value::from(request.member_id.as_str())),
+        ("result", Value::from(request.result.as_str())),
+        ("task_id", Value::from(request.task_id.as_str())),
     ])
 }
 
@@ -239,12 +168,23 @@ pub fn encode_response_with_limit(
     response: &BrokerResponse,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, ProtocolCodecError> {
-    let root = match response {
+    encode_bounded(
+        &response_object(response, PROTOCOL_VERSION)?,
+        max_frame_bytes,
+    )
+}
+
+/// Response envelope shared by every protocol version.
+pub(crate) fn response_object(
+    response: &BrokerResponse,
+    version: u32,
+) -> Result<Value, ProtocolCodecError> {
+    Ok(match response {
         BrokerResponse::Success { request_id, result } => object([
             ("ok", Value::Bool(true)),
-            ("request_id", Value::String(request_id.as_str().to_owned())),
+            ("request_id", Value::from(request_id.as_str())),
             ("result", success_payload(result)?),
-            ("version", Value::from(PROTOCOL_VERSION)),
+            ("version", Value::from(version)),
         ]),
         BrokerResponse::Error { request_id, error } => {
             ensure_error_message_bound(&error.message)?;
@@ -252,17 +192,16 @@ pub fn encode_response_with_limit(
                 (
                     "error",
                     object([
-                        ("code", Value::String(error.code.as_str().to_owned())),
-                        ("message", Value::String(error.message.clone())),
+                        ("code", Value::from(error.code.as_str())),
+                        ("message", Value::from(error.message.as_str())),
                     ]),
                 ),
                 ("ok", Value::Bool(false)),
-                ("request_id", Value::String(request_id.as_str().to_owned())),
-                ("version", Value::from(PROTOCOL_VERSION)),
+                ("request_id", Value::from(request_id.as_str())),
+                ("version", Value::from(version)),
             ])
         }
-    };
-    encode_bounded(&root, max_frame_bytes)
+    })
 }
 
 fn success_payload(payload: &SuccessPayload) -> Result<Value, ProtocolCodecError> {
@@ -299,7 +238,7 @@ fn success_payload(payload: &SuccessPayload) -> Result<Value, ProtocolCodecError
             generation: g,
             group_revision: rev,
             member_count: n,
-        } => group_payload((*term, *revision), id, *g, *rev, *n),
+        } => Ok(group_payload((*term, *revision), id, *g, *rev, *n)),
         SuccessPayload::Heartbeat {
             term,
             revision,
@@ -335,17 +274,15 @@ fn success_payload(payload: &SuccessPayload) -> Result<Value, ProtocolCodecError
             (lid, *epoch, *exp),
             *g,
         )),
-        SuccessPayload::SessionOwnerAcquired { .. } => Err(ProtocolCodecError::InvalidRequest(
-            "command-session owner acquisition is not a protocol-v1 response".to_owned(),
+        SuccessPayload::SessionOwnerAcquired { .. } => Err(invalid_request(
+            "command-session owner acquisition is not a protocol-v1 response",
         )),
-        SuccessPayload::SessionOwnerStatus { .. } => Err(ProtocolCodecError::InvalidRequest(
-            "command-session owner status is protocol-v3 only".to_owned(),
+        SuccessPayload::SessionOwnerStatus { .. } => Err(invalid_request(
+            "command-session owner status is protocol-v3 only",
         )),
-        SuccessPayload::AuthorityRecorded { .. } | SuccessPayload::AuthorityReleased { .. } => {
-            Err(ProtocolCodecError::InvalidRequest(
-                "authority fence responses are protocol-v3 only".to_owned(),
-            ))
-        }
+        SuccessPayload::AuthorityRecorded { .. } | SuccessPayload::AuthorityReleased { .. } => Err(
+            invalid_request("authority fence responses are protocol-v3 only"),
+        ),
     }
 }
 
@@ -364,10 +301,7 @@ fn namespace_payload(
     namespace_revision: Revision,
 ) -> Value {
     object([
-        (
-            "namespace_id",
-            Value::String(namespace_id.as_str().to_owned()),
-        ),
+        ("namespace_id", Value::from(namespace_id.as_str())),
         ("namespace_revision", Value::from(namespace_revision.get())),
         ("revision", Value::from(revision.get())),
         ("term", Value::from(term.get())),
@@ -380,15 +314,15 @@ fn group_payload(
     generation: Generation,
     group_revision: Revision,
     member_count: usize,
-) -> Result<Value, ProtocolCodecError> {
-    Ok(object([
+) -> Value {
+    object([
         ("generation", Value::from(generation.get())),
-        ("group_id", Value::String(group_id.as_str().to_owned())),
+        ("group_id", Value::from(group_id.as_str())),
         ("group_revision", Value::from(group_revision.get())),
-        ("member_count", Value::from(member_count_u64(member_count)?)),
+        ("member_count", Value::from(member_count)),
         ("revision", Value::from(revision.get())),
         ("term", Value::from(term.get())),
-    ]))
+    ])
 }
 
 fn heartbeat_payload(
@@ -400,8 +334,8 @@ fn heartbeat_payload(
 ) -> Value {
     object([
         ("generation", Value::from(generation.get())),
-        ("group_id", Value::String(group_id.as_str().to_owned())),
-        ("member_id", Value::String(member_id.as_str().to_owned())),
+        ("group_id", Value::from(group_id.as_str())),
+        ("member_id", Value::from(member_id.as_str())),
         ("member_revision", Value::from(member_revision.get())),
         ("revision", Value::from(revision.get())),
         ("term", Value::from(term.get())),
@@ -421,9 +355,9 @@ fn lease_renewed_payload(
             "lease_expires_at_ms",
             Value::from(lease_expires_at_ms.get()),
         ),
-        ("lease_id", Value::String(lease_id.as_str().to_owned())),
+        ("lease_id", Value::from(lease_id.as_str())),
         ("revision", Value::from(revision.get())),
-        ("task_id", Value::String(task_id.as_str().to_owned())),
+        ("task_id", Value::from(task_id.as_str())),
         ("task_revision", Value::from(task_revision.get())),
         ("term", Value::from(term.get())),
     ])
@@ -438,8 +372,8 @@ fn task_status_payload(
 ) -> Value {
     object([
         ("revision", Value::from(revision.get())),
-        ("status", Value::String(task_status_str(status).to_owned())),
-        ("task_id", Value::String(task_id.as_str().to_owned())),
+        ("status", Value::from(task_status_str(status))),
+        ("task_id", Value::from(task_id.as_str())),
         ("task_revision", Value::from(task_revision.get())),
         ("term", Value::from(term.get())),
     ])
@@ -455,28 +389,28 @@ fn claimed_payload(
         ("generation", Value::from(generation.get())),
         (
             "lease_epoch",
-            option_u64(claimed.map(|lease| LeaseEpoch::get(lease.lease_epoch))),
+            Value::from(claimed.map(|lease| lease.lease_epoch.get())),
         ),
         (
             "lease_expires_at_ms",
-            option_u64(claimed.map(|lease| TimestampMs::get(lease.lease_expires_at_ms))),
+            Value::from(claimed.map(|lease| lease.lease_expires_at_ms.get())),
         ),
         (
             "lease_id",
-            option_string(claimed.map(|lease| LeaseId::as_str(&lease.lease_id))),
+            Value::from(claimed.map(|lease| lease.lease_id.as_str())),
         ),
         (
             "objective",
-            option_string(claimed.map(|lease| TaskObjective::as_str(&lease.objective))),
+            Value::from(claimed.map(|lease| lease.objective.as_str())),
         ),
         ("revision", Value::from(revision.get())),
         (
             "task_id",
-            option_string(claimed.map(|lease| TaskId::as_str(&lease.task_id))),
+            Value::from(claimed.map(|lease| lease.task_id.as_str())),
         ),
         (
             "task_revision",
-            option_u64(claimed.map(|lease| Revision::get(lease.task_revision))),
+            Value::from(claimed.map(|lease| lease.task_revision.get())),
         ),
         ("term", Value::from(term.get())),
     ])
@@ -488,18 +422,4 @@ fn task_status_str(status: TaskStatus) -> &'static str {
         TaskStatus::Leased => "leased",
         TaskStatus::Completed => "completed",
     }
-}
-
-fn member_count_u64(member_count: usize) -> Result<u64, ProtocolCodecError> {
-    u64::try_from(member_count).map_err(|error| {
-        ProtocolCodecError::Serialization(format!("member_count cannot be serialized: {error}"))
-    })
-}
-
-fn option_u64(value: Option<u64>) -> Value {
-    value.map_or(Value::Null, Value::from)
-}
-
-fn option_string(value: Option<&str>) -> Value {
-    value.map_or(Value::Null, |value| Value::String(value.to_owned()))
 }

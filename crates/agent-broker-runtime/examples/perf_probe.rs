@@ -408,10 +408,10 @@ fn measure_storage() -> Result<StorageMetrics, Box<dyn Error>> {
         JournalCompactionPolicy::new(1, 64 * 1024 * 1024)?,
     );
     let checkpoint = repository.load()?;
-    let mut machine = BrokerStateMachine::from_checkpoint(checkpoint)?;
-    if machine.state().task_count() != usize::try_from(SNAPSHOT_TASK_COUNT - 1)? {
+    if checkpoint.tasks.len() != usize::try_from(SNAPSHOT_TASK_COUNT - 1)? {
         return Err("pre-snapshot recovery task count mismatch".into());
     }
+    let mut machine = BrokerStateMachine::from_checkpoint(checkpoint)?;
 
     let last_index = SNAPSHOT_TASK_COUNT - 1;
     let last_task_id = TaskId::new(format!("snapshot-{last_index}"))?;
@@ -442,10 +442,7 @@ fn measure_storage() -> Result<StorageMetrics, Box<dyn Error>> {
     let checkpoint = repository.load()?;
     let restored = BrokerStateMachine::from_checkpoint(checkpoint)?;
     let recovery_ms = millis(recovery_start.elapsed());
-    if restored.state().task_count() != usize::try_from(SNAPSHOT_TASK_COUNT)?
-        || restored.state() != &expected_state
-        || restored.state().task(&last_task_id).is_none()
-    {
+    if restored.state() != &expected_state || restored.state().task(&last_task_id).is_none() {
         return Err("snapshot recovery continuity mismatch".into());
     }
     Ok(StorageMetrics {

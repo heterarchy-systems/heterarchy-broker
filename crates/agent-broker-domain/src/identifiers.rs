@@ -1,5 +1,4 @@
 use std::fmt;
-use std::str::FromStr;
 
 const MAX_IDENTIFIER_BYTES: usize = 128;
 
@@ -25,9 +24,6 @@ impl IdentifierError {
 }
 
 fn validate_identifier(value: &str, kind: &'static str) -> Result<(), IdentifierError> {
-    if value.is_empty() {
-        return Err(IdentifierError::new(kind, "must not be empty"));
-    }
     if value.len() > MAX_IDENTIFIER_BYTES {
         return Err(IdentifierError::new(
             kind,
@@ -84,22 +80,6 @@ macro_rules! define_identifier {
         impl fmt::Display for $name {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str(&self.0)
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = IdentifierError;
-
-            fn from_str(value: &str) -> Result<Self, Self::Err> {
-                Self::new(value)
-            }
-        }
-
-        impl TryFrom<String> for $name {
-            type Error = IdentifierError;
-
-            fn try_from(value: String) -> Result<Self, Self::Error> {
-                Self::new(value)
             }
         }
     };

@@ -17,9 +17,8 @@ use serde::{Deserialize, Serialize};
 
 /// Versioned, consensus-owned durable representation of one Broker command.
 ///
-/// This type intentionally stores only primitive serialized values. Conversion back into the
-/// domain re-runs every validated constructor so persisted Raft data cannot bypass Broker
-/// invariants.
+/// It stores only primitive values; conversion back into the domain re-runs every validated
+/// constructor, so persisted Raft data cannot bypass Broker invariants.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum ReplicatedBrokerCommandV1 {
@@ -120,223 +119,55 @@ pub enum ReplicatedBrokerCommandV1 {
 }
 
 impl ReplicatedBrokerCommandV1 {
-    /// Compare only caller-stable semantic request content for identified-command retry matching.
+    /// Compare the caller-stable request content of an identified-command retry.
     ///
-    /// Server-observed timestamps and server-local capacity limits are intentionally excluded: the
-    /// first committed command keeps those authoritative values, while a later exact wire retry may
-    /// be observed at another time or after a policy reload without becoming a different logical
-    /// client command.
+    /// Server-observed timestamps and capacity limits are ignored: the first committed command keeps
+    /// its values, and an exact wire retry may arrive later or after a policy reload.
     #[must_use]
     pub fn same_identified_request(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::EnsureNamespace { namespace_id, .. },
-                Self::EnsureNamespace {
-                    namespace_id: other_namespace_id,
-                    ..
-                },
-            ) => namespace_id == other_namespace_id,
-            (
-                Self::PublishTask {
-                    namespace_id,
-                    task_id,
-                    objective,
-                    ..
-                },
-                Self::PublishTask {
-                    namespace_id: other_namespace_id,
-                    task_id: other_task_id,
-                    objective: other_objective,
-                    ..
-                },
-            ) => {
-                namespace_id == other_namespace_id
-                    && task_id == other_task_id
-                    && objective == other_objective
-            }
-            (
-                Self::EnsureConsumerGroup {
-                    namespace_id,
-                    group_id,
-                    ..
-                },
-                Self::EnsureConsumerGroup {
-                    namespace_id: other_namespace_id,
-                    group_id: other_group_id,
-                    ..
-                },
-            ) => namespace_id == other_namespace_id && group_id == other_group_id,
-            (
-                Self::JoinConsumerGroup {
-                    group_id,
-                    member_id,
-                    capabilities,
-                    ..
-                },
-                Self::JoinConsumerGroup {
-                    group_id: other_group_id,
-                    member_id: other_member_id,
-                    capabilities: other_capabilities,
-                    ..
-                },
-            ) => {
-                group_id == other_group_id
-                    && member_id == other_member_id
-                    && capabilities == other_capabilities
-            }
-            (
-                Self::Heartbeat {
-                    group_id,
-                    member_id,
-                    expected_generation,
-                    ..
-                },
-                Self::Heartbeat {
-                    group_id: other_group_id,
-                    member_id: other_member_id,
-                    expected_generation: other_expected_generation,
-                    ..
-                },
-            ) => {
-                group_id == other_group_id
-                    && member_id == other_member_id
-                    && expected_generation == other_expected_generation
-            }
-            (Self::LeaveConsumerGroup { .. }, Self::LeaveConsumerGroup { .. })
-            | (Self::ReapStaleMembers { .. }, Self::ReapStaleMembers { .. })
-            | (Self::PruneCompletedTasks { .. }, Self::PruneCompletedTasks { .. })
-            | (Self::AdvanceTerm { .. }, Self::AdvanceTerm { .. })
-            | (Self::AcquireCommandSessionOwner { .. }, Self::AcquireCommandSessionOwner { .. })
-            | (Self::RecordAuthorityFence { .. }, Self::RecordAuthorityFence { .. })
-            | (Self::ReleaseAuthorityFence { .. }, Self::ReleaseAuthorityFence { .. }) => {
-                self == other
-            }
-            (Self::ClaimTask { .. }, Self::ClaimTask { .. }) => same_claim_request(self, other),
-            (Self::RenewTaskLease { .. }, Self::RenewTaskLease { .. }) => {
-                same_renew_request(self, other)
-            }
-            (Self::CompleteTask { .. }, Self::CompleteTask { .. }) => {
-                same_complete_request(self, other)
-            }
-            _ => false,
-        }
+        self.without_server_values() == other.without_server_values()
     }
-}
 
-fn same_claim_request(left: &ReplicatedBrokerCommandV1, right: &ReplicatedBrokerCommandV1) -> bool {
-    let (
-        ReplicatedBrokerCommandV1::ClaimTask {
-            group_id,
-            member_id,
-            expected_term,
-            expected_generation,
-            lease_id,
-            lease_duration_ms,
-            ..
-        },
-        ReplicatedBrokerCommandV1::ClaimTask {
-            group_id: other_group_id,
-            member_id: other_member_id,
-            expected_term: other_expected_term,
-            expected_generation: other_expected_generation,
-            lease_id: other_lease_id,
-            lease_duration_ms: other_lease_duration_ms,
-            ..
-        },
-    ) = (left, right)
-    else {
-        return false;
-    };
-    group_id == other_group_id
-        && member_id == other_member_id
-        && expected_term == other_expected_term
-        && expected_generation == other_expected_generation
-        && lease_id == other_lease_id
-        && lease_duration_ms == other_lease_duration_ms
-}
-
-fn same_renew_request(left: &ReplicatedBrokerCommandV1, right: &ReplicatedBrokerCommandV1) -> bool {
-    let (
-        ReplicatedBrokerCommandV1::RenewTaskLease {
-            task_id,
-            group_id,
-            member_id,
-            expected_term,
-            expected_generation,
-            expected_lease_epoch,
-            lease_id,
-            lease_duration_ms,
-            ..
-        },
-        ReplicatedBrokerCommandV1::RenewTaskLease {
-            task_id: other_task_id,
-            group_id: other_group_id,
-            member_id: other_member_id,
-            expected_term: other_expected_term,
-            expected_generation: other_expected_generation,
-            expected_lease_epoch: other_expected_lease_epoch,
-            lease_id: other_lease_id,
-            lease_duration_ms: other_lease_duration_ms,
-            ..
-        },
-    ) = (left, right)
-    else {
-        return false;
-    };
-    task_id == other_task_id
-        && group_id == other_group_id
-        && member_id == other_member_id
-        && expected_term == other_expected_term
-        && expected_generation == other_expected_generation
-        && expected_lease_epoch == other_expected_lease_epoch
-        && lease_id == other_lease_id
-        && lease_duration_ms == other_lease_duration_ms
-}
-
-fn same_complete_request(
-    left: &ReplicatedBrokerCommandV1,
-    right: &ReplicatedBrokerCommandV1,
-) -> bool {
-    let (
-        ReplicatedBrokerCommandV1::CompleteTask {
-            task_id,
-            group_id,
-            member_id,
-            expected_term,
-            expected_generation,
-            expected_lease_epoch,
-            lease_id,
-            result,
-            ..
-        },
-        ReplicatedBrokerCommandV1::CompleteTask {
-            task_id: other_task_id,
-            group_id: other_group_id,
-            member_id: other_member_id,
-            expected_term: other_expected_term,
-            expected_generation: other_expected_generation,
-            expected_lease_epoch: other_expected_lease_epoch,
-            lease_id: other_lease_id,
-            result: other_result,
-            ..
-        },
-    ) = (left, right)
-    else {
-        return false;
-    };
-    task_id == other_task_id
-        && group_id == other_group_id
-        && member_id == other_member_id
-        && expected_term == other_expected_term
-        && expected_generation == other_expected_generation
-        && expected_lease_epoch == other_expected_lease_epoch
-        && lease_id == other_lease_id
-        && result == other_result
+    fn without_server_values(&self) -> Self {
+        let mut command = self.clone();
+        match &mut command {
+            Self::EnsureNamespace { max_namespaces, .. } => *max_namespaces = 0,
+            Self::PublishTask {
+                created_at_ms,
+                max_namespace_tasks,
+                ..
+            } => (*created_at_ms, *max_namespace_tasks) = (0, 0),
+            Self::EnsureConsumerGroup {
+                max_namespace_groups,
+                ..
+            } => *max_namespace_groups = 0,
+            Self::JoinConsumerGroup {
+                now_ms,
+                max_group_members,
+                ..
+            } => (*now_ms, *max_group_members) = (0, 0),
+            Self::Heartbeat { now_ms, .. }
+            | Self::ClaimTask { now_ms, .. }
+            | Self::RenewTaskLease { now_ms, .. } => *now_ms = 0,
+            Self::CompleteTask {
+                completed_at_ms, ..
+            } => *completed_at_ms = 0,
+            Self::LeaveConsumerGroup { .. }
+            | Self::ReapStaleMembers { .. }
+            | Self::PruneCompletedTasks { .. }
+            | Self::AdvanceTerm { .. }
+            | Self::AcquireCommandSessionOwner { .. }
+            | Self::RecordAuthorityFence { .. }
+            | Self::ReleaseAuthorityFence { .. } => {}
+        }
+        command
+    }
 }
 
 impl TryFrom<BrokerCommand> for ReplicatedBrokerCommandV1 {
     type Error = ReplicatedCommandError;
 
+    #[expect(clippy::too_many_lines, reason = "exhaustive field mapping")]
     fn try_from(command: BrokerCommand) -> Result<Self, Self::Error> {
         match command {
             BrokerCommand::EnsureNamespace(command) => Ok(Self::EnsureNamespace {
@@ -427,52 +258,104 @@ impl TryFrom<BrokerCommand> for ReplicatedBrokerCommandV1 {
                 expected_term: command.expected_term.get(),
                 new_term: command.new_term.get(),
             }),
-            BrokerCommand::RecordAuthorityFence(command) => {
-                record_authority_command_to_replicated(&command)
-            }
-            BrokerCommand::ReleaseAuthorityFence(command) => {
-                Ok(release_authority_command_to_replicated(&command))
-            }
+            BrokerCommand::RecordAuthorityFence(command) => Ok(Self::RecordAuthorityFence {
+                key: command.key.as_str().to_owned(),
+                revision: command.revision.get(),
+                authority_id: command.authority_id.as_str().to_owned(),
+                owner_instance_id: command.owner_instance_id.as_str().to_owned(),
+                max_authority_fences: usize_to_u64(
+                    command.max_authority_fences,
+                    "max_authority_fences",
+                )?,
+            }),
+            BrokerCommand::ReleaseAuthorityFence(command) => Ok(Self::ReleaseAuthorityFence {
+                key: command.key.as_str().to_owned(),
+                expected_revision: command.expected_revision.get(),
+                owner_instance_id: command.owner_instance_id.as_str().to_owned(),
+            }),
         }
-    }
-}
-
-fn record_authority_command_to_replicated(
-    command: &RecordAuthorityFenceCommand,
-) -> Result<ReplicatedBrokerCommandV1, ReplicatedCommandError> {
-    Ok(ReplicatedBrokerCommandV1::RecordAuthorityFence {
-        key: command.key.as_str().to_owned(),
-        revision: command.revision.get(),
-        authority_id: command.authority_id.as_str().to_owned(),
-        owner_instance_id: command.owner_instance_id.as_str().to_owned(),
-        max_authority_fences: usize_to_u64(command.max_authority_fences, "max_authority_fences")?,
-    })
-}
-
-fn release_authority_command_to_replicated(
-    command: &ReleaseAuthorityFenceCommand,
-) -> ReplicatedBrokerCommandV1 {
-    ReplicatedBrokerCommandV1::ReleaseAuthorityFence {
-        key: command.key.as_str().to_owned(),
-        expected_revision: command.expected_revision.get(),
-        owner_instance_id: command.owner_instance_id.as_str().to_owned(),
     }
 }
 
 impl TryFrom<ReplicatedBrokerCommandV1> for BrokerCommand {
     type Error = ReplicatedCommandError;
 
+    #[expect(clippy::too_many_lines, reason = "exhaustive field mapping")]
     fn try_from(command: ReplicatedBrokerCommandV1) -> Result<Self, Self::Error> {
         match command {
-            command @ (ReplicatedBrokerCommandV1::EnsureNamespace { .. }
-            | ReplicatedBrokerCommandV1::PublishTask { .. }
-            | ReplicatedBrokerCommandV1::EnsureConsumerGroup { .. }
-            | ReplicatedBrokerCommandV1::JoinConsumerGroup { .. }
-            | ReplicatedBrokerCommandV1::Heartbeat { .. }
-            | ReplicatedBrokerCommandV1::LeaveConsumerGroup { .. }
-            | ReplicatedBrokerCommandV1::ReapStaleMembers { .. }) => {
-                convert_coordination_command(command)
-            }
+        ReplicatedBrokerCommandV1::EnsureNamespace {
+            namespace_id,
+            max_namespaces,
+        } => Ok(Self::EnsureNamespace(EnsureNamespaceCommand {
+            namespace_id: NamespaceId::new(namespace_id).map_err(validation_error)?,
+            max_namespaces: u64_to_usize(max_namespaces, "max_namespaces")?,
+        })),
+        ReplicatedBrokerCommandV1::PublishTask {
+            namespace_id,
+            task_id,
+            objective,
+            created_at_ms,
+            max_namespace_tasks,
+        } => Ok(Self::PublishTask(PublishTaskCommand {
+            namespace_id: NamespaceId::new(namespace_id).map_err(validation_error)?,
+            task_id: TaskId::new(task_id).map_err(validation_error)?,
+            objective: TaskObjective::new(objective).map_err(validation_error)?,
+            created_at_ms: TimestampMs::new(created_at_ms),
+            max_namespace_tasks: u64_to_usize(max_namespace_tasks, "max_namespace_tasks")?,
+        })),
+        ReplicatedBrokerCommandV1::EnsureConsumerGroup {
+            namespace_id,
+            group_id,
+            max_namespace_groups,
+        } => Ok(Self::EnsureConsumerGroup(
+            EnsureConsumerGroupCommand {
+                namespace_id: NamespaceId::new(namespace_id).map_err(validation_error)?,
+                group_id: ConsumerGroupId::new(group_id).map_err(validation_error)?,
+                max_namespace_groups: u64_to_usize(max_namespace_groups, "max_namespace_groups")?,
+            },
+        )),
+        ReplicatedBrokerCommandV1::JoinConsumerGroup {
+            group_id,
+            member_id,
+            capabilities,
+            now_ms,
+            max_group_members,
+        } => Ok(Self::JoinConsumerGroup(JoinConsumerGroupCommand {
+            group_id: ConsumerGroupId::new(group_id).map_err(validation_error)?,
+            member_id: ConsumerId::new(member_id).map_err(validation_error)?,
+            capabilities: Capabilities::new(capabilities).map_err(validation_error)?,
+            now_ms: TimestampMs::new(now_ms),
+            max_group_members: u64_to_usize(max_group_members, "max_group_members")?,
+        })),
+        ReplicatedBrokerCommandV1::Heartbeat {
+            group_id,
+            member_id,
+            expected_generation,
+            now_ms,
+        } => Ok(Self::Heartbeat(HeartbeatCommand {
+            group_id: ConsumerGroupId::new(group_id).map_err(validation_error)?,
+            member_id: ConsumerId::new(member_id).map_err(validation_error)?,
+            expected_generation: Generation::new(expected_generation),
+            now_ms: TimestampMs::new(now_ms),
+        })),
+        ReplicatedBrokerCommandV1::LeaveConsumerGroup {
+            group_id,
+            member_id,
+            expected_generation,
+        } => Ok(Self::LeaveConsumerGroup(
+            LeaveConsumerGroupCommand {
+                group_id: ConsumerGroupId::new(group_id).map_err(validation_error)?,
+                member_id: ConsumerId::new(member_id).map_err(validation_error)?,
+                expected_generation: Generation::new(expected_generation),
+            },
+        )),
+        ReplicatedBrokerCommandV1::ReapStaleMembers {
+            stale_before_ms,
+            max_members,
+        } => Ok(Self::ReapStaleMembers(ReapStaleMembersCommand {
+            stale_before_ms: TimestampMs::new(stale_before_ms),
+            max_members: u64_to_usize(max_members, "max_members")?,
+        })),
             ReplicatedBrokerCommandV1::ClaimTask {
                 group_id,
                 member_id,
@@ -546,10 +429,35 @@ impl TryFrom<ReplicatedBrokerCommandV1> for BrokerCommand {
                 expected_term: Term::new(expected_term).map_err(validation_error)?,
                 new_term: Term::new(new_term).map_err(validation_error)?,
             })),
-            command @ (ReplicatedBrokerCommandV1::RecordAuthorityFence { .. }
-            | ReplicatedBrokerCommandV1::ReleaseAuthorityFence { .. }) => {
-                convert_authority_command(command)
-            }
+        ReplicatedBrokerCommandV1::RecordAuthorityFence {
+            key,
+            revision,
+            authority_id,
+            owner_instance_id,
+            max_authority_fences,
+        } => Ok(Self::RecordAuthorityFence(
+            RecordAuthorityFenceCommand {
+                key: AuthorityFenceKey::new(key).map_err(validation_error)?,
+                revision: AuthorityRevision::new(revision).map_err(validation_error)?,
+                authority_id: AuthorityId::new(authority_id).map_err(validation_error)?,
+                owner_instance_id: AuthorityOwnerId::new(owner_instance_id)
+                    .map_err(validation_error)?,
+                max_authority_fences: u64_to_usize(max_authority_fences, "max_authority_fences")?,
+            },
+        )),
+        ReplicatedBrokerCommandV1::ReleaseAuthorityFence {
+            key,
+            expected_revision,
+            owner_instance_id,
+        } => Ok(Self::ReleaseAuthorityFence(
+            ReleaseAuthorityFenceCommand {
+                key: AuthorityFenceKey::new(key).map_err(validation_error)?,
+                expected_revision: AuthorityRevision::new(expected_revision)
+                    .map_err(validation_error)?,
+                owner_instance_id: AuthorityOwnerId::new(owner_instance_id)
+                    .map_err(validation_error)?,
+            },
+        )),
             ReplicatedBrokerCommandV1::AcquireCommandSessionOwner { .. } => {
                 Err(ReplicatedCommandError(
                     "command-session owner acquisition is consensus-owned and cannot become a Broker domain command"
@@ -557,89 +465,6 @@ impl TryFrom<ReplicatedBrokerCommandV1> for BrokerCommand {
                 ))
             }
         }
-    }
-}
-
-fn convert_coordination_command(
-    command: ReplicatedBrokerCommandV1,
-) -> Result<BrokerCommand, ReplicatedCommandError> {
-    match command {
-        ReplicatedBrokerCommandV1::EnsureNamespace {
-            namespace_id,
-            max_namespaces,
-        } => Ok(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
-            namespace_id: NamespaceId::new(namespace_id).map_err(validation_error)?,
-            max_namespaces: u64_to_usize(max_namespaces, "max_namespaces")?,
-        })),
-        ReplicatedBrokerCommandV1::PublishTask {
-            namespace_id,
-            task_id,
-            objective,
-            created_at_ms,
-            max_namespace_tasks,
-        } => Ok(BrokerCommand::PublishTask(PublishTaskCommand {
-            namespace_id: NamespaceId::new(namespace_id).map_err(validation_error)?,
-            task_id: TaskId::new(task_id).map_err(validation_error)?,
-            objective: TaskObjective::new(objective).map_err(validation_error)?,
-            created_at_ms: TimestampMs::new(created_at_ms),
-            max_namespace_tasks: u64_to_usize(max_namespace_tasks, "max_namespace_tasks")?,
-        })),
-        ReplicatedBrokerCommandV1::EnsureConsumerGroup {
-            namespace_id,
-            group_id,
-            max_namespace_groups,
-        } => Ok(BrokerCommand::EnsureConsumerGroup(
-            EnsureConsumerGroupCommand {
-                namespace_id: NamespaceId::new(namespace_id).map_err(validation_error)?,
-                group_id: ConsumerGroupId::new(group_id).map_err(validation_error)?,
-                max_namespace_groups: u64_to_usize(max_namespace_groups, "max_namespace_groups")?,
-            },
-        )),
-        ReplicatedBrokerCommandV1::JoinConsumerGroup {
-            group_id,
-            member_id,
-            capabilities,
-            now_ms,
-            max_group_members,
-        } => Ok(BrokerCommand::JoinConsumerGroup(JoinConsumerGroupCommand {
-            group_id: ConsumerGroupId::new(group_id).map_err(validation_error)?,
-            member_id: ConsumerId::new(member_id).map_err(validation_error)?,
-            capabilities: Capabilities::new(capabilities).map_err(validation_error)?,
-            now_ms: TimestampMs::new(now_ms),
-            max_group_members: u64_to_usize(max_group_members, "max_group_members")?,
-        })),
-        ReplicatedBrokerCommandV1::Heartbeat {
-            group_id,
-            member_id,
-            expected_generation,
-            now_ms,
-        } => Ok(BrokerCommand::Heartbeat(HeartbeatCommand {
-            group_id: ConsumerGroupId::new(group_id).map_err(validation_error)?,
-            member_id: ConsumerId::new(member_id).map_err(validation_error)?,
-            expected_generation: Generation::new(expected_generation),
-            now_ms: TimestampMs::new(now_ms),
-        })),
-        ReplicatedBrokerCommandV1::LeaveConsumerGroup {
-            group_id,
-            member_id,
-            expected_generation,
-        } => Ok(BrokerCommand::LeaveConsumerGroup(
-            LeaveConsumerGroupCommand {
-                group_id: ConsumerGroupId::new(group_id).map_err(validation_error)?,
-                member_id: ConsumerId::new(member_id).map_err(validation_error)?,
-                expected_generation: Generation::new(expected_generation),
-            },
-        )),
-        ReplicatedBrokerCommandV1::ReapStaleMembers {
-            stale_before_ms,
-            max_members,
-        } => Ok(BrokerCommand::ReapStaleMembers(ReapStaleMembersCommand {
-            stale_before_ms: TimestampMs::new(stale_before_ms),
-            max_members: u64_to_usize(max_members, "max_members")?,
-        })),
-        _ => Err(ReplicatedCommandError(
-            "replicated Broker command was routed to the wrong conversion family".to_owned(),
-        )),
     }
 }
 
@@ -674,46 +499,6 @@ fn usize_to_u64(value: usize, field: &'static str) -> Result<u64, ReplicatedComm
 fn u64_to_usize(value: u64, field: &'static str) -> Result<usize, ReplicatedCommandError> {
     usize::try_from(value)
         .map_err(|_| ReplicatedCommandError(format!("{field} exceeds platform usize")))
-}
-
-fn convert_authority_command(
-    command: ReplicatedBrokerCommandV1,
-) -> Result<BrokerCommand, ReplicatedCommandError> {
-    match command {
-        ReplicatedBrokerCommandV1::RecordAuthorityFence {
-            key,
-            revision,
-            authority_id,
-            owner_instance_id,
-            max_authority_fences,
-        } => Ok(BrokerCommand::RecordAuthorityFence(
-            RecordAuthorityFenceCommand {
-                key: AuthorityFenceKey::new(key).map_err(validation_error)?,
-                revision: AuthorityRevision::new(revision).map_err(validation_error)?,
-                authority_id: AuthorityId::new(authority_id).map_err(validation_error)?,
-                owner_instance_id: AuthorityOwnerId::new(owner_instance_id)
-                    .map_err(validation_error)?,
-                max_authority_fences: u64_to_usize(max_authority_fences, "max_authority_fences")?,
-            },
-        )),
-        ReplicatedBrokerCommandV1::ReleaseAuthorityFence {
-            key,
-            expected_revision,
-            owner_instance_id,
-        } => Ok(BrokerCommand::ReleaseAuthorityFence(
-            ReleaseAuthorityFenceCommand {
-                key: AuthorityFenceKey::new(key).map_err(validation_error)?,
-                expected_revision: AuthorityRevision::new(expected_revision)
-                    .map_err(validation_error)?,
-                owner_instance_id: AuthorityOwnerId::new(owner_instance_id)
-                    .map_err(validation_error)?,
-            },
-        )),
-        _ => Err(ReplicatedCommandError(
-            "non-authority replicated Broker command was routed to the authority converter"
-                .to_owned(),
-        )),
-    }
 }
 
 #[cfg(test)]

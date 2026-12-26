@@ -1,6 +1,7 @@
 use agent_broker_application::{
     BrokerError, BrokerErrorCode, BrokerErrorDisposition, CommandIdentity, CommandSequence,
-    CommandSessionId, CommandSessionOwnerRecord, SessionOwnerEpoch, SessionOwnerInstanceId,
+    CommandSessionId, CommandSessionOwnerRecord, SessionOwnerBinding, SessionOwnerEpoch,
+    SessionOwnerInstanceId,
 };
 use agent_broker_domain::results::{
     AuthorityRecordedResult, AuthorityReleasedResult, MutationMetadata,
@@ -85,7 +86,9 @@ fn owner_status_response_round_trips_found_absent_and_rejects_malformed()
             (Some(epoch), Some(instance)) => {
                 Some(CommandSessionOwnerRecord::acquired(epoch, instance))
             }
-            (Some(_), None) => Some(CommandSessionOwnerRecord::legacy_initial()),
+            (Some(_), None) => Some(CommandSessionOwnerRecord {
+                binding: SessionOwnerBinding::LegacyInitial,
+            }),
             (None, None) => None,
             (None, Some(_)) => return Err("unexpected invalid test case".into()),
         };
@@ -264,7 +267,7 @@ fn frozen_v1_v2_do_not_accept_v3_owner_surface() {
 "#;
     assert!(crate::decode_wire_request_with_limit(v1_acquisition, 16 * 1024).is_err());
 
-    let v2_owner_field = br#"{"version":2,"request_id":"v2-reject-v3","operation":"ensure_namespace","command_session_id":"session-a","command_sequence":1,"owner_instance_id":"process-a","payload":{"namespace_id":"v2-must-reject-owner-field"}}
+    let v2_owner_field = br#"{"version":2,"request_id":"v2-reject-v3","operation":"namespace.ensure","command_session_id":"session-a","command_sequence":1,"owner_instance_id":"process-a","payload":{"namespace_id":"v2-must-reject-owner-field"}}
 "#;
     assert!(crate::decode_wire_request_with_limit(v2_owner_field, 16 * 1024).is_err());
 }

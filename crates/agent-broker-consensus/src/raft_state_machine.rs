@@ -7,11 +7,10 @@ use std::io::{self, Cursor};
 use std::sync::Arc;
 
 use agent_broker_application::{
-    BrokerError, BrokerErrorCode, BrokerErrorDisposition, CommandIdentity, CommandSequence,
-    CommandSessionId, CommandSessionOwnerRecord, SessionOwnerBinding, SessionOwnerEpoch,
-    SessionOwnerInstanceId,
+    BrokerError, BrokerErrorCode, CommandIdentity, CommandSequence, CommandSessionId,
+    CommandSessionOwnerRecord, SessionOwnerBinding, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
-use agent_broker_domain::{BrokerState, BrokerStateMachine};
+use agent_broker_domain::BrokerStateMachine;
 use openraft::storage::{RaftStateMachine, Snapshot};
 use openraft::{
     BasicNode, EntryPayload, LogId, OptionalSend, SnapshotMeta, StorageError, StorageIOError,
@@ -59,49 +58,35 @@ impl AgentBrokerRaftStateMachine {
         persistence: RedbRaftPersistence,
         observation: Arc<RaftBrokerObservation>,
     ) -> Result<Self, StorageError<AgentBrokerRaftNodeId>> {
-        let persisted = read_snapshot_pair(persistence.clone()).await?;
-        if let Some((meta, data)) = persisted {
-            let decoded = decode_consensus_snapshot(&data)
-                .map_err(|error| StorageIOError::read_snapshot(Some(meta.signature()), &error))?;
-            let broker = BrokerStateMachine::from_checkpoint(decoded.checkpoint)
-                .map_err(|error| StorageIOError::read_state_machine(&error))?;
-            observation.update_state(broker.state());
-            observation.replace_session_owner_projection(
-                owner_projection(&decoded.command_sessions),
-                meta.last_log_id.map(|log_id| log_id.index),
-            );
-            return Ok(Self {
-                persistence,
-                broker,
-                command_sessions: decoded.command_sessions,
-                observation,
-                last_applied: meta.last_log_id,
-                last_membership: meta.last_membership,
-            });
-        }
-
-        let checkpoint = BrokerState::default().checkpoint();
-        let broker = BrokerStateMachine::from_checkpoint(checkpoint)
-            .map_err(|error| StorageIOError::read_state_machine(&error))?;
-        observation.update_state(broker.state());
-        observation.replace_session_owner_projection(BTreeMap::new(), None);
-        Ok(Self {
+        let mut state_machine = Self {
             persistence,
-            broker,
+            broker: BrokerStateMachine::default(),
             command_sessions: BTreeMap::new(),
             observation,
             last_applied: None,
             last_membership: StoredMembership::default(),
-        })
+        };
+        if let Some((meta, data)) = read_snapshot_pair(state_machine.persistence.clone()).await? {
+            let decoded = decode_consensus_snapshot(&data)
+                .map_err(|error| StorageIOError::read_snapshot(Some(meta.signature()), &error))?;
+            state_machine.broker = decoded.broker;
+            state_machine.command_sessions = decoded.command_sessions;
+            state_machine.last_applied = meta.last_log_id;
+            state_machine.last_membership = meta.last_membership;
+        }
+        state_machine.publish_projection();
+        Ok(state_machine)
     }
 
-    #[cfg(test)]
-    fn apply_proposal(
-        &mut self,
-        proposal: ReplicatedBrokerProposalV1,
-    ) -> io::Result<ReplicatedBrokerResponseV1> {
-        self.apply_proposal_with_session_owner(proposal)
-            .map(|(response, _)| response)
+    fn publish_projection(&self) {
+        self.observation.update_state(self.broker.state());
+        self.observation.replace_session_owner_projection(
+            self.command_sessions
+                .iter()
+                .map(|(id, record)| (id.clone(), session_owner_record(record)))
+                .collect(),
+            self.last_applied.map(|applied| applied.index),
+        );
     }
 
     fn apply_proposal_with_session_owner(
@@ -159,7 +144,7 @@ impl AgentBrokerRaftStateMachine {
     ) -> io::Result<ReplicatedBrokerResponseV1> {
         if let Some(record) = self.command_sessions.get(identity.session_id()) {
             if identity.owner_epoch() != record.binding.owner_epoch() {
-                return replicated_application_error(
+                return Ok(ReplicatedBrokerResponseV1::rejected(
                     BrokerErrorCode::StaleFence,
                     format!(
                         "command session {} owner epoch {} does not match broker-authoritative epoch {}",
@@ -167,20 +152,20 @@ impl AgentBrokerRaftStateMachine {
                         identity.owner_epoch().get(),
                         record.binding.owner_epoch().get()
                     ),
-                );
+                ));
             }
             if identity.owner_instance_id() != record.binding.owner_instance_id() {
-                return replicated_application_error(
+                return Ok(ReplicatedBrokerResponseV1::rejected(
                     BrokerErrorCode::StaleFence,
                     format!(
                         "command session {} owner instance does not match broker-authoritative owner instance",
                         identity.session_id()
                     ),
-                );
+                ));
             }
             if let Some(last_outcome) = &record.last_outcome {
                 if identity.sequence() < last_outcome.sequence {
-                    return replicated_application_error(
+                    return Ok(ReplicatedBrokerResponseV1::rejected(
                         BrokerErrorCode::StaleFence,
                         format!(
                             "command_sequence {} is older than committed sequence {} for session {}",
@@ -188,23 +173,23 @@ impl AgentBrokerRaftStateMachine {
                             last_outcome.sequence.get(),
                             identity.session_id()
                         ),
-                    );
+                    ));
                 }
                 if identity.sequence() == last_outcome.sequence {
                     if command.same_identified_request(&last_outcome.command) {
                         return Ok(last_outcome.response.clone());
                     }
-                    return replicated_application_error(
+                    return Ok(ReplicatedBrokerResponseV1::rejected(
                         BrokerErrorCode::Conflict,
                         format!(
                             "command_sequence {} for session {} is already committed with different command content",
                             identity.sequence().get(),
                             identity.session_id()
                         ),
-                    );
+                    ));
                 }
             } else if identity.sequence().get() != 1 {
-                return replicated_application_error(
+                return Ok(ReplicatedBrokerResponseV1::rejected(
                     BrokerErrorCode::StaleFence,
                     format!(
                         "new owner epoch {} for session {} must restart command_sequence at 1, got {}",
@@ -212,35 +197,35 @@ impl AgentBrokerRaftStateMachine {
                         identity.session_id(),
                         identity.sequence().get(),
                     ),
-                );
+                ));
             }
         } else {
             if identity.owner_epoch() != SessionOwnerEpoch::INITIAL {
-                return replicated_application_error(
+                return Ok(ReplicatedBrokerResponseV1::rejected(
                     BrokerErrorCode::StaleFence,
                     format!(
                         "new command session {} must begin at broker-authoritative owner epoch 1, got {}",
                         identity.session_id(),
                         identity.owner_epoch().get()
                     ),
-                );
+                ));
             }
             if identity.owner_instance_id().is_some() {
-                return replicated_application_error(
+                return Ok(ReplicatedBrokerResponseV1::rejected(
                     BrokerErrorCode::StaleFence,
                     format!(
                         "new command session {} cannot self-authorize an owner instance before broker acquisition",
                         identity.session_id()
                     ),
-                );
+                ));
             }
             if self.command_sessions.len() >= MAX_COMMAND_SESSIONS {
-                return replicated_application_error(
+                return Ok(ReplicatedBrokerResponseV1::rejected(
                     BrokerErrorCode::CapacityExceeded,
                     format!(
                         "command session capacity reached: max {MAX_COMMAND_SESSIONS} active sessions"
                     ),
-                );
+                ));
             }
         }
 
@@ -273,22 +258,22 @@ impl AgentBrokerRaftStateMachine {
         let record = match self.command_sessions.entry(session_id.clone()) {
             std::collections::btree_map::Entry::Vacant(vacant) => {
                 if expected_owner_epoch != SessionOwnerEpoch::INITIAL {
-                    return replicated_application_error(
+                    return Ok(ReplicatedBrokerResponseV1::rejected(
                         BrokerErrorCode::StaleFence,
                         format!(
                             "new command session {} must begin at broker-authoritative owner epoch 1, got {}",
                             vacant.key(),
                             expected_owner_epoch.get()
                         ),
-                    );
+                    ));
                 }
                 if session_capacity_reached {
-                    return replicated_application_error(
+                    return Ok(ReplicatedBrokerResponseV1::rejected(
                         BrokerErrorCode::CapacityExceeded,
                         format!(
                             "command session capacity reached: max {MAX_COMMAND_SESSIONS} active sessions"
                         ),
-                    );
+                    ));
                 }
                 vacant.insert(CommandSessionRecord {
                     binding: SessionOwnerBinding::Acquired {
@@ -313,20 +298,20 @@ impl AgentBrokerRaftStateMachine {
             }
         }
         if record.binding.owner_epoch() != expected_owner_epoch {
-            return replicated_application_error(
+            return Ok(ReplicatedBrokerResponseV1::rejected(
                 BrokerErrorCode::StaleFence,
                 format!(
                     "command session {session_id} expected owner epoch {} but broker-authoritative epoch is {}",
                     expected_owner_epoch.get(),
                     record.binding.owner_epoch().get()
                 ),
-            );
+            ));
         }
         let Some(next_owner_epoch) = record.binding.owner_epoch().get().checked_add(1) else {
-            return replicated_application_error(
+            return Ok(ReplicatedBrokerResponseV1::rejected(
                 BrokerErrorCode::CapacityExceeded,
                 format!("command session {session_id} owner epoch is exhausted"),
-            );
+            ));
         };
         let next_owner_epoch =
             SessionOwnerEpoch::new(next_owner_epoch).map_err(invalid_state_machine_data)?;
@@ -362,15 +347,6 @@ fn session_owner_record(record: &CommandSessionRecord) -> CommandSessionOwnerRec
     }
 }
 
-fn owner_projection(
-    sessions: &BTreeMap<CommandSessionId, CommandSessionRecord>,
-) -> BTreeMap<CommandSessionId, CommandSessionOwnerRecord> {
-    sessions
-        .iter()
-        .map(|(id, record)| (id.clone(), session_owner_record(record)))
-        .collect()
-}
-
 impl RaftStateMachine<AgentBrokerRaftTypeConfig> for AgentBrokerRaftStateMachine {
     type SnapshotBuilder = AgentBrokerRaftSnapshotBuilder;
 
@@ -399,6 +375,7 @@ impl RaftStateMachine<AgentBrokerRaftTypeConfig> for AgentBrokerRaftStateMachine
         let mut responses = Vec::new();
         for entry in entries {
             let log_id = entry.log_id;
+            let revision_before = self.broker.state().revision();
             let (response, touched_session_id) = match entry.payload {
                 EntryPayload::Blank => (ReplicatedBrokerResponseV1::RaftControl, None),
                 EntryPayload::Membership(membership) => {
@@ -410,7 +387,10 @@ impl RaftStateMachine<AgentBrokerRaftTypeConfig> for AgentBrokerRaftStateMachine
                     .map_err(|error| StorageIOError::read_state_machine(&error))?,
             };
             self.last_applied = Some(log_id);
-            self.observation.update_state(self.broker.state());
+            // Every group or term change advances the revision, so an equal one has nothing to publish.
+            if self.broker.state().revision() != revision_before {
+                self.observation.update_state(self.broker.state());
+            }
             let touched_owner = touched_session_id.as_ref().map(|session_id| {
                 (
                     session_id,
@@ -452,20 +432,13 @@ impl RaftStateMachine<AgentBrokerRaftTypeConfig> for AgentBrokerRaftStateMachine
         let data = snapshot.into_inner();
         let decoded = decode_consensus_snapshot(&data)
             .map_err(|error| StorageIOError::read_snapshot(Some(meta.signature()), &error))?;
-        let replacement = BrokerStateMachine::from_checkpoint(decoded.checkpoint)
-            .map_err(|error| StorageIOError::read_snapshot(Some(meta.signature()), &error))?;
+        persist_snapshot(self.persistence.clone(), meta, data).await?;
 
-        persist_snapshot(self.persistence.clone(), meta, &data).await?;
-
-        self.broker = replacement;
+        self.broker = decoded.broker;
         self.command_sessions = decoded.command_sessions;
         self.last_applied = meta.last_log_id;
         self.last_membership = meta.last_membership.clone();
-        self.observation.update_state(self.broker.state());
-        self.observation.replace_session_owner_projection(
-            owner_projection(&self.command_sessions),
-            self.last_applied.map(|applied| applied.index),
-        );
+        self.publish_projection();
         Ok(())
     }
 
@@ -476,8 +449,7 @@ impl RaftStateMachine<AgentBrokerRaftTypeConfig> for AgentBrokerRaftStateMachine
         let Some((meta, data)) = read_snapshot_pair(self.persistence.clone()).await? else {
             return Ok(None);
         };
-        // Read-back validates both snapshot bytes and Broker checkpoint invariants before exposing
-        // it to OpenRaft. A corrupted durable snapshot is fatal rather than silently skipped.
+        // A corrupted durable snapshot is fatal rather than handed to OpenRaft.
         let _decoded = decode_consensus_snapshot(&data)
             .map_err(|error| StorageIOError::read_snapshot(Some(meta.signature()), &error))?;
         Ok(Some(Snapshot {
@@ -485,15 +457,6 @@ impl RaftStateMachine<AgentBrokerRaftTypeConfig> for AgentBrokerRaftStateMachine
             snapshot: Box::new(Cursor::new(data)),
         }))
     }
-}
-
-fn replicated_application_error(
-    code: BrokerErrorCode,
-    message: impl Into<String>,
-) -> io::Result<ReplicatedBrokerResponseV1> {
-    let error = BrokerError::new(code, message).with_disposition(BrokerErrorDisposition::Rejected);
-    ReplicatedBrokerResponseV1::from_pre_application_rejection(error)
-        .map_err(invalid_state_machine_data)
 }
 
 fn invalid_state_machine_data(error: impl std::fmt::Display) -> io::Error {

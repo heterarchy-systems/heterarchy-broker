@@ -1,8 +1,7 @@
 use std::fmt;
 use std::num::NonZeroU64;
 
-const MAX_COMMAND_SESSION_ID_BYTES: usize = 128;
-const MAX_OWNER_INSTANCE_ID_BYTES: usize = 128;
+const MAX_IDENTIFIER_BYTES: usize = 128;
 
 /// Stable provider-neutral client session identity used only for idempotent consensus mutation ordering.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -17,7 +16,7 @@ impl CommandSessionId {
     /// unsupported character, or contains characters outside the Broker identifier alphabet.
     pub fn new(value: impl Into<String>) -> Result<Self, CommandIdentityError> {
         let value = value.into();
-        validate_session_id(&value)?;
+        validate_identifier(&value).map_err(CommandIdentityError::InvalidSessionId)?;
         Ok(Self(value))
     }
 
@@ -98,8 +97,7 @@ impl SessionOwnerInstanceId {
     /// unsupported character, or contains characters outside the Broker identifier alphabet.
     pub fn new(value: impl Into<String>) -> Result<Self, CommandIdentityError> {
         let value = value.into();
-        validate_identifier(&value, MAX_OWNER_INSTANCE_ID_BYTES)
-            .map_err(CommandIdentityError::InvalidOwnerInstanceId)?;
+        validate_identifier(&value).map_err(CommandIdentityError::InvalidOwnerInstanceId)?;
         Ok(Self(value))
     }
 
@@ -169,11 +167,6 @@ impl SessionOwnerBinding {
             } => Some(owner_instance_id),
         }
     }
-
-    #[must_use]
-    pub const fn is_acquired(&self) -> bool {
-        matches!(self, Self::Acquired { .. })
-    }
 }
 
 /// Stable mutation identity for an explicitly acquired v3 session owner.
@@ -219,26 +212,6 @@ impl OwnedCommandIdentity {
     #[must_use]
     pub const fn sequence(&self) -> CommandSequence {
         self.sequence
-    }
-
-    #[must_use]
-    pub fn into_command_identity(self) -> CommandIdentity {
-        CommandIdentity::new_with_owner(
-            self.session_id,
-            self.owner_epoch,
-            self.owner_instance_id,
-            self.sequence,
-        )
-    }
-
-    #[must_use]
-    pub fn to_command_identity(&self) -> CommandIdentity {
-        CommandIdentity::new_with_owner(
-            self.session_id.clone(),
-            self.owner_epoch,
-            self.owner_instance_id.clone(),
-            self.sequence,
-        )
     }
 }
 
@@ -352,16 +325,8 @@ impl fmt::Display for CommandIdentityError {
 
 impl std::error::Error for CommandIdentityError {}
 
-fn validate_session_id(value: &str) -> Result<(), CommandIdentityError> {
-    validate_identifier(value, MAX_COMMAND_SESSION_ID_BYTES)
-        .map_err(CommandIdentityError::InvalidSessionId)
-}
-
-fn validate_identifier(value: &str, max_bytes: usize) -> Result<(), &'static str> {
-    if value.is_empty() {
-        return Err("must not be empty");
-    }
-    if value.len() > max_bytes {
+fn validate_identifier(value: &str) -> Result<(), &'static str> {
+    if value.len() > MAX_IDENTIFIER_BYTES {
         return Err("must be at most 128 ASCII bytes");
     }
     let mut bytes = value.bytes();

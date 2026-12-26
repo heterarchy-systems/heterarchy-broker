@@ -12,17 +12,16 @@ use std::fmt;
 use crate::authority::{AuthorityFence, AuthorityFenceError};
 use crate::checkpoint::{AuthorityFenceCheckpoint, BrokerCheckpoint, NamespaceCheckpoint};
 use crate::commands::BrokerCommand;
-use crate::group::{GroupCoordinator, GroupCoordinatorError};
 use crate::results::{AppliedMutation, BrokerMutationResult, MutationMetadata, StateChangeSet};
 use crate::{
-    AuthorityFenceKey, Capabilities, ConsumerGroup, ConsumerGroupDirectory, ConsumerGroupError,
-    ConsumerGroupId, ConsumerGroupSummary, ConsumerId, LeaseEpoch, LeaseId, NamespaceId, Revision,
-    Task, TaskId, TaskTransitionError, Term, TimestampMs,
+    AuthorityFenceKey, ConsumerGroup, ConsumerGroupDirectory, ConsumerGroupError, ConsumerGroupId,
+    ConsumerId, LeaseId, NamespaceId, Revision, Task, TaskId, TaskTransitionError, Term,
+    TimestampMs,
 };
 
 type ReadyTaskHeap = BinaryHeap<Reverse<(TimestampMs, TaskId)>>;
-type LeaseExpirationHeap = BinaryHeap<Reverse<(TimestampMs, TaskId, LeaseEpoch)>>;
-type CompletedTaskHeap = BinaryHeap<Reverse<(TimestampMs, TaskId)>>;
+/// Tasks ordered by the timestamp that makes them due; holds exactly one entry per indexed Task.
+type TaskDeadlineIndex = BTreeSet<(TimestampMs, TaskId)>;
 
 /// Namespace record retained by the authoritative Broker state.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -123,52 +122,20 @@ impl BrokerState {
         self.groups.get(group_id)
     }
 
-    /// Return namespace count.
-    #[must_use]
-    pub fn namespace_count(&self) -> usize {
-        self.namespaces.len()
-    }
-
-    /// Return retained task count.
-    #[must_use]
-    pub fn task_count(&self) -> usize {
-        self.tasks.len()
-    }
-
-    /// Return Consumer Group count.
-    #[must_use]
-    pub fn group_count(&self) -> usize {
-        self.groups.len()
-    }
-
-    /// Return retained authority fence record count, including tombstones.
-    #[must_use]
-    pub fn authority_fence_count(&self) -> usize {
-        self.authority_fences.len()
-    }
-
     /// Borrow one generic authority fence by key.
     #[must_use]
     pub fn authority_fence(&self, key: &AuthorityFenceKey) -> Option<&AuthorityFence> {
         self.authority_fences.get(key)
     }
 
-    /// Return deterministic Consumer Group summaries ordered by Group ID.
-    #[must_use]
-    pub fn group_summaries(&self) -> Vec<ConsumerGroupSummary> {
-        self.groups.values().map(ConsumerGroup::summary).collect()
-    }
-
-    /// Return one Consumer Group summary without exposing mutable Group state.
-    #[must_use]
-    pub fn group_summary(&self, group_id: &ConsumerGroupId) -> Option<ConsumerGroupSummary> {
-        self.groups.get(group_id).map(ConsumerGroup::summary)
-    }
-
     /// Return one internally consistent read-only Group directory snapshot.
     #[must_use]
     pub fn group_directory(&self) -> ConsumerGroupDirectory {
-        ConsumerGroupDirectory::new(self.term, self.revision, self.group_summaries())
+        ConsumerGroupDirectory::new(
+            self.term,
+            self.revision,
+            self.groups.values().map(ConsumerGroup::summary).collect(),
+        )
     }
 
     /// Export the complete logical authoritative state without derived runtime indexes.
@@ -221,8 +188,6 @@ pub enum StateMachineError {
     StaleTerm { expected: Term, actual: Term },
     /// A proposed new Broker term is not strictly greater than the current term.
     NewTermNotGreater { current: Term, proposed: Term },
-    /// Namespace Task accounting would underflow during completed-Task pruning.
-    TaskCountUnderflow(NamespaceId),
     /// Timestamp arithmetic overflowed instead of wrapping.
     TimestampOverflow,
     /// Task transition rejected stale lease/state fencing.
@@ -270,10 +235,6 @@ impl fmt::Display for StateMachineError {
                 "new Broker term {} must be greater than current term {}",
                 proposed.get(),
                 current.get()
-            ),
-            Self::TaskCountUnderflow(namespace_id) => write!(
-                formatter,
-                "namespace {namespace_id} task count underflow during pruning"
             ),
             Self::TimestampOverflow => formatter.write_str("timestamp arithmetic overflowed"),
             Self::TaskTransition(error) => error.fmt(formatter),
@@ -348,15 +309,6 @@ impl From<ConsumerGroupError> for StateMachineError {
     }
 }
 
-impl From<GroupCoordinatorError> for StateMachineError {
-    fn from(error: GroupCoordinatorError) -> Self {
-        match error {
-            GroupCoordinatorError::GroupNotFound(group_id) => Self::ConsumerGroupNotFound(group_id),
-            GroupCoordinatorError::Transition(error) => Self::ConsumerGroupTransition(error),
-        }
-    }
-}
-
 impl From<TaskTransitionError> for StateMachineError {
     fn from(error: TaskTransitionError) -> Self {
         Self::TaskTransition(error)
@@ -368,10 +320,10 @@ impl From<TaskTransitionError> for StateMachineError {
 pub struct BrokerStateMachine {
     state: BrokerState,
     ready_tasks: BTreeMap<NamespaceId, ReadyTaskHeap>,
-    lease_expirations: BTreeMap<NamespaceId, LeaseExpirationHeap>,
+    lease_expirations: BTreeMap<NamespaceId, TaskDeadlineIndex>,
     active_lease_tasks: BTreeMap<LeaseId, TaskId>,
     member_lease_tasks: BTreeMap<(ConsumerGroupId, ConsumerId), BTreeSet<TaskId>>,
-    completed_tasks: CompletedTaskHeap,
+    completed_tasks: TaskDeadlineIndex,
     namespace_task_counts: BTreeMap<NamespaceId, usize>,
     namespace_group_counts: BTreeMap<NamespaceId, usize>,
     changed_namespaces: BTreeSet<NamespaceId>,
@@ -386,25 +338,6 @@ impl BrokerStateMachine {
     #[must_use]
     pub const fn state(&self) -> &BrokerState {
         &self.state
-    }
-
-    /// Return logical consumers in `group_id` matching every required capability (read-only, no
-    /// task assignment).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StateMachineError::ConsumerGroupNotFound`] when `group_id` is not registered.
-    pub fn consumers_matching_capabilities(
-        &self,
-        group_id: &ConsumerGroupId,
-        required_capabilities: &Capabilities,
-    ) -> Result<Vec<ConsumerId>, StateMachineError> {
-        GroupCoordinator::consumers_matching_capabilities(
-            &self.state.groups,
-            group_id,
-            required_capabilities,
-        )
-        .map_err(StateMachineError::from)
     }
 
     /// Apply one deterministic command and return its typed result plus explicit changed entities.
@@ -480,13 +413,16 @@ impl BrokerStateMachine {
         self.changed_authority_fences.clear();
     }
 
-    fn take_changes(&self) -> StateChangeSet {
+    fn take_changes(&mut self) -> StateChangeSet {
+        fn drain<T>(changed: &mut BTreeSet<T>) -> Vec<T> {
+            std::mem::take(changed).into_iter().collect()
+        }
         StateChangeSet {
-            namespaces: self.changed_namespaces.iter().cloned().collect(),
-            tasks: self.changed_tasks.iter().cloned().collect(),
-            deleted_tasks: self.deleted_tasks.iter().cloned().collect(),
-            groups: self.changed_groups.iter().cloned().collect(),
-            authority_fences: self.changed_authority_fences.iter().cloned().collect(),
+            namespaces: drain(&mut self.changed_namespaces),
+            tasks: drain(&mut self.changed_tasks),
+            deleted_tasks: drain(&mut self.deleted_tasks),
+            groups: drain(&mut self.changed_groups),
+            authority_fences: drain(&mut self.changed_authority_fences),
         }
     }
 }

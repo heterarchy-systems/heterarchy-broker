@@ -1,15 +1,15 @@
-use std::collections::BTreeMap;
-
 use agent_broker_application::{CommandIdentity, CommandSequence, CommandSessionId};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::wire_v1::{
+    broker_error, decode_request_parts, decode_success_payload, encode_bounded, ensure_frame_limit,
+    invalid_request, object, request_payload, response_object,
+};
 use crate::{
     BrokerRequest, BrokerRequestV3, BrokerResponse, Operation, PROTOCOL_VERSION,
     PROTOCOL_VERSION_V3, ProtocolCodecError, RequestId, ResponseDecodeError, SuccessPayload,
     decode_request_v3_with_limit, decode_request_with_limit,
-    decode_response_for_operation_with_limit, encode_request_with_limit,
-    encode_response_with_limit,
 };
 
 pub const PROTOCOL_VERSION_V2: u32 = 2;
@@ -160,9 +160,7 @@ pub fn decode_wire_request_with_limit(
         PROTOCOL_VERSION => {
             decode_request_with_limit(frame, max_frame_bytes).map(BrokerWireRequest::V1)
         }
-        PROTOCOL_VERSION_V2 => {
-            decode_identified_request_with_limit(frame, max_frame_bytes).map(BrokerWireRequest::V2)
-        }
+        PROTOCOL_VERSION_V2 => decode_identified_request(frame).map(BrokerWireRequest::V2),
         PROTOCOL_VERSION_V3 => {
             decode_request_v3_with_limit(frame, max_frame_bytes).map(BrokerWireRequest::V3)
         }
@@ -172,11 +170,7 @@ pub fn decode_wire_request_with_limit(
     }
 }
 
-fn decode_identified_request_with_limit(
-    frame: &[u8],
-    max_frame_bytes: usize,
-) -> Result<IdentifiedBrokerRequest, ProtocolCodecError> {
-    ensure_frame_limit(frame.len(), max_frame_bytes)?;
+fn decode_identified_request(frame: &[u8]) -> Result<IdentifiedBrokerRequest, ProtocolCodecError> {
     let envelope: RequestEnvelopeV2 = serde_json::from_slice(frame).map_err(|error| {
         invalid_request(format!(
             "Request frame must be valid protocol-v2 JSON: {error}"
@@ -193,14 +187,7 @@ fn decode_identified_request_with_limit(
     let sequence = CommandSequence::new(envelope.command_sequence)
         .map_err(|error| invalid_request(error.to_string()))?;
     let identity = CommandIdentity::new(session_id, sequence);
-    let v1 = object([
-        ("operation", Value::String(envelope.operation)),
-        ("payload", envelope.payload),
-        ("request_id", Value::String(envelope.request_id)),
-        ("version", Value::from(PROTOCOL_VERSION)),
-    ]);
-    let v1_frame = serialize_bounded(&v1, max_frame_bytes)?;
-    let request = decode_request_with_limit(&v1_frame, max_frame_bytes)?;
+    let request = decode_request_parts(envelope.request_id, &envelope.operation, envelope.payload)?;
     IdentifiedBrokerRequest::new(identity, request)
 }
 
@@ -225,13 +212,6 @@ pub fn encode_identified_request_with_limit(
     request: &IdentifiedBrokerRequest,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, ProtocolCodecError> {
-    let v1_frame = encode_request_with_limit(request.request(), max_frame_bytes)?;
-    let mut v1: Value = serde_json::from_slice(&v1_frame)
-        .map_err(|error| ProtocolCodecError::Serialization(error.to_string()))?;
-    let payload = v1
-        .get_mut("payload")
-        .map(Value::take)
-        .ok_or_else(|| invalid_request("internal protocol-v1 request encoding omitted payload"))?;
     let root = object([
         (
             "command_sequence",
@@ -239,20 +219,14 @@ pub fn encode_identified_request_with_limit(
         ),
         (
             "command_session_id",
-            Value::String(request.identity().session_id().as_str().to_owned()),
+            Value::from(request.identity().session_id().as_str()),
         ),
-        (
-            "operation",
-            Value::String(request.operation().as_str().to_owned()),
-        ),
-        ("payload", payload),
-        (
-            "request_id",
-            Value::String(request.request_id().as_str().to_owned()),
-        ),
+        ("operation", Value::from(request.operation().as_str())),
+        ("payload", request_payload(request.request())),
+        ("request_id", Value::from(request.request_id().as_str())),
         ("version", Value::from(PROTOCOL_VERSION_V2)),
     ]);
-    serialize_bounded(&root, max_frame_bytes)
+    encode_bounded(&root, max_frame_bytes)
 }
 
 /// Encode one Broker response as a protocol-v2 response envelope.
@@ -274,14 +248,10 @@ pub fn encode_response_v2_with_limit(
     response: &BrokerResponse,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, ProtocolCodecError> {
-    let v1_frame = encode_response_with_limit(response, max_frame_bytes)?;
-    let mut root: Value = serde_json::from_slice(&v1_frame)
-        .map_err(|error| ProtocolCodecError::Serialization(error.to_string()))?;
-    let object = root.as_object_mut().ok_or_else(|| {
-        invalid_request("internal protocol-v1 response encoding was not an object")
-    })?;
-    object.insert("version".to_owned(), Value::from(PROTOCOL_VERSION_V2));
-    serialize_bounded(&root, max_frame_bytes)
+    encode_bounded(
+        &response_object(response, PROTOCOL_VERSION_V2)?,
+        max_frame_bytes,
+    )
 }
 
 /// Decode one correlated protocol-v2 response for the operation that produced it.
@@ -327,72 +297,24 @@ pub fn decode_response_v2_for_operation_with_limit(
         ))
         .into());
     }
-    let root = match (envelope.ok, envelope.result, envelope.error) {
-        (true, Some(result), None) => object([
-            ("ok", Value::Bool(true)),
-            ("request_id", Value::String(envelope.request_id)),
-            ("result", result),
-            ("version", Value::from(PROTOCOL_VERSION)),
-        ]),
-        (false, None, Some(error)) => object([
-            (
-                "error",
-                object([
-                    ("code", Value::String(error.code)),
-                    ("message", Value::String(error.message)),
-                ]),
-            ),
-            ("ok", Value::Bool(false)),
-            ("request_id", Value::String(envelope.request_id)),
-            ("version", Value::from(PROTOCOL_VERSION)),
-        ]),
-        (true, _, _) => {
-            return Err(invalid_request(
-                "protocol-v2 success response must contain result and no error",
-            )
-            .into());
-        }
-        (false, _, _) => {
-            return Err(invalid_request(
-                "protocol-v2 error response must contain error and no result",
-            )
-            .into());
-        }
-    };
-    let v1_frame = serialize_bounded(&root, max_frame_bytes)?;
-    decode_response_for_operation_with_limit(
-        &v1_frame,
-        expected_request_id,
-        operation,
-        max_frame_bytes,
-    )
-}
-
-fn serialize_bounded(value: &Value, max_frame_bytes: usize) -> Result<Vec<u8>, ProtocolCodecError> {
-    let mut encoded = serde_json::to_vec(value)
-        .map_err(|error| ProtocolCodecError::Serialization(error.to_string()))?;
-    encoded.push(b'\n');
-    ensure_frame_limit(encoded.len(), max_frame_bytes)?;
-    Ok(encoded)
-}
-
-fn ensure_frame_limit(actual: usize, max: usize) -> Result<(), ProtocolCodecError> {
-    if actual > max {
-        return Err(ProtocolCodecError::FrameTooLarge { actual, max });
+    if envelope.request_id != expected_request_id.as_str() {
+        return Err(invalid_request("Response request_id does not match the request.").into());
     }
-    Ok(())
-}
-
-fn invalid_request(message: impl Into<String>) -> ProtocolCodecError {
-    ProtocolCodecError::InvalidRequest(message.into())
-}
-
-fn object<const N: usize>(entries: [(&'static str, Value); N]) -> Value {
-    let map = entries
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value))
-        .collect::<BTreeMap<_, _>>();
-    Value::Object(map.into_iter().collect())
+    match (envelope.ok, envelope.result, envelope.error) {
+        (true, Some(result), None) => Ok(decode_success_payload(operation, result)?),
+        (false, None, Some(error)) => Err(ResponseDecodeError::Broker(broker_error(
+            &error.code,
+            error.message,
+        )?)),
+        (true, _, _) => Err(invalid_request(
+            "protocol-v2 success response must contain result and no error",
+        )
+        .into()),
+        (false, _, _) => Err(invalid_request(
+            "protocol-v2 error response must contain error and no result",
+        )
+        .into()),
+    }
 }
 
 #[cfg(test)]
@@ -434,7 +356,7 @@ mod tests {
         );
         assert!(health.is_err());
 
-        let invalid = br#"{"version":2,"request_id":"req","operation":"namespace.ensure","command_session_id":"client-a","command_sequence":0,"payload":{"namespace_id":"x"}}\n"#;
+        let invalid = br#"{"version":2,"request_id":"req","operation":"namespace.ensure","command_session_id":"client-a","command_sequence":0,"payload":{"namespace_id":"x"}}"#;
         assert!(decode_wire_request(invalid).is_err());
         Ok(())
     }

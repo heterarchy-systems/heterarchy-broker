@@ -10,18 +10,15 @@ use crate::{
     TaskState,
 };
 
-use super::{
-    BrokerState, BrokerStateMachine, CompletedTaskHeap, LeaseExpirationHeap, Namespace,
-    ReadyTaskHeap,
-};
+use super::{BrokerState, BrokerStateMachine, Namespace, ReadyTaskHeap, TaskDeadlineIndex};
 
 #[derive(Debug, Default)]
 struct RestoredIndexes {
     ready_tasks: BTreeMap<NamespaceId, ReadyTaskHeap>,
-    lease_expirations: BTreeMap<NamespaceId, LeaseExpirationHeap>,
+    lease_expirations: BTreeMap<NamespaceId, TaskDeadlineIndex>,
     active_lease_tasks: BTreeMap<LeaseId, TaskId>,
     member_lease_tasks: BTreeMap<(ConsumerGroupId, ConsumerId), BTreeSet<TaskId>>,
-    completed_tasks: CompletedTaskHeap,
+    completed_tasks: TaskDeadlineIndex,
     namespace_task_counts: BTreeMap<NamespaceId, usize>,
     namespace_group_counts: BTreeMap<NamespaceId, usize>,
 }
@@ -228,17 +225,12 @@ impl BrokerStateMachine {
                     .lease_expirations
                     .entry(task.namespace_id().clone())
                     .or_default()
-                    .push(Reverse((
-                        lease.expires_at_ms(),
-                        task.task_id().clone(),
-                        lease.lease_epoch(),
-                    )));
+                    .insert((lease.expires_at_ms(), task.task_id().clone()));
             }
             TaskState::Completed(completed) => {
-                indexes.completed_tasks.push(Reverse((
-                    completed.completed_at_ms(),
-                    task.task_id().clone(),
-                )));
+                indexes
+                    .completed_tasks
+                    .insert((completed.completed_at_ms(), task.task_id().clone()));
             }
         }
         Ok(())

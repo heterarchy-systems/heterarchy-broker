@@ -159,7 +159,7 @@ pub struct StateChangeSet {
     pub namespaces: Vec<NamespaceId>,
     /// Task records that changed.
     pub tasks: Vec<TaskId>,
-    /// Task tombstones emitted by pruning; empty until pruning is ported.
+    /// Task tombstones emitted by pruning.
     pub deleted_tasks: Vec<TaskId>,
     /// Consumer Group records that changed.
     pub groups: Vec<ConsumerGroupId>,
@@ -179,7 +179,7 @@ impl StateChangeSet {
     }
 }
 
-/// Typed result variants currently supported by the Rust state machine.
+/// Typed result of one state-machine command.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum BrokerMutationResult {
     /// Namespace result.

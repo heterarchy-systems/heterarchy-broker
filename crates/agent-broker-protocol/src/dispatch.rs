@@ -30,11 +30,9 @@ pub enum DispatchResult {
     AuthorityReleased(AuthorityReleasedResult),
 }
 
-/// Maps validated protocol requests into provider-neutral Broker application use cases.
+/// Maps validated protocol requests into Broker application use cases.
 ///
-/// The network/runtime boundary supplies one authoritative observation timestamp per request. The
-/// dispatcher never reads wall-clock time itself, keeping protocol-to-application mapping fully
-/// deterministic in tests and reusable by standalone or future replicated runtimes.
+/// The runtime supplies the observation timestamp; the dispatcher never reads the clock.
 pub struct BrokerRequestDispatcher<C> {
     service: BrokerApplicationService<C>,
 }
@@ -48,13 +46,7 @@ where
         Self { service }
     }
 
-    #[must_use]
-    pub fn into_service(self) -> BrokerApplicationService<C> {
-        self.service
-    }
-
-    /// Borrow the application service for runtime-owned maintenance proposals that are deliberately
-    /// not exposed as protocol-v1 operations.
+    /// Borrow the application service for runtime-owned maintenance, which has no wire operation.
     #[must_use]
     pub fn application_service_mut(&mut self) -> &mut BrokerApplicationService<C> {
         &mut self.service
@@ -139,93 +131,7 @@ where
     ) -> Result<DispatchResult, BrokerError> {
         match request {
             BrokerRequest::Health(_) => Ok(DispatchResult::Health(self.service.health())),
-            BrokerRequest::EnsureNamespace(request) => self
-                .service
-                .ensure_namespace(request.namespace_id)
-                .map(DispatchResult::Namespace),
-            BrokerRequest::PublishTask(request) => self
-                .service
-                .publish_task(
-                    request.namespace_id,
-                    request.task_id,
-                    request.objective,
-                    observed_at_ms,
-                )
-                .map(DispatchResult::TaskPublished),
-            BrokerRequest::EnsureConsumerGroup(request) => self
-                .service
-                .ensure_consumer_group(request.namespace_id, request.group_id)
-                .map(DispatchResult::ConsumerGroup),
-            BrokerRequest::JoinConsumerGroup(request) => {
-                let capabilities = request.capabilities.into_normalized().map_err(|error| {
-                    BrokerError::new(BrokerErrorCode::InvalidRequest, error.to_string())
-                })?;
-                self.service
-                    .join_consumer_group(
-                        request.group_id,
-                        request.member_id,
-                        capabilities,
-                        observed_at_ms,
-                    )
-                    .map(DispatchResult::ConsumerGroup)
-            }
-            BrokerRequest::Heartbeat(request) => self
-                .service
-                .heartbeat(
-                    request.group_id,
-                    request.member_id,
-                    request.expected_generation,
-                    observed_at_ms,
-                )
-                .map(DispatchResult::Heartbeat),
-            BrokerRequest::LeaveConsumerGroup(request) => self
-                .service
-                .leave_consumer_group(
-                    request.group_id,
-                    request.member_id,
-                    request.expected_generation,
-                )
-                .map(DispatchResult::ConsumerGroup),
-            BrokerRequest::ClaimTask(request) => self
-                .service
-                .claim_task(ClaimTaskInput {
-                    group_id: request.group_id,
-                    member_id: request.member_id,
-                    expected_term: request.expected_term,
-                    expected_generation: request.expected_generation,
-                    lease_id: request.lease_id,
-                    now_ms: observed_at_ms,
-                    lease_duration: request.lease_duration,
-                })
-                .map(DispatchResult::TaskClaimed),
-            BrokerRequest::RenewTaskLease(request) => self
-                .service
-                .renew_task_lease(RenewTaskLeaseInput {
-                    task_id: request.task_id,
-                    group_id: request.group_id,
-                    member_id: request.member_id,
-                    expected_term: request.expected_term,
-                    expected_generation: request.expected_generation,
-                    expected_lease_epoch: request.expected_lease_epoch,
-                    lease_id: request.lease_id,
-                    now_ms: observed_at_ms,
-                    lease_duration: request.lease_duration,
-                })
-                .map(DispatchResult::TaskLeaseRenewed),
-            BrokerRequest::CompleteTask(request) => self
-                .service
-                .complete_task(CompleteTaskInput {
-                    task_id: request.task_id,
-                    group_id: request.group_id,
-                    member_id: request.member_id,
-                    expected_term: request.expected_term,
-                    expected_generation: request.expected_generation,
-                    expected_lease_epoch: request.expected_lease_epoch,
-                    lease_id: request.lease_id,
-                    result: request.result,
-                    completed_at_ms: observed_at_ms,
-                })
-                .map(DispatchResult::TaskCompleted),
+            request => self.dispatch_mutation(None, request, observed_at_ms),
         }
     }
 
@@ -241,18 +147,26 @@ where
         request: BrokerRequest,
         observed_at_ms: TimestampMs,
     ) -> Result<DispatchResult, BrokerError> {
+        self.dispatch_mutation(Some(identity), request, observed_at_ms)
+    }
+
+    fn dispatch_mutation(
+        &mut self,
+        identity: Option<CommandIdentity>,
+        request: BrokerRequest,
+        observed_at_ms: TimestampMs,
+    ) -> Result<DispatchResult, BrokerError> {
+        let service = &mut self.service;
         match request {
             BrokerRequest::Health(_) => Err(BrokerError::new(
                 BrokerErrorCode::InvalidRequest,
                 "identified protocol requests are mutation-only",
             )),
-            BrokerRequest::EnsureNamespace(request) => self
-                .service
-                .ensure_namespace_identified(identity, request.namespace_id)
+            BrokerRequest::EnsureNamespace(request) => service
+                .ensure_namespace(identity, request.namespace_id)
                 .map(DispatchResult::Namespace),
-            BrokerRequest::PublishTask(request) => self
-                .service
-                .publish_task_identified(
+            BrokerRequest::PublishTask(request) => service
+                .publish_task(
                     identity,
                     request.namespace_id,
                     request.task_id,
@@ -260,16 +174,25 @@ where
                     observed_at_ms,
                 )
                 .map(DispatchResult::TaskPublished),
-            BrokerRequest::EnsureConsumerGroup(request) => self
-                .service
-                .ensure_consumer_group_identified(identity, request.namespace_id, request.group_id)
+            BrokerRequest::EnsureConsumerGroup(request) => service
+                .ensure_consumer_group(identity, request.namespace_id, request.group_id)
                 .map(DispatchResult::ConsumerGroup),
             BrokerRequest::JoinConsumerGroup(request) => {
-                dispatch_identified_join(&mut self.service, identity, request, observed_at_ms)
+                let capabilities = request.capabilities.into_normalized().map_err(|error| {
+                    BrokerError::new(BrokerErrorCode::InvalidRequest, error.to_string())
+                })?;
+                service
+                    .join_consumer_group(
+                        identity,
+                        request.group_id,
+                        request.member_id,
+                        capabilities,
+                        observed_at_ms,
+                    )
+                    .map(DispatchResult::ConsumerGroup)
             }
-            BrokerRequest::Heartbeat(request) => self
-                .service
-                .heartbeat_identified(
+            BrokerRequest::Heartbeat(request) => service
+                .heartbeat(
                     identity,
                     request.group_id,
                     request.member_id,
@@ -277,115 +200,60 @@ where
                     observed_at_ms,
                 )
                 .map(DispatchResult::Heartbeat),
-            BrokerRequest::LeaveConsumerGroup(request) => self
-                .service
-                .leave_consumer_group_identified(
+            BrokerRequest::LeaveConsumerGroup(request) => service
+                .leave_consumer_group(
                     identity,
                     request.group_id,
                     request.member_id,
                     request.expected_generation,
                 )
                 .map(DispatchResult::ConsumerGroup),
-            BrokerRequest::ClaimTask(request) => {
-                dispatch_identified_claim(&mut self.service, identity, request, observed_at_ms)
-            }
-            BrokerRequest::RenewTaskLease(request) => {
-                dispatch_identified_renew(&mut self.service, identity, request, observed_at_ms)
-            }
-            BrokerRequest::CompleteTask(request) => {
-                dispatch_identified_complete(&mut self.service, identity, request, observed_at_ms)
-            }
+            BrokerRequest::ClaimTask(request) => service
+                .claim_task(
+                    identity,
+                    ClaimTaskInput {
+                        group_id: request.group_id,
+                        member_id: request.member_id,
+                        expected_term: request.expected_term,
+                        expected_generation: request.expected_generation,
+                        lease_id: request.lease_id,
+                        now_ms: observed_at_ms,
+                        lease_duration: request.lease_duration,
+                    },
+                )
+                .map(DispatchResult::TaskClaimed),
+            BrokerRequest::RenewTaskLease(request) => service
+                .renew_task_lease(
+                    identity,
+                    RenewTaskLeaseInput {
+                        task_id: request.task_id,
+                        group_id: request.group_id,
+                        member_id: request.member_id,
+                        expected_term: request.expected_term,
+                        expected_generation: request.expected_generation,
+                        expected_lease_epoch: request.expected_lease_epoch,
+                        lease_id: request.lease_id,
+                        now_ms: observed_at_ms,
+                        lease_duration: request.lease_duration,
+                    },
+                )
+                .map(DispatchResult::TaskLeaseRenewed),
+            BrokerRequest::CompleteTask(request) => service
+                .complete_task(
+                    identity,
+                    CompleteTaskInput {
+                        task_id: request.task_id,
+                        group_id: request.group_id,
+                        member_id: request.member_id,
+                        expected_term: request.expected_term,
+                        expected_generation: request.expected_generation,
+                        expected_lease_epoch: request.expected_lease_epoch,
+                        lease_id: request.lease_id,
+                        result: request.result,
+                        completed_at_ms: observed_at_ms,
+                    },
+                )
+                .map(DispatchResult::TaskCompleted),
         }
     }
-}
-
-fn dispatch_identified_join<C: ConsensusAdapter>(
-    service: &mut BrokerApplicationService<C>,
-    identity: CommandIdentity,
-    request: crate::JoinConsumerGroupRequest,
-    observed_at_ms: TimestampMs,
-) -> Result<DispatchResult, BrokerError> {
-    let capabilities = request
-        .capabilities
-        .into_normalized()
-        .map_err(|error| BrokerError::new(BrokerErrorCode::InvalidRequest, error.to_string()))?;
-    service
-        .join_consumer_group_identified(
-            identity,
-            request.group_id,
-            request.member_id,
-            capabilities,
-            observed_at_ms,
-        )
-        .map(DispatchResult::ConsumerGroup)
-}
-
-fn dispatch_identified_claim<C: ConsensusAdapter>(
-    service: &mut BrokerApplicationService<C>,
-    identity: CommandIdentity,
-    request: crate::ClaimTaskRequest,
-    observed_at_ms: TimestampMs,
-) -> Result<DispatchResult, BrokerError> {
-    service
-        .claim_task_identified(
-            identity,
-            ClaimTaskInput {
-                group_id: request.group_id,
-                member_id: request.member_id,
-                expected_term: request.expected_term,
-                expected_generation: request.expected_generation,
-                lease_id: request.lease_id,
-                now_ms: observed_at_ms,
-                lease_duration: request.lease_duration,
-            },
-        )
-        .map(DispatchResult::TaskClaimed)
-}
-
-fn dispatch_identified_renew<C: ConsensusAdapter>(
-    service: &mut BrokerApplicationService<C>,
-    identity: CommandIdentity,
-    request: crate::RenewTaskLeaseRequest,
-    observed_at_ms: TimestampMs,
-) -> Result<DispatchResult, BrokerError> {
-    service
-        .renew_task_lease_identified(
-            identity,
-            RenewTaskLeaseInput {
-                task_id: request.task_id,
-                group_id: request.group_id,
-                member_id: request.member_id,
-                expected_term: request.expected_term,
-                expected_generation: request.expected_generation,
-                expected_lease_epoch: request.expected_lease_epoch,
-                lease_id: request.lease_id,
-                now_ms: observed_at_ms,
-                lease_duration: request.lease_duration,
-            },
-        )
-        .map(DispatchResult::TaskLeaseRenewed)
-}
-
-fn dispatch_identified_complete<C: ConsensusAdapter>(
-    service: &mut BrokerApplicationService<C>,
-    identity: CommandIdentity,
-    request: crate::CompleteTaskRequest,
-    observed_at_ms: TimestampMs,
-) -> Result<DispatchResult, BrokerError> {
-    service
-        .complete_task_identified(
-            identity,
-            CompleteTaskInput {
-                task_id: request.task_id,
-                group_id: request.group_id,
-                member_id: request.member_id,
-                expected_term: request.expected_term,
-                expected_generation: request.expected_generation,
-                expected_lease_epoch: request.expected_lease_epoch,
-                lease_id: request.lease_id,
-                result: request.result,
-                completed_at_ms: observed_at_ms,
-            },
-        )
-        .map(DispatchResult::TaskCompleted)
 }

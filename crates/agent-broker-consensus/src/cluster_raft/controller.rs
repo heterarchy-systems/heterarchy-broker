@@ -14,13 +14,13 @@ use openraft::error::{CheckIsLeaderError, RaftError};
 use openraft::raft::Raft;
 use openraft::{BasicNode, Config, SnapshotPolicy};
 
-use crate::ReplicatedBrokerCommandV1;
 use crate::cluster_transport::{RaftRpcServerHandle, TcpRaftNetworkFactory, start_raft_rpc_server};
 use crate::raft_log_storage::AgentBrokerRaftLogStorage;
 use crate::raft_observation::RaftBrokerObservation;
 use crate::raft_persistence::RedbRaftPersistence;
 use crate::raft_state_machine::AgentBrokerRaftStateMachine;
 use crate::raft_type_config::{AgentBrokerRaftNodeId, AgentBrokerRaftTypeConfig};
+use crate::{ReplicatedBrokerCommandV1, ReplicatedBrokerProposalV1, ReplicatedBrokerResponseV1};
 
 use super::config::ClusterRaftConfig;
 use super::readiness::{ClusterRaftProgress, ClusterRaftReadiness};
@@ -97,6 +97,7 @@ pub(super) fn run_controller(
             return;
         }
     };
+    let bootstrap_nodes = config.bootstrap.then(|| config.nodes.clone());
     let running = match runtime.block_on(RunningClusterRaft::open(config, observation)) {
         Ok(running) => running,
         Err(error) => {
@@ -105,9 +106,15 @@ pub(super) fn run_controller(
             return;
         }
     };
-    let startup_progress = runtime.block_on(running.progress());
-    diagnostics.startup(&startup_progress, &mut output);
-    if startup_sender.send(startup_progress).is_err() {
+    let startup = runtime.block_on(running.converge(bootstrap_nodes.as_ref()));
+    diagnostics.startup(&startup, &mut output);
+    if startup.is_err() {
+        // The RPC listener and Raft engine are already running and must not outlive a failed start.
+        let _stop_result = running.stop(&runtime);
+        let _send_result = startup_sender.send(startup);
+        return;
+    }
+    if startup_sender.send(startup).is_err() {
         diagnostics.shutdown(&running.stop(&runtime), &mut output);
         return;
     }
@@ -215,11 +222,10 @@ impl RunningClusterRaft {
         let raft = Raft::new(
             config.node_id,
             Arc::new(raft_config),
-            TcpRaftNetworkFactory::new(
-                config.node_id,
-                config.rpc_connect_timeout,
-                Arc::clone(&tls),
-            ),
+            TcpRaftNetworkFactory {
+                source_node_id: config.node_id,
+                tls: Arc::clone(&tls),
+            },
             log_store,
             state_machine,
         )
@@ -232,30 +238,38 @@ impl RunningClusterRaft {
                     format!("failed to bind cluster Raft RPC listener: {error}"),
                 )
             })?;
-        let mut running = Self {
+        Ok(Self {
             node_id: config.node_id,
             raft,
             observation,
             rpc_server,
             identified_write_timeout: config.identified_write_timeout,
-        };
-        if config.bootstrap {
-            running.bootstrap(&config.nodes).await?;
+        })
+    }
+
+    /// Bootstrap membership when requested, catch up on committed entries, fence the term, and report
+    /// the resulting progress.
+    async fn converge(
+        &self,
+        bootstrap_nodes: Option<&BTreeMap<AgentBrokerRaftNodeId, BasicNode>>,
+    ) -> Result<ClusterRaftProgress, BrokerError> {
+        if let Some(nodes) = bootstrap_nodes {
+            self.bootstrap(nodes).await?;
         }
-        running.wait_until_committed_is_applied().await?;
-        if running.raft.current_leader().await == Some(running.node_id) {
-            running.sync_broker_term_to_raft().await?;
+        self.wait_until_committed_is_applied().await?;
+        if self.raft.current_leader().await == Some(self.node_id) {
+            self.sync_broker_term_to_raft().await?;
         }
-        Ok(running)
+        self.progress().await
     }
 
     async fn bootstrap(
-        &mut self,
+        &self,
         nodes: &BTreeMap<AgentBrokerRaftNodeId, BasicNode>,
     ) -> Result<(), BrokerError> {
         let desired_voters = nodes.keys().copied().collect::<BTreeSet<_>>();
         let initialized = self.raft.is_initialized().await.map_err(raft_fatal_error)?;
-        if initialized && current_voters(&self.raft) == desired_voters {
+        if initialized && membership_converged(&self.raft, &desired_voters) {
             return Ok(());
         }
         if !initialized {
@@ -271,7 +285,7 @@ impl RunningClusterRaft {
                 .map_err(|error| raft_engine_error("initialize bootstrap node", error))?;
         }
         ensure_local_leader(&self.raft, self.node_id).await?;
-        if current_voters(&self.raft) == desired_voters {
+        if membership_converged(&self.raft, &desired_voters) {
             return Ok(());
         }
         for (&node_id, node) in nodes {
@@ -296,24 +310,20 @@ impl RunningClusterRaft {
 
     async fn propose(&self, command: BrokerCommand) -> Result<BrokerMutationResult, BrokerError> {
         self.ensure_leader_and_sync_term().await?;
-        let data = ReplicatedBrokerCommandV1::try_from(command).map_err(|error| {
-            BrokerError::new(
-                BrokerErrorCode::InternalError,
-                format!("failed to encode Broker command for cluster Raft: {error}"),
-            )
-        })?;
-        let proposal = crate::ReplicatedBrokerProposalV1::legacy(data);
-        let response = self
-            .raft
+        let proposal = ReplicatedBrokerProposalV1::legacy(encode_command(command)?);
+        decode_response(self.write(proposal, "client_write").await?)?
+    }
+
+    async fn write(
+        &self,
+        proposal: ReplicatedBrokerProposalV1,
+        operation: &'static str,
+    ) -> Result<ReplicatedBrokerResponseV1, BrokerError> {
+        self.raft
             .client_write::<tokio::sync::oneshot::error::RecvError>(proposal)
             .await
-            .map_err(|error| raft_engine_error("client_write", error))?;
-        response.data.into_application_result().map_err(|error| {
-            BrokerError::new(
-                BrokerErrorCode::InternalError,
-                format!("failed to decode committed cluster Raft response: {error}"),
-            )
-        })?
+            .map(|response| response.data)
+            .map_err(|error| raft_engine_error(operation, error))
     }
 
     async fn propose_identified(
@@ -322,13 +332,7 @@ impl RunningClusterRaft {
         command: BrokerCommand,
     ) -> Result<BrokerMutationResult, BrokerError> {
         self.ensure_leader_and_sync_term().await?;
-        let data = ReplicatedBrokerCommandV1::try_from(command).map_err(|error| {
-            BrokerError::new(
-                BrokerErrorCode::InternalError,
-                format!("failed to encode identified Broker command for cluster Raft: {error}"),
-            )
-        })?;
-        let proposal = crate::ReplicatedBrokerProposalV1::identified(&identity, data);
+        let proposal = ReplicatedBrokerProposalV1::identified(&identity, encode_command(command)?);
         let receiver = self
             .raft
             .client_write_ff(proposal)
@@ -352,12 +356,7 @@ impl RunningClusterRaft {
                 result.map_err(|error| raft_engine_error("identified client_write", error))?
             }
         };
-        response.data.into_application_result().map_err(|error| {
-            BrokerError::new(
-                BrokerErrorCode::InternalError,
-                format!("failed to decode committed identified Raft response: {error}"),
-            )
-        })?
+        decode_response(response.data)?
     }
 
     async fn acquire_command_session_owner(
@@ -367,7 +366,7 @@ impl RunningClusterRaft {
         owner_instance_id: SessionOwnerInstanceId,
     ) -> Result<SessionOwnerEpoch, BrokerError> {
         self.ensure_leader_and_sync_term().await?;
-        let proposal = crate::ReplicatedBrokerProposalV1::legacy(
+        let proposal = ReplicatedBrokerProposalV1::legacy(
             ReplicatedBrokerCommandV1::AcquireCommandSessionOwner {
                 session_id: session_id.as_str().to_owned(),
                 expected_owner_epoch: expected_owner_epoch.get(),
@@ -375,12 +374,10 @@ impl RunningClusterRaft {
             },
         );
         let response = self
-            .raft
-            .client_write::<tokio::sync::oneshot::error::RecvError>(proposal)
-            .await
-            .map_err(|error| raft_engine_error("command-session owner acquisition", error))?;
-        match response.data {
-            crate::ReplicatedBrokerResponseV1::SessionOwnerAcquired { owner_epoch } => {
+            .write(proposal, "command-session owner acquisition")
+            .await?;
+        match response {
+            ReplicatedBrokerResponseV1::SessionOwnerAcquired { owner_epoch } => {
                 SessionOwnerEpoch::new(owner_epoch).map_err(|error| {
                     BrokerError::new(
                         BrokerErrorCode::InternalError,
@@ -388,7 +385,7 @@ impl RunningClusterRaft {
                     )
                 })
             }
-            crate::ReplicatedBrokerResponseV1::ApplicationError(error) => Err(error.into()),
+            ReplicatedBrokerResponseV1::ApplicationError(error) => Err(error.into()),
             other => Err(BrokerError::new(
                 BrokerErrorCode::InternalError,
                 format!(
@@ -398,7 +395,29 @@ impl RunningClusterRaft {
         }
     }
 
+    async fn finish_joint_membership(&self) {
+        let target = match self
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .get_joint_config()
+            .as_slice()
+        {
+            [_, target] => target.clone(),
+            _ => return,
+        };
+        // A leader lost after the joint entry leaves the cluster needing node 1 for every quorum.
+        let _retried_by_next_write = tokio::time::timeout(
+            self.identified_write_timeout,
+            self.raft.change_membership(target, false),
+        )
+        .await;
+    }
+
     async fn sync_broker_term_to_raft(&self) -> Result<(), BrokerError> {
+        self.finish_joint_membership().await;
         let raft_term = self.current_raft_term().await?;
         let broker_term = self.observation.term();
         if raft_term < broker_term.get() {
@@ -419,29 +438,12 @@ impl RunningClusterRaft {
                 format!("cluster Raft produced invalid Broker fencing term: {error}"),
             )
         })?;
-        let data =
-            ReplicatedBrokerCommandV1::try_from(BrokerCommand::AdvanceTerm(AdvanceTermCommand {
-                expected_term: broker_term,
-                new_term,
-            }))
-            .map_err(|error| {
-                BrokerError::new(
-                    BrokerErrorCode::InternalError,
-                    format!("failed to encode cluster term-advance command: {error}"),
-                )
-            })?;
-        let proposal = crate::ReplicatedBrokerProposalV1::legacy(data);
-        let response = self
-            .raft
-            .client_write::<tokio::sync::oneshot::error::RecvError>(proposal)
-            .await
-            .map_err(|error| raft_engine_error("term synchronization", error))?;
-        match response.data.into_application_result().map_err(|error| {
-            BrokerError::new(
-                BrokerErrorCode::InternalError,
-                format!("failed to decode cluster term response: {error}"),
-            )
-        })? {
+        let command = encode_command(BrokerCommand::AdvanceTerm(AdvanceTermCommand {
+            expected_term: broker_term,
+            new_term,
+        }))?;
+        let proposal = ReplicatedBrokerProposalV1::legacy(command);
+        match decode_response(self.write(proposal, "term synchronization").await?)? {
             Ok(BrokerMutationResult::TermAdvanced(_)) => Ok(()),
             Ok(other) => Err(BrokerError::new(
                 BrokerErrorCode::InternalError,
@@ -528,11 +530,7 @@ impl RunningClusterRaft {
 
     async fn progress(&self) -> Result<ClusterRaftProgress, BrokerError> {
         let metrics = self.raft.metrics().borrow().clone();
-        let committed_index = self
-            .raft
-            .with_raft_state(|state| state.committed.map(|log_id| log_id.index))
-            .await
-            .map_err(raft_fatal_error)?;
+        let committed_index = self.committed_index().await?;
         let membership = metrics.membership_config.membership();
         Ok(ClusterRaftProgress {
             node_id: self.node_id,
@@ -560,13 +558,15 @@ impl RunningClusterRaft {
             .map_err(raft_fatal_error)
     }
 
-    async fn wait_until_committed_is_applied(&self) -> Result<(), BrokerError> {
-        let committed_index = self
-            .raft
+    async fn committed_index(&self) -> Result<Option<u64>, BrokerError> {
+        self.raft
             .with_raft_state(|state| state.committed.map(|log_id| log_id.index))
             .await
-            .map_err(raft_fatal_error)?;
-        let Some(committed_index) = committed_index else {
+            .map_err(raft_fatal_error)
+    }
+
+    async fn wait_until_committed_is_applied(&self) -> Result<(), BrokerError> {
+        let Some(committed_index) = self.committed_index().await? else {
             return Ok(());
         };
         let deadline = tokio::time::Instant::now() + CLUSTER_BOOTSTRAP_WAIT;
@@ -588,20 +588,42 @@ impl RunningClusterRaft {
         }
     }
 
+    /// Stop the RPC listener and the Raft engine, reporting the first failure of the two.
     fn stop(self, runtime: &tokio::runtime::Runtime) -> Result<(), BrokerError> {
-        self.rpc_server.stop().map_err(|error| {
+        let rpc_server = self.rpc_server.stop().map_err(|error| {
             BrokerError::new(
                 BrokerErrorCode::TransportError,
                 format!("cluster Raft RPC server shutdown failed: {error}"),
             )
-        })?;
-        runtime.block_on(self.raft.shutdown()).map_err(|error| {
+        });
+        let engine = runtime.block_on(self.raft.shutdown()).map_err(|error| {
             BrokerError::new(
                 BrokerErrorCode::InternalError,
                 format!("cluster Raft shutdown failed: {error}"),
             )
-        })
+        });
+        rpc_server.and(engine)
     }
+}
+
+fn encode_command(command: BrokerCommand) -> Result<ReplicatedBrokerCommandV1, BrokerError> {
+    ReplicatedBrokerCommandV1::try_from(command).map_err(|error| {
+        BrokerError::new(
+            BrokerErrorCode::InternalError,
+            format!("failed to encode Broker command for cluster Raft: {error}"),
+        )
+    })
+}
+
+fn decode_response(
+    response: ReplicatedBrokerResponseV1,
+) -> Result<Result<BrokerMutationResult, BrokerError>, BrokerError> {
+    response.into_application_result().map_err(|error| {
+        BrokerError::new(
+            BrokerErrorCode::InternalError,
+            format!("failed to decode committed cluster Raft response: {error}"),
+        )
+    })
 }
 
 async fn ensure_local_leader(
@@ -644,17 +666,17 @@ async fn converge_voters(
 ) -> Result<(), BrokerError> {
     let deadline = tokio::time::Instant::now() + CLUSTER_BOOTSTRAP_WAIT;
     loop {
-        if current_voters(raft) == desired_voters {
+        if membership_converged(raft, &desired_voters) {
             return Ok(());
         }
         match raft.change_membership(desired_voters.clone(), false).await {
-            Ok(_) => {}
-            Err(_) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(LEADER_POLL_INTERVAL).await;
+            Err(error) if tokio::time::Instant::now() >= deadline => {
+                return Err(raft_engine_error("change cluster membership", error));
             }
-            Err(error) => return Err(raft_engine_error("change cluster membership", error)),
+            // Even after success the metrics read above can lag, so never retry in a tight loop.
+            Ok(_) | Err(_) => tokio::time::sleep(LEADER_POLL_INTERVAL).await,
         }
-        if tokio::time::Instant::now() >= deadline && current_voters(raft) != desired_voters {
+        if tokio::time::Instant::now() >= deadline && !membership_converged(raft, &desired_voters) {
             return Err(BrokerError::new(
                 BrokerErrorCode::TransportError,
                 "cluster membership did not converge to three voters before the deadline",
@@ -663,13 +685,16 @@ async fn converge_voters(
     }
 }
 
-fn current_voters(raft: &Raft<AgentBrokerRaftTypeConfig>) -> BTreeSet<AgentBrokerRaftNodeId> {
+fn membership_converged(
+    raft: &Raft<AgentBrokerRaftTypeConfig>,
+    desired_voters: &BTreeSet<AgentBrokerRaftNodeId>,
+) -> bool {
     raft.metrics()
         .borrow()
         .membership_config
         .membership()
         .voter_ids()
-        .collect()
+        .eq(desired_voters.iter().copied())
 }
 
 fn current_members(raft: &Raft<AgentBrokerRaftTypeConfig>) -> BTreeSet<AgentBrokerRaftNodeId> {
@@ -716,4 +741,107 @@ fn raft_engine_error(operation: &'static str, error: impl std::fmt::Display) -> 
         BrokerErrorCode::TransportError,
         format!("cluster Raft {operation} failed: {error}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::error::Error;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    use agent_broker_domain::commands::{BrokerCommand, EnsureNamespaceCommand};
+    use agent_broker_domain::{BrokerState, NamespaceId};
+    use openraft::{BasicNode, Entry, EntryPayload, LogId, Membership};
+
+    use super::{CLUSTER_BOOTSTRAP_WAIT, RunningClusterRaft, ensure_local_leader};
+    use crate::cluster_raft::ClusterRaftConfig;
+    use crate::cluster_tls::ClusterRaftTlsConfig;
+    use crate::raft_observation::RaftBrokerObservation;
+    use crate::raft_persistence::RedbRaftPersistence;
+    use crate::raft_type_config::AgentBrokerRaftTypeConfig;
+
+    mod tls_fixture {
+        include!("../../test_support/tls_fixture.rs");
+    }
+
+    #[test]
+    fn leader_writes_finish_a_membership_change_left_joint() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let tls_directory = directory.path().join("raft-tls");
+        tls_fixture::write_cluster_tls_fixture(&tls_directory, &[1, 2, 3])?;
+        let tls = ClusterRaftTlsConfig::new(tls_directory)?;
+        let mut listeners = Vec::new();
+        let mut addresses = BTreeMap::new();
+        for node_id in 1..=3_u64 {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            addresses.insert(node_id, listener.local_addr()?);
+            listeners.push(listener);
+        }
+        let nodes = addresses
+            .iter()
+            .map(|(&node_id, address)| (node_id, address.to_string()))
+            .collect::<BTreeMap<_, _>>();
+        let config = |node_id: u64| -> Result<ClusterRaftConfig, Box<dyn Error>> {
+            Ok(ClusterRaftConfig::new(
+                node_id,
+                directory.path().join(format!("node-{node_id}.redb")),
+                addresses[&node_id],
+                nodes.clone(),
+                tls.clone(),
+                false,
+            )?
+            .with_identified_write_timeout(CLUSTER_BOOTSTRAP_WAIT))
+        };
+
+        let desired = BTreeSet::from([1, 2, 3]);
+        let joint = Membership::new(
+            vec![BTreeSet::from([1]), desired.clone()],
+            nodes
+                .iter()
+                .map(|(&node_id, address)| (node_id, BasicNode::new(address)))
+                .collect::<BTreeMap<_, _>>(),
+        );
+        let entry = Entry::<AgentBrokerRaftTypeConfig> {
+            log_id: LogId::default(),
+            payload: EntryPayload::Membership(joint.clone()),
+        };
+        RedbRaftPersistence::open(config(1)?.state_path())?
+            .append_log_batch(&[(0, serde_json::to_vec(&entry)?)])?;
+        drop(listeners);
+
+        let runtime = tokio::runtime::Runtime::new()?;
+        let open = |node_id| -> Result<RunningClusterRaft, Box<dyn Error>> {
+            let observation = Arc::new(RaftBrokerObservation::new(&BrokerState::default(), None));
+            Ok(runtime.block_on(RunningClusterRaft::open(config(node_id)?, observation))?)
+        };
+        let follower = open(2)?;
+        let leader = open(1)?;
+        let voter_sets = || {
+            leader
+                .raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .get_joint_config()
+                .clone()
+        };
+
+        runtime.block_on(ensure_local_leader(&leader.raft, 1))?;
+        assert_eq!(voter_sets(), *joint.get_joint_config());
+        // The new leader's first write commits the joint entry; only then can the next one finish it.
+        for namespace in ["project-a", "project-b"] {
+            let command = BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
+                namespace_id: NamespaceId::new(namespace)?,
+                max_namespaces: 2,
+            });
+            runtime.block_on(leader.propose(command))?;
+        }
+        assert_eq!(voter_sets(), vec![desired]);
+
+        leader.stop(&runtime)?;
+        follower.stop(&runtime)?;
+        Ok(())
+    }
 }

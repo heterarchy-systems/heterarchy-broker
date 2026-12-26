@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -12,14 +12,12 @@ use agent_broker_application::{
 use agent_broker_domain::{AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision};
 use agent_broker_protocol::{
     AuthorityRecordRequestV3, AuthorityReleaseRequestV3, BrokerRequest, OwnerAcquisitionRequestV3,
-    OwnerIdentifiedBrokerRequestV3, RequestId, ResponseDecodeError, SuccessPayload,
-    decode_authority_record_response_with_limit, decode_authority_release_response_with_limit,
-    decode_owner_acquisition_response_with_limit, decode_owner_mutation_response_with_limit,
-    encode_authority_record_request_with_limit, encode_authority_release_request_with_limit,
-    encode_owner_acquisition_request_with_limit, encode_owner_mutation_request_with_limit,
+    RequestId, SuccessPayload,
 };
 use serde_json::Value;
 
+use crate::client::read_bounded_frame;
+use crate::exchange::{self, Exchange, outcome};
 use crate::{BrokerClient, BrokerClientConfig, ClientError};
 
 const OPERATIONS_SCHEMA_VERSION: u64 = 1;
@@ -27,7 +25,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_FRAME_BYTES: usize = 128 * 1024;
 const MIN_FRAME_BYTES: usize = 4 * 1024;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
-const OPERATIONS_READINESS_REQUEST: &[u8] = b"{\"schema_version\":1,\"operation\":\"readiness\"}\n";
+pub(crate) const OPERATIONS_READINESS_REQUEST: &[u8] =
+    b"{\"schema_version\":1,\"operation\":\"readiness\"}\n";
 
 /// One fixed member of the currently supported static three-node client topology.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -79,33 +78,31 @@ impl StaticClusterRouterConfig {
     /// Returns [`StaticClusterRoutingError::InvalidConfiguration`] for unsafe or ambiguous input.
     pub fn validate(self) -> Result<Self, StaticClusterRoutingError> {
         if self.timeout.is_zero() {
-            return Err(StaticClusterRoutingError::InvalidConfiguration(
-                "static cluster router timeout must be positive".to_owned(),
+            return Err(invalid_configuration(
+                "static cluster router timeout must be positive",
             ));
         }
         if !(MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&self.max_response_frame_bytes) {
-            return Err(StaticClusterRoutingError::InvalidConfiguration(
-                "static cluster router max_response_frame_bytes must be in 4096..=1048576"
-                    .to_owned(),
+            return Err(invalid_configuration(
+                "static cluster router max_response_frame_bytes must be in 4096..=1048576",
             ));
         }
         for node in self.nodes {
             if node.node_id == 0 {
-                return Err(StaticClusterRoutingError::InvalidConfiguration(
-                    "static cluster node_id must be positive".to_owned(),
+                return Err(invalid_configuration(
+                    "static cluster node_id must be positive",
                 ));
             }
             if !node.broker_address.ip().is_loopback()
                 || !node.operations_address.ip().is_loopback()
             {
-                return Err(StaticClusterRoutingError::InvalidConfiguration(
-                    "static cluster Broker and operations addresses must be loopback-only"
-                        .to_owned(),
+                return Err(invalid_configuration(
+                    "static cluster Broker and operations addresses must be loopback-only",
                 ));
             }
             if node.broker_address == node.operations_address {
-                return Err(StaticClusterRoutingError::InvalidConfiguration(
-                    "static cluster Broker and operations addresses must be distinct".to_owned(),
+                return Err(invalid_configuration(
+                    "static cluster Broker and operations addresses must be distinct",
                 ));
             }
         }
@@ -115,13 +112,23 @@ impl StaticClusterRouterConfig {
                     || self.nodes[left].broker_address == self.nodes[right].broker_address
                     || self.nodes[left].operations_address == self.nodes[right].operations_address
                 {
-                    return Err(StaticClusterRoutingError::InvalidConfiguration(
-                        "static cluster node IDs and endpoint addresses must be unique".to_owned(),
+                    return Err(invalid_configuration(
+                        "static cluster node IDs and endpoint addresses must be unique",
                     ));
                 }
             }
         }
         Ok(self)
+    }
+}
+
+impl StaticClusterRouterConfig {
+    pub(crate) const fn client_config(&self, leader: StaticClusterNode) -> BrokerClientConfig {
+        BrokerClientConfig {
+            address: leader.broker_address,
+            timeout: self.timeout,
+            max_response_frame_bytes: self.max_response_frame_bytes,
+        }
     }
 }
 
@@ -151,6 +158,10 @@ impl Default for StaticClusterRouterConfig {
             retry_policy: StaticClusterRoutingRetryPolicy::default(),
         }
     }
+}
+
+pub(crate) fn invalid_configuration(message: &str) -> StaticClusterRoutingError {
+    StaticClusterRoutingError::InvalidConfiguration(message.to_owned())
 }
 
 #[derive(Debug)]
@@ -246,13 +257,7 @@ impl StaticClusterRouter {
                 ready.push(node);
             }
         }
-        match ready.as_slice() {
-            [leader] => Ok(*leader),
-            [] => Err(StaticClusterRoutingError::NoWriteReadyLeader),
-            _ => Err(StaticClusterRoutingError::MultipleWriteReadyLeaders(
-                ready.iter().map(|node| node.node_id).collect(),
-            )),
-        }
+        unique_leader(&ready)
     }
 
     /// Acquire command-session ownership on the single verified write-ready node.
@@ -270,30 +275,16 @@ impl StaticClusterRouter {
         expected_owner_epoch: SessionOwnerEpoch,
         owner_instance_id: SessionOwnerInstanceId,
     ) -> Result<SessionOwnerEpoch, StaticClusterRoutingError> {
-        let request_id = self.next_request_id()?;
         let request = OwnerAcquisitionRequestV3::new(
-            request_id.clone(),
+            self.next_request_id()?,
             session_id,
             expected_owner_epoch,
             owner_instance_id,
         );
-        let frame = encode_owner_acquisition_request_with_limit(
+        self.route(&exchange::owner_acquisition(
             &request,
             self.config.max_response_frame_bytes,
-        )
-        .map_err(ClientError::Protocol)?;
-        self.route_exact_frame(
-            &frame,
-            |response| match decode_owner_acquisition_response_with_limit(
-                response,
-                &request_id,
-                self.config.max_response_frame_bytes,
-            ) {
-                Ok(epoch) => Ok(epoch),
-                Err(ResponseDecodeError::Protocol(error)) => Err(ClientError::Protocol(error)),
-                Err(ResponseDecodeError::Broker(error)) => Err(ClientError::Broker(error)),
-            },
-        )
+        )?)
     }
 
     /// Record one generic authority fence on the single verified write-ready node.
@@ -336,23 +327,10 @@ impl StaticClusterRouter {
             authority_id,
             owner_instance_id,
         );
-        let frame = encode_authority_record_request_with_limit(
+        self.route(&exchange::authority_record(
             &request,
             self.config.max_response_frame_bytes,
-        )
-        .map_err(ClientError::Protocol)?;
-        self.route_exact_frame(
-            &frame,
-            |response| match decode_authority_record_response_with_limit(
-                response,
-                request_id,
-                self.config.max_response_frame_bytes,
-            ) {
-                Ok(recorded_revision) => Ok(recorded_revision),
-                Err(ResponseDecodeError::Protocol(error)) => Err(ClientError::Protocol(error)),
-                Err(ResponseDecodeError::Broker(error)) => Err(ClientError::Broker(error)),
-            },
-        )
+        )?)
     }
 
     /// Release one generic authority fence on the single verified write-ready node.
@@ -391,23 +369,10 @@ impl StaticClusterRouter {
             expected_revision,
             owner_instance_id,
         );
-        let frame = encode_authority_release_request_with_limit(
+        self.route(&exchange::authority_release(
             &request,
             self.config.max_response_frame_bytes,
-        )
-        .map_err(ClientError::Protocol)?;
-        self.route_exact_frame(
-            &frame,
-            |response| match decode_authority_release_response_with_limit(
-                response,
-                request_id,
-                self.config.max_response_frame_bytes,
-            ) {
-                Ok(floor_revision) => Ok(floor_revision),
-                Err(ResponseDecodeError::Protocol(error)) => Err(ClientError::Protocol(error)),
-                Err(ResponseDecodeError::Broker(error)) => Err(ClientError::Broker(error)),
-            },
-        )
+        )?)
     }
 
     /// Execute one owner-aware mutation on the single verified write-ready node.
@@ -422,55 +387,29 @@ impl StaticClusterRouter {
         identity: &CommandIdentity,
         request: &BrokerRequest,
     ) -> Result<SuccessPayload, StaticClusterRoutingError> {
-        let operation = request.operation();
-        let request_id = request.request_id().clone();
-        let owned = OwnerIdentifiedBrokerRequestV3::new(identity.clone(), request.clone())
-            .map_err(ClientError::Protocol)?;
-        let frame =
-            encode_owner_mutation_request_with_limit(&owned, self.config.max_response_frame_bytes)
-                .map_err(ClientError::Protocol)?;
-        self.route_exact_frame(
-            &frame,
-            |response| match decode_owner_mutation_response_with_limit(
-                response,
-                &request_id,
-                operation,
-                self.config.max_response_frame_bytes,
-            ) {
-                Ok(payload) => Ok(payload),
-                Err(ResponseDecodeError::Protocol(error)) => Err(ClientError::Protocol(error)),
-                Err(ResponseDecodeError::Broker(error)) => Err(ClientError::Broker(error)),
-            },
-        )
+        self.route(&exchange::owned(
+            identity,
+            request,
+            self.config.max_response_frame_bytes,
+        )?)
     }
 
-    fn route_exact_frame<T, F>(
-        &self,
-        frame: &[u8],
-        decode: F,
-    ) -> Result<T, StaticClusterRoutingError>
-    where
-        F: Fn(&[u8]) -> Result<T, ClientError>,
-    {
-        for attempt in 1..=self.config.retry_policy.max_attempts().get() {
+    /// Send one exact frame to the current leader, rediscovering it after unknown outcomes.
+    fn route<T>(&self, exchange: &Exchange<T>) -> Result<T, StaticClusterRoutingError> {
+        let mut remaining = self.config.retry_policy.max_attempts().get();
+        loop {
+            remaining -= 1;
             let leader = self.discover_write_leader()?;
-            let mut client = BrokerClient::new(BrokerClientConfig {
-                address: leader.broker_address,
-                timeout: self.config.timeout,
-                max_response_frame_bytes: self.config.max_response_frame_bytes,
-            })?;
-            let result = client
-                .round_trip_encoded(frame)
-                .and_then(|response| decode(&response));
+            let result = BrokerClient::new(self.config.client_config(leader))?
+                .round_trip_encoded(&exchange.frame)
+                .and_then(|response| (exchange.decode)(&response));
             match result {
-                Ok(value) => return Ok(value),
                 Err(error)
-                    if should_rediscover(&error)
-                        && attempt < self.config.retry_policy.max_attempts().get() => {}
-                Err(error) => return Err(error.into()),
+                    if remaining > 0
+                        && outcome(&error) == Some(BrokerErrorDisposition::Unknown) => {}
+                result => return result.map_err(Into::into),
             }
         }
-        Err(StaticClusterRoutingError::NoWriteReadyLeader)
     }
 
     fn next_request_id(&mut self) -> Result<RequestId, StaticClusterRoutingError> {
@@ -478,23 +417,7 @@ impl StaticClusterRouter {
             .request_sequence
             .checked_add(1)
             .ok_or(ClientError::RequestIdExhausted)?;
-        RequestId::new(format!("rust-cluster-router-{}", self.request_sequence))
-            .map_err(|error| {
-                ClientError::Protocol(agent_broker_protocol::ProtocolCodecError::InvalidRequest(
-                    error.to_string(),
-                ))
-            })
-            .map_err(Into::into)
-    }
-}
-
-fn should_rediscover(error: &ClientError) -> bool {
-    match error {
-        ClientError::Transport(_) => true,
-        ClientError::Broker(error) => error.disposition() == BrokerErrorDisposition::Unknown,
-        ClientError::Protocol(_)
-        | ClientError::UnexpectedPayload(_)
-        | ClientError::RequestIdExhausted => false,
+        exchange::request_id("rust-cluster-router", self.request_sequence).map_err(Into::into)
     }
 }
 
@@ -503,137 +426,81 @@ fn probe_operations(
     timeout: Duration,
     max_response_frame_bytes: usize,
 ) -> Result<bool, StaticClusterRoutingError> {
-    let Ok(mut stream) = TcpStream::connect_timeout(&node.operations_address, timeout) else {
-        return Ok(false);
+    let connect = || -> io::Result<TcpStream> {
+        let mut stream = TcpStream::connect_timeout(&node.operations_address, timeout)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.write_all(OPERATIONS_READINESS_REQUEST)?;
+        Ok(stream)
     };
-    if stream.set_nodelay(true).is_err()
-        || stream.set_read_timeout(Some(timeout)).is_err()
-        || stream.set_write_timeout(Some(timeout)).is_err()
-        || stream.write_all(OPERATIONS_READINESS_REQUEST).is_err()
-        || stream.flush().is_err()
-    {
-        return Ok(false);
-    }
-    let mut reader = BufReader::new(stream);
-    let frame = match read_bounded_operations_frame(&mut reader, max_response_frame_bytes) {
-        Ok(frame) => frame,
-        Err(OperationsReadError::Transport) => return Ok(false),
-        Err(OperationsReadError::FrameTooLarge) => {
-            return Err(invalid_operations(
-                node.node_id,
-                "response frame exceeded configured bound",
-            ));
-        }
-    };
-    let value = serde_json::from_slice::<Value>(&frame)
-        .map_err(|error| invalid_operations(node.node_id, format!("invalid JSON: {error}")))?;
-    validate_readiness(node, &value)
+    let response = connect()
+        .map_err(ClientError::Transport)
+        .and_then(|stream| {
+            read_bounded_frame(&mut BufReader::new(stream), max_response_frame_bytes)
+        });
+    readiness(node, response)
 }
 
-pub(crate) fn validate_readiness(
-    node: StaticClusterNode,
-    value: &Value,
-) -> Result<bool, StaticClusterRoutingError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid_operations(node.node_id, "response must be a JSON object"))?;
-    if object.get("schema_version").and_then(Value::as_u64) != Some(OPERATIONS_SCHEMA_VERSION)
-        || object.get("operation").and_then(Value::as_str) != Some("readiness")
-    {
-        return Err(invalid_operations(
-            node.node_id,
-            "schema_version/operation mismatch",
-        ));
+/// Require exactly one write-ready node.
+pub(crate) fn unique_leader(
+    ready: &[StaticClusterNode],
+) -> Result<StaticClusterNode, StaticClusterRoutingError> {
+    match ready {
+        [leader] => Ok(*leader),
+        [] => Err(StaticClusterRoutingError::NoWriteReadyLeader),
+        _ => Err(StaticClusterRoutingError::MultipleWriteReadyLeaders(
+            ready.iter().map(|node| node.node_id).collect(),
+        )),
     }
-    let write_ready = object
-        .get("write_ready")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| invalid_operations(node.node_id, "write_ready must be boolean"))?;
+}
+
+/// Classify one probe: an unreachable endpoint is not ready, a malformed one is an error.
+pub(crate) fn readiness(
+    node: StaticClusterNode,
+    response: Result<Vec<u8>, ClientError>,
+) -> Result<bool, StaticClusterRoutingError> {
+    let invalid = |reason: String| StaticClusterRoutingError::InvalidOperationsResponse {
+        node_id: node.node_id,
+        reason,
+    };
+    let frame = match response {
+        Ok(frame) => frame,
+        Err(ClientError::Transport(_)) => return Ok(false),
+        Err(error) => return Err(invalid(error.to_string())),
+    };
+    let value = serde_json::from_slice::<Value>(&frame)
+        .map_err(|error| invalid(format!("invalid JSON: {error}")))?;
+    if value["schema_version"] != OPERATIONS_SCHEMA_VERSION || value["operation"] != "readiness" {
+        return Err(invalid("schema_version/operation mismatch".to_owned()));
+    }
+    let write_ready = value["write_ready"]
+        .as_bool()
+        .ok_or_else(|| invalid("write_ready must be boolean".to_owned()))?;
     if !write_ready {
         return Ok(false);
     }
-    if object.get("live").and_then(Value::as_bool) != Some(true)
-        || object.get("reason").and_then(Value::as_str) != Some("ready")
-        || object.get("maintenance_authority").and_then(Value::as_bool) != Some(true)
+    if value["live"] != true || value["reason"] != "ready" || value["maintenance_authority"] != true
     {
-        return Err(invalid_operations(
-            node.node_id,
-            "write-ready response lacked live/ready/maintenance authority",
+        return Err(invalid(
+            "write-ready response lacked live/ready/maintenance authority".to_owned(),
         ));
     }
-    let consensus = object
-        .get("consensus")
-        .and_then(Value::as_object)
-        .ok_or_else(|| invalid_operations(node.node_id, "consensus must be an object"))?;
-    if consensus.get("status").and_then(Value::as_str) != Some("ready")
-        || consensus.get("write_ready").and_then(Value::as_bool) != Some(true)
-    {
-        return Err(invalid_operations(
-            node.node_id,
-            "write-ready response had non-ready consensus",
+    let consensus = &value["consensus"];
+    if consensus["status"] != "ready" || consensus["write_ready"] != true {
+        return Err(invalid(
+            "write-ready response had non-ready consensus".to_owned(),
         ));
     }
-    let progress = consensus
-        .get("progress")
-        .and_then(Value::as_object)
-        .ok_or_else(|| invalid_operations(node.node_id, "write-ready consensus lacked progress"))?;
-    let reported_node = progress
-        .get("node_id")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| invalid_operations(node.node_id, "progress.node_id must be unsigned"))?;
-    let current_leader = progress
-        .get("current_leader")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            invalid_operations(node.node_id, "progress.current_leader must be unsigned")
-        })?;
-    if reported_node != node.node_id || current_leader != node.node_id {
-        return Err(invalid_operations(
-            node.node_id,
-            format!(
-                "write-ready identity mismatch: configured={}, reported={reported_node}, current_leader={current_leader}",
-                node.node_id
-            ),
-        ));
+    let reported_node = &consensus["progress"]["node_id"];
+    let current_leader = &consensus["progress"]["current_leader"];
+    if *reported_node != node.node_id || *current_leader != node.node_id {
+        return Err(invalid(format!(
+            "write-ready identity mismatch: configured={}, reported={reported_node}, current_leader={current_leader}",
+            node.node_id
+        )));
     }
     Ok(true)
-}
-
-fn invalid_operations(node_id: u64, reason: impl Into<String>) -> StaticClusterRoutingError {
-    StaticClusterRoutingError::InvalidOperationsResponse {
-        node_id,
-        reason: reason.into(),
-    }
-}
-
-enum OperationsReadError {
-    Transport,
-    FrameTooLarge,
-}
-
-fn read_bounded_operations_frame(
-    reader: &mut BufReader<TcpStream>,
-    max_bytes: usize,
-) -> Result<Vec<u8>, OperationsReadError> {
-    let mut frame = Vec::new();
-    loop {
-        let available = reader
-            .fill_buf()
-            .map_err(|_| OperationsReadError::Transport)?;
-        if available.is_empty() {
-            return Err(OperationsReadError::Transport);
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(available.len(), |position| position + 1);
-        if frame.len().saturating_add(consumed) > max_bytes {
-            return Err(OperationsReadError::FrameTooLarge);
-        }
-        frame.extend_from_slice(&available[..consumed]);
-        reader.consume(consumed);
-        if newline.is_some() {
-            return Ok(frame);
-        }
-    }
 }
 
 #[cfg(test)]

@@ -618,8 +618,49 @@ fn expired_lease_requeues_and_reclaims_with_one_global_revision_and_next_epoch()
 }
 
 #[test]
-fn renew_keeps_epoch_and_stale_expiration_heap_entry_cannot_requeue() -> Result<(), Box<dyn Error>>
-{
+fn overflowing_claim_leaves_ready_and_expired_tasks_claimable() -> Result<(), Box<dyn Error>> {
+    let mut machine = BrokerStateMachine::default();
+    let member_id = ConsumerId::new("worker-a")?;
+    let (group_id, generation) = join_worker(&mut machine, &member_id)?;
+    let claim = |lease_id: &str, now_ms, duration_ms| -> Result<_, Box<dyn Error>> {
+        Ok(BrokerCommand::ClaimTask(claim_cmd(
+            &group_id,
+            &member_id,
+            generation,
+            &LeaseId::new(lease_id)?,
+            now_ms,
+            duration_ms,
+        )))
+    };
+
+    let empty = machine.apply(claim("lease-empty", 2_000, u64::MAX)?)?;
+    assert!(expect_claimed(empty.result).is_err());
+
+    let task_id = publish_task(&mut machine, "task-1", 1_500)?;
+    let before_ready = machine.state().checkpoint();
+    assert_eq!(
+        machine.apply(claim("lease-1", 2_000, u64::MAX)?),
+        Err(StateMachineError::TimestampOverflow)
+    );
+    assert_eq!(machine.state().checkpoint(), before_ready);
+    let claimed = machine.apply(claim("lease-1", 2_000, 1_000)?)?;
+    assert_eq!(expect_claimed(claimed.result)?.task_id, task_id);
+
+    let before_expired = machine.state().checkpoint();
+    assert_eq!(
+        machine.apply(claim("lease-2", 3_000, u64::MAX)?),
+        Err(StateMachineError::TimestampOverflow)
+    );
+    assert_eq!(machine.state().checkpoint(), before_expired);
+    let reclaimed = machine.apply(claim("lease-2", 3_000, 1_000)?)?;
+    let lease = expect_claimed(reclaimed.result)?;
+    assert_eq!(lease.task_id, task_id);
+    assert_eq!(lease.lease_epoch, LeaseEpoch::new(2));
+    Ok(())
+}
+
+#[test]
+fn renew_keeps_epoch_and_the_replaced_deadline_cannot_requeue() -> Result<(), Box<dyn Error>> {
     let mut machine = BrokerStateMachine::default();
     let member_id = ConsumerId::new("worker-a")?;
     let (group_id, generation) = join_worker(&mut machine, &member_id)?;

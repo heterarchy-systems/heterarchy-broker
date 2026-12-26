@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Consensus/commit implementations shared by standalone and future replicated Agent Broker modes.
+//! Standalone and replicated commit paths for the Agent Broker state machine.
 
 mod cluster_diagnostics;
 mod cluster_raft;
@@ -26,6 +26,7 @@ pub use cluster_raft::{
     ClusterRaftReadiness, ClusterRaftReadinessStatus,
 };
 pub use cluster_tls::ClusterRaftTlsConfig;
+pub use cluster_transport::{is_accept_resource_exhaustion, is_retryable_accept_error};
 #[cfg(any(test, feature = "test-support"))]
 pub use one_node_raft::{OneNodeRaftConfig, OneNodeRaftConsensusAdapter, OneNodeRaftProgress};
 pub use raft_type_config::{AgentBrokerRaftNodeId, AgentBrokerRaftTypeConfig};

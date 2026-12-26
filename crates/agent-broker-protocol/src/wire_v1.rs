@@ -1,17 +1,19 @@
 mod decode;
 mod encode;
 
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
 use agent_broker_application::BrokerError;
 use serde_json::Value;
 
+pub(crate) use decode::{broker_error, decode_request_parts, decode_success_payload};
 pub use decode::{
     decode_request, decode_request_with_limit, decode_response_for_operation,
     decode_response_for_operation_with_limit,
 };
+pub(crate) use encode::{request_payload, response_object};
+
 pub use encode::{
     encode_request, encode_request_with_limit, encode_response, encode_response_with_limit,
 };
@@ -83,16 +85,22 @@ impl fmt::Display for ProtocolCodecError {
 
 impl Error for ProtocolCodecError {}
 
-fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
-    let sorted = entries
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value))
-        .collect::<BTreeMap<_, _>>();
-    let map = sorted.into_iter().collect::<serde_json::Map<_, _>>();
-    Value::Object(map)
+/// JSON object with sorted keys, so encoded frames stay canonical even if a dependent crate turns on
+/// `serde_json/preserve_order`.
+pub(crate) fn object<const N: usize>(mut entries: [(&str, Value); N]) -> Value {
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    Value::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
 }
 
-fn encode_bounded(value: &Value, max_frame_bytes: usize) -> Result<Vec<u8>, ProtocolCodecError> {
+pub(crate) fn encode_bounded(
+    value: &Value,
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, ProtocolCodecError> {
     let mut encoded = serde_json::to_vec(value)
         .map_err(|error| ProtocolCodecError::Serialization(error.to_string()))?;
     encoded.push(b'\n');
@@ -100,7 +108,7 @@ fn encode_bounded(value: &Value, max_frame_bytes: usize) -> Result<Vec<u8>, Prot
     Ok(encoded)
 }
 
-fn ensure_frame_limit(actual: usize, max: usize) -> Result<(), ProtocolCodecError> {
+pub(crate) fn ensure_frame_limit(actual: usize, max: usize) -> Result<(), ProtocolCodecError> {
     if actual <= max {
         return Ok(());
     }
@@ -117,10 +125,11 @@ fn ensure_error_message_bound(message: &str) -> Result<(), ProtocolCodecError> {
     })
 }
 
-fn invalid_request(message: impl Into<String>) -> ProtocolCodecError {
+pub(crate) fn invalid_request(message: impl Into<String>) -> ProtocolCodecError {
     ProtocolCodecError::InvalidRequest(message.into())
 }
 
-fn invalid_field(field: &str, error: &dyn fmt::Display) -> ProtocolCodecError {
-    invalid_request(format!("{field} is invalid: {error}"))
+/// Name the wire field in a domain validation failure.
+fn field<T, E: fmt::Display>(name: &str, value: Result<T, E>) -> Result<T, ProtocolCodecError> {
+    value.map_err(|error| invalid_request(format!("{name} is invalid: {error}")))
 }

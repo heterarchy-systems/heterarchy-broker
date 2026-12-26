@@ -11,7 +11,7 @@ use openraft::storage::{RaftSnapshotBuilder, Snapshot};
 use openraft::{BasicNode, LogId, SnapshotMeta, StorageError, StorageIOError, StoredMembership};
 use serde::{Deserialize, Serialize};
 
-use crate::raft_persistence::RedbRaftPersistence;
+use crate::raft_persistence::{RedbRaftPersistence, run_blocking};
 use crate::raft_type_config::{AgentBrokerRaftNodeId, AgentBrokerRaftTypeConfig};
 use crate::{MAX_COMMAND_SESSIONS, ReplicatedBrokerCommandV1, ReplicatedBrokerResponseV1};
 
@@ -44,7 +44,7 @@ impl RaftSnapshotBuilder<AgentBrokerRaftTypeConfig> for AgentBrokerRaftSnapshotB
             last_membership: self.last_membership.clone(),
             snapshot_id,
         };
-        persist_snapshot(self.persistence.clone(), &meta, &data).await?;
+        let data = persist_snapshot(self.persistence.clone(), &meta, data).await?;
         Ok(Snapshot {
             meta,
             snapshot: Box::new(Cursor::new(data)),
@@ -52,23 +52,22 @@ impl RaftSnapshotBuilder<AgentBrokerRaftTypeConfig> for AgentBrokerRaftSnapshotB
     }
 }
 
+/// Persist the snapshot and hand its bytes back, so a large snapshot is never copied.
 #[allow(clippy::unused_async_trait_impl, clippy::result_large_err)]
 pub(super) async fn persist_snapshot(
     persistence: RedbRaftPersistence,
     meta: &SnapshotMeta<AgentBrokerRaftNodeId, BasicNode>,
-    data: &[u8],
-) -> Result<(), StorageError<AgentBrokerRaftNodeId>> {
+    data: Vec<u8>,
+) -> Result<Vec<u8>, StorageError<AgentBrokerRaftNodeId>> {
     let encoded_meta = serde_json::to_vec(meta)
         .map_err(|error| StorageIOError::write_snapshot(Some(meta.signature()), &error))?;
-    let snapshot_data = data.to_vec();
     let signature = meta.signature();
-    run_persistence_io(move || {
-        persistence.write_meta_pair(
-            SNAPSHOT_META_KEY,
-            &encoded_meta,
-            SNAPSHOT_DATA_KEY,
-            &snapshot_data,
-        )
+    run_blocking(move || {
+        persistence.write_meta(&[
+            (SNAPSHOT_META_KEY, &encoded_meta),
+            (SNAPSHOT_DATA_KEY, &data),
+        ])?;
+        Ok(data)
     })
     .await
     .map_err(|error| StorageIOError::write_snapshot(Some(signature), &error).into())
@@ -81,11 +80,10 @@ pub(super) async fn read_snapshot_pair(
     Option<(SnapshotMeta<AgentBrokerRaftNodeId, BasicNode>, Vec<u8>)>,
     StorageError<AgentBrokerRaftNodeId>,
 > {
-    let (encoded_meta, data) = run_persistence_io(move || {
-        persistence.read_meta_pair(SNAPSHOT_META_KEY, SNAPSHOT_DATA_KEY)
-    })
-    .await
-    .map_err(|error| StorageIOError::read(&error))?;
+    let (encoded_meta, data) =
+        run_blocking(move || persistence.read_meta_pair(SNAPSHOT_META_KEY, SNAPSHOT_DATA_KEY))
+            .await
+            .map_err(|error| StorageIOError::read(&error))?;
 
     match (encoded_meta, data) {
         (None, None) => Ok(None),
@@ -104,7 +102,7 @@ pub(super) async fn read_snapshot_pair(
 
 #[derive(Debug)]
 pub(super) struct DecodedConsensusSnapshot {
-    pub(super) checkpoint: BrokerCheckpoint,
+    pub(super) broker: BrokerStateMachine,
     pub(super) command_sessions: BTreeMap<CommandSessionId, CommandSessionRecord>,
 }
 
@@ -185,51 +183,44 @@ fn encode_consensus_snapshot(
 }
 
 pub(super) fn decode_consensus_snapshot(data: &[u8]) -> io::Result<DecodedConsensusSnapshot> {
-    if !data.starts_with(CONSENSUS_SNAPSHOT_MAGIC) {
+    let Some(rest) = data.strip_prefix(CONSENSUS_SNAPSHOT_MAGIC) else {
+        // Snapshots written before command sessions existed hold only the Broker checkpoint.
         return Ok(DecodedConsensusSnapshot {
-            checkpoint: decode_checkpoint(data)?,
+            broker: decode_broker(data)?,
             command_sessions: BTreeMap::new(),
         });
-    }
-    if data.len() < CONSENSUS_SNAPSHOT_HEADER_BYTES {
-        return Err(invalid_snapshot_data(
-            "consensus snapshot header is truncated",
-        ));
-    }
-    let version = u32::from_be_bytes(
-        data[8..12]
-            .try_into()
-            .map_err(|_| invalid_snapshot_data("invalid consensus snapshot version bytes"))?,
-    );
+    };
+    let truncated = || invalid_snapshot_data("consensus snapshot header is truncated");
+    let (version, rest) = rest.split_first_chunk().ok_or_else(truncated)?;
+    let (broker_len, rest) = rest.split_first_chunk().ok_or_else(truncated)?;
+    let (sidecar_len, payload) = rest.split_first_chunk().ok_or_else(truncated)?;
+    let version = u32::from_be_bytes(*version);
     if version != CONSENSUS_SNAPSHOT_VERSION {
         return Err(invalid_snapshot_data(format!(
             "unsupported consensus snapshot version {version}"
         )));
     }
-    let broker_len =
-        usize::try_from(u64::from_be_bytes(data[12..20].try_into().map_err(
-            |_| invalid_snapshot_data("invalid Broker snapshot length bytes"),
-        )?))
-        .map_err(|_| invalid_snapshot_data("Broker snapshot length exceeds platform usize"))?;
-    let sidecar_len =
-        usize::try_from(u64::from_be_bytes(data[20..28].try_into().map_err(
-            |_| invalid_snapshot_data("invalid command session length bytes"),
-        )?))
-        .map_err(|_| invalid_snapshot_data("command session length exceeds platform usize"))?;
-    let broker_end = CONSENSUS_SNAPSHOT_HEADER_BYTES
-        .checked_add(broker_len)
-        .ok_or_else(|| invalid_snapshot_data("consensus snapshot Broker length overflow"))?;
-    let expected_end = broker_end
+    let (broker_len, sidecar_len) = (
+        u64::from_be_bytes(*broker_len),
+        u64::from_be_bytes(*sidecar_len),
+    );
+    let expected_len = broker_len
         .checked_add(sidecar_len)
-        .ok_or_else(|| invalid_snapshot_data("consensus snapshot sidecar length overflow"))?;
-    if expected_end != data.len() {
+        .and_then(|length| usize::try_from(length).ok());
+    let (Some(expected_len), Ok(broker_len)) = (expected_len, usize::try_from(broker_len)) else {
+        return Err(invalid_snapshot_data(
+            "consensus snapshot length fields overflow",
+        ));
+    };
+    if expected_len != payload.len() {
         return Err(invalid_snapshot_data(
             "consensus snapshot length fields do not match payload length",
         ));
     }
-    let checkpoint = decode_checkpoint(&data[CONSENSUS_SNAPSHOT_HEADER_BYTES..broker_end])?;
+    let (broker, sidecar) = payload.split_at(broker_len);
+    let broker = decode_broker(broker)?;
     let sidecar: CommandSessionsSnapshotV1 =
-        serde_json::from_slice(&data[broker_end..]).map_err(invalid_snapshot_data)?;
+        serde_json::from_slice(sidecar).map_err(invalid_snapshot_data)?;
     if sidecar.version != CONSENSUS_SNAPSHOT_VERSION {
         return Err(invalid_snapshot_data(format!(
             "unsupported command session snapshot version {}",
@@ -243,7 +234,7 @@ pub(super) fn decode_consensus_snapshot(data: &[u8]) -> io::Result<DecodedConsen
     }
     let command_sessions = decode_command_session_records(sidecar.records)?;
     Ok(DecodedConsensusSnapshot {
-        checkpoint,
+        broker,
         command_sessions,
     })
 }
@@ -327,10 +318,9 @@ fn decode_command_session_outcome(
     }
 }
 
-fn decode_checkpoint(data: &[u8]) -> io::Result<BrokerCheckpoint> {
+fn decode_broker(data: &[u8]) -> io::Result<BrokerStateMachine> {
     let checkpoint = decode_snapshot(data).map_err(invalid_snapshot_data)?;
-    BrokerStateMachine::from_checkpoint(checkpoint.clone()).map_err(invalid_snapshot_data)?;
-    Ok(checkpoint)
+    BrokerStateMachine::from_checkpoint(checkpoint).map_err(invalid_snapshot_data)
 }
 
 fn invalid_snapshot_data(error: impl std::fmt::Display) -> io::Error {
@@ -345,14 +335,4 @@ fn snapshot_id(last_applied: Option<LogId<AgentBrokerRaftNodeId>>, revision: u64
         ),
         None => format!("agent-broker-empty-{revision}"),
     }
-}
-
-async fn run_persistence_io<T, F>(operation: F) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-{
-    tokio::task::spawn_blocking(operation)
-        .await
-        .map_err(io::Error::other)?
 }

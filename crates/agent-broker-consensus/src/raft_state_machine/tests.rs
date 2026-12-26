@@ -60,6 +60,16 @@ impl TestStateMachine {
     }
 }
 
+impl AgentBrokerRaftStateMachine {
+    fn apply_proposal(
+        &mut self,
+        proposal: ReplicatedBrokerProposalV1,
+    ) -> std::io::Result<ReplicatedBrokerResponseV1> {
+        self.apply_proposal_with_session_owner(proposal)
+            .map(|(response, _)| response)
+    }
+}
+
 fn ensure_ns_cmd(name: &str) -> Result<ReplicatedBrokerCommandV1, Box<dyn Error>> {
     Ok(ReplicatedBrokerCommandV1::try_from(
         BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {

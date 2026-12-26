@@ -227,8 +227,7 @@ impl DurableClientSessionStore {
     /// Returns invalid-state only if the initial sequence constant cannot be constructed.
     pub fn next_sequence(&self) -> Result<CommandSequence, ClientSessionStoreError> {
         match &self.lifecycle {
-            SessionLifecycle::Unowned { .. } => CommandSequence::new(1)
-                .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string())),
+            SessionLifecycle::Unowned { .. } => CommandSequence::new(1).map_err(invalid_state),
             SessionLifecycle::Owned { next_sequence, .. } => Ok(*next_sequence),
         }
     }
@@ -383,9 +382,8 @@ impl DurableClientSessionStore {
                 pending: Some(current),
             } => {
                 if current != pending {
-                    return Err(ClientSessionStoreError::InvalidState(
-                        "rejected acquisition does not match the durable pending acquisition"
-                            .to_owned(),
+                    return Err(invalid_state(
+                        "rejected acquisition does not match the durable pending acquisition",
                     ));
                 }
                 SessionLifecycle::Unowned { pending: None }
@@ -396,9 +394,8 @@ impl DurableClientSessionStore {
                 active: OwnedActivity::PendingTakeover(current),
             } => {
                 if current != pending {
-                    return Err(ClientSessionStoreError::InvalidState(
-                        "rejected acquisition does not match the durable pending acquisition"
-                            .to_owned(),
+                    return Err(invalid_state(
+                        "rejected acquisition does not match the durable pending acquisition",
                     ));
                 }
                 SessionLifecycle::Owned {
@@ -412,9 +409,8 @@ impl DurableClientSessionStore {
                 active: OwnedActivity::Idle | OwnedActivity::InFlight(_),
                 ..
             } => {
-                return Err(ClientSessionStoreError::InvalidState(
-                    "cannot release a rejected acquisition without a pending acquisition"
-                        .to_owned(),
+                return Err(invalid_state(
+                    "cannot release a rejected acquisition without a pending acquisition",
                 ));
             }
         };
@@ -443,9 +439,8 @@ impl DurableClientSessionStore {
                 active: OwnedActivity::Idle | OwnedActivity::InFlight(_),
                 ..
             } => {
-                return Err(ClientSessionStoreError::InvalidState(
-                    "owner acquisition response received without a durable pending acquisition"
-                        .to_owned(),
+                return Err(invalid_state(
+                    "owner acquisition response received without a durable pending acquisition",
                 ));
             }
         };
@@ -458,8 +453,7 @@ impl DurableClientSessionStore {
             owner_epoch,
             owner_instance_id: pending.owner_instance_id,
         };
-        let next_sequence = CommandSequence::new(1)
-            .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?;
+        let next_sequence = CommandSequence::new(1).map_err(invalid_state)?;
         let next = SessionLifecycle::Owned {
             owner: owner.clone(),
             next_sequence,
@@ -522,8 +516,7 @@ impl DurableClientSessionStore {
             owner.owner_instance_id.clone(),
             sequence,
         );
-        let request_frame = String::from_utf8(encode_request(&request)?)
-            .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?;
+        let request_frame = String::from_utf8(encode_request(&request)?).map_err(invalid_state)?;
         let reserved = ReservedCommand { identity, request };
         let next = SessionLifecycle::Owned {
             owner,
@@ -566,42 +559,16 @@ impl DurableClientSessionStore {
         &mut self,
         identity: &CommandIdentity,
     ) -> Result<(), ClientSessionStoreError> {
-        let owner = match &self.lifecycle {
-            SessionLifecycle::Owned {
-                owner,
-                active: OwnedActivity::InFlight(entry),
-                ..
-            } => {
-                if entry.command.identity() != identity {
-                    return Err(ClientSessionStoreError::InvalidState(
-                        "outcome identity does not match durable in-flight command".to_owned(),
-                    ));
-                }
-                owner.clone()
-            }
-            SessionLifecycle::Unowned { .. }
-            | SessionLifecycle::Owned {
-                active: OwnedActivity::Idle | OwnedActivity::PendingTakeover(_),
-                ..
-            } => {
-                return Err(ClientSessionStoreError::InvalidState(
-                    "cannot acknowledge an outcome without an in-flight command".to_owned(),
-                ));
-            }
-        };
-        let next_sequence = identity
-            .sequence()
+        let (owner, sequence) = self.resolve_in_flight(identity)?;
+        let next_sequence = sequence
             .get()
             .checked_add(1)
             .ok_or(ClientSessionStoreError::SequenceExhausted)?;
-        let next_sequence = CommandSequence::new(next_sequence)
-            .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?;
-        let next = SessionLifecycle::Owned {
+        self.commit_lifecycle(SessionLifecycle::Owned {
             owner,
-            next_sequence,
+            next_sequence: CommandSequence::new(next_sequence).map_err(invalid_state)?,
             active: OwnedActivity::Idle,
-        };
-        self.commit_lifecycle(next)
+        })
     }
 
     /// Durably release an in-flight command explicitly classified as `REJECTED` without advancing
@@ -615,36 +582,35 @@ impl DurableClientSessionStore {
         &mut self,
         identity: &CommandIdentity,
     ) -> Result<(), ClientSessionStoreError> {
-        let (owner, next_sequence) = match &self.lifecycle {
-            SessionLifecycle::Owned {
-                owner,
-                next_sequence,
-                active: OwnedActivity::InFlight(entry),
-            } => {
-                if entry.command.identity() != identity {
-                    return Err(ClientSessionStoreError::InvalidState(
-                        "rejected outcome identity does not match durable in-flight command"
-                            .to_owned(),
-                    ));
-                }
-                (owner.clone(), *next_sequence)
-            }
-            SessionLifecycle::Unowned { .. }
-            | SessionLifecycle::Owned {
-                active: OwnedActivity::Idle | OwnedActivity::PendingTakeover(_),
-                ..
-            } => {
-                return Err(ClientSessionStoreError::InvalidState(
-                    "cannot release a rejected command without an in-flight command".to_owned(),
-                ));
-            }
-        };
-        let next = SessionLifecycle::Owned {
+        let (owner, next_sequence) = self.resolve_in_flight(identity)?;
+        self.commit_lifecycle(SessionLifecycle::Owned {
             owner,
             next_sequence,
             active: OwnedActivity::Idle,
+        })
+    }
+
+    /// Return the owner and sequence of the in-flight command that `identity` must match.
+    fn resolve_in_flight(
+        &self,
+        identity: &CommandIdentity,
+    ) -> Result<(DurableSessionOwner, CommandSequence), ClientSessionStoreError> {
+        let SessionLifecycle::Owned {
+            owner,
+            next_sequence,
+            active: OwnedActivity::InFlight(entry),
+        } = &self.lifecycle
+        else {
+            return Err(invalid_state(
+                "cannot resolve an outcome without an in-flight command",
+            ));
         };
-        self.commit_lifecycle(next)
+        if entry.command.identity() != identity {
+            return Err(invalid_state(
+                "outcome identity does not match durable in-flight command",
+            ));
+        }
+        Ok((owner.clone(), *next_sequence))
     }
 
     fn commit_lifecycle(&mut self, next: SessionLifecycle) -> Result<(), ClientSessionStoreError> {
@@ -660,16 +626,18 @@ impl Drop for DurableClientSessionStore {
     }
 }
 
+fn invalid_state(error: impl fmt::Display) -> ClientSessionStoreError {
+    ClientSessionStoreError::InvalidState(error.to_string())
+}
+
 fn validate_acquired_epoch(
     expected: SessionOwnerEpoch,
     actual: SessionOwnerEpoch,
     replacing_confirmed_owner: bool,
 ) -> Result<(), ClientSessionStoreError> {
-    let advanced = expected.get().checked_add(1);
-    if replacing_confirmed_owner && advanced == Some(actual.get()) {
-        return Ok(());
-    }
-    if !replacing_confirmed_owner && (actual == expected || advanced == Some(actual.get())) {
+    let advanced = expected.get().checked_add(1) == Some(actual.get());
+    // A session without a confirmed owner may be bootstrapped at the expected epoch itself.
+    if advanced || (!replacing_confirmed_owner && actual == expected) {
         return Ok(());
     }
     Err(ClientSessionStoreError::InvalidState(format!(

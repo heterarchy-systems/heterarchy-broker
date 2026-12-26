@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use agent_broker_application::BrokerErrorCode;
+use agent_broker_application::{BrokerErrorCode, BrokerErrorDisposition};
 use agent_broker_protocol::{
     Operation, RequestId, ResponseDecodeError, SuccessPayload, decode_response_for_operation,
 };
@@ -9,8 +9,7 @@ const RESPONSE_CORPUS: &[u8] =
     include_bytes!("../../../compatibility/wire-v1/response_frames.ndjson");
 
 #[test]
-fn python_success_response_corpus_decodes_to_typed_operation_payloads() -> Result<(), Box<dyn Error>>
-{
+fn success_response_corpus_decodes_to_typed_operation_payloads() -> Result<(), Box<dyn Error>> {
     let operations = [
         ("resp-health", Operation::Health),
         ("resp-namespace", Operation::EnsureNamespace),
@@ -44,11 +43,11 @@ fn python_success_response_corpus_decodes_to_typed_operation_payloads() -> Resul
 }
 
 #[test]
-fn python_error_response_maps_to_stable_typed_broker_error() -> Result<(), Box<dyn Error>> {
+fn error_response_maps_to_stable_typed_broker_error() -> Result<(), Box<dyn Error>> {
     let frame = RESPONSE_CORPUS
         .split_inclusive(|byte| *byte == b'\n')
         .nth(8)
-        .ok_or("missing Python error corpus frame")?;
+        .ok_or("missing error corpus frame")?;
     let result = decode_response_for_operation(
         frame,
         &RequestId::new("resp-error")?,
@@ -59,6 +58,7 @@ fn python_error_response_maps_to_stable_typed_broker_error() -> Result<(), Box<d
     };
     assert_eq!(error.code(), BrokerErrorCode::StaleFence);
     assert_eq!(error.message(), "stale lease");
+    assert_eq!(error.disposition(), BrokerErrorDisposition::Unknown);
     Ok(())
 }
 
@@ -66,19 +66,39 @@ fn python_error_response_maps_to_stable_typed_broker_error() -> Result<(), Box<d
 fn response_decoder_rejects_correlation_and_shape_drift() -> Result<(), Box<dyn Error>> {
     let request_id = RequestId::new("resp-health")?;
     let mismatched = decode_response_for_operation(
-        br#"{"ok":true,"request_id":"other","result":{"protocol_version":1,"revision":7,"term":2},"version":1}\n"#,
+        br#"{"ok":true,"request_id":"other","result":{"protocol_version":1,"revision":7,"term":2},"version":1}"#,
         &request_id,
         Operation::Health,
     );
     assert!(matches!(mismatched, Err(ResponseDecodeError::Protocol(_))));
 
     let extra_result_field = decode_response_for_operation(
-        br#"{"ok":true,"request_id":"resp-health","result":{"extra":1,"protocol_version":1,"revision":7,"term":2},"version":1}\n"#,
+        br#"{"ok":true,"request_id":"resp-health","result":{"extra":1,"protocol_version":1,"revision":7,"term":2},"version":1}"#,
         &request_id,
         Operation::Health,
     );
     assert!(matches!(
         extra_result_field,
+        Err(ResponseDecodeError::Protocol(_))
+    ));
+
+    let positional_result = decode_response_for_operation(
+        br#"{"ok":true,"request_id":"resp-health","result":[1,2,7],"version":1}"#,
+        &request_id,
+        Operation::Health,
+    );
+    assert!(matches!(
+        positional_result,
+        Err(ResponseDecodeError::Protocol(_))
+    ));
+
+    let empty_claim_without_nulls = decode_response_for_operation(
+        br#"{"ok":true,"request_id":"resp-health","result":{"generation":5,"revision":7,"term":2},"version":1}"#,
+        &request_id,
+        Operation::ClaimTask,
+    );
+    assert!(matches!(
+        empty_claim_without_nulls,
         Err(ResponseDecodeError::Protocol(_))
     ));
     Ok(())

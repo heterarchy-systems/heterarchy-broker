@@ -9,6 +9,7 @@ mod async_router;
 mod async_session_store;
 mod client;
 mod error;
+mod exchange;
 mod router;
 mod session_store;
 

@@ -266,10 +266,9 @@ fn deferred_compaction_blocks_further_wal_growth_until_snapshot_can_commit()
     let directory = tempdir()?;
     let snapshot_path = directory.path().join("blocked-snapshot");
     fs::create_dir(&snapshot_path)?;
-    let journal_path = directory.path().join("broker-state.journal");
     let policy = JournalCompactionPolicy::new(1, 64 * 1024 * 1024)?;
-    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy)
-        .with_journal_path(journal_path.clone());
+    let mut repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
+    let journal_path = repository.journal_path().to_path_buf();
     let mut machine = BrokerStateMachine::default();
     apply_and_commit(
         &mut machine,
@@ -297,8 +296,7 @@ fn deferred_compaction_blocks_further_wal_growth_until_snapshot_can_commit()
     assert_eq!(fs::metadata(&journal_path)?.len(), durable_prefix_size);
 
     fs::remove_dir(&snapshot_path)?;
-    let mut restarted =
-        JournaledBrokerStateRepository::new(snapshot_path, policy).with_journal_path(journal_path);
+    let mut restarted = JournaledBrokerStateRepository::new(snapshot_path, policy);
     let recovered = restarted.load()?;
     assert_eq!(recovered.revision.get(), 1);
     assert!(recovered.tasks.is_empty());

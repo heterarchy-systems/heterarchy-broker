@@ -34,13 +34,9 @@ impl Record {
     }
 }
 
-enum SinkState {
-    Active(SyncSender<Record>),
-    Disabled { reason: &'static str },
-}
-
 struct Output {
-    sink: SinkState,
+    /// `None` when the writer thread could not start.
+    sender: Option<SyncSender<Record>>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -49,9 +45,8 @@ impl Output {
         let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let worker_dropped = Arc::clone(&dropped);
-        // One diagnostics-only thread per process, never per controller/restart.
-        // stderr may remain blocked: no join/drain guarantee is made at exit.
-        // This explicit process-lifetime exception owns no correctness work.
+        // One process-lifetime thread, never joined because stderr may stay blocked. It carries no
+        // correctness work.
         let worker = std::thread::Builder::new()
             .name("broker-diagnostics".to_owned())
             .spawn(move || {
@@ -60,33 +55,29 @@ impl Output {
                     writeln!(stderr, "{record}")
                 });
             });
-        let sink = match worker {
-            Ok(_process_lifetime_worker) => SinkState::Active(sender),
+        let sender = match worker {
+            Ok(_process_lifetime_worker) => Some(sender),
             Err(error) => {
-                let sink = SinkState::Disabled {
-                    reason: "thread_spawn_failed",
-                };
-                if let SinkState::Disabled { reason } = &sink {
-                    let mut stderr = std::io::stderr().lock();
-                    let _ = writeln!(
-                        stderr,
-                        "agentbrokerd: cluster diagnostics disabled ({reason}): {error}"
-                    );
-                }
-                sink
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
+                    "agentbrokerd: cluster diagnostics disabled (thread_spawn_failed): {error}"
+                );
+                None
             }
         };
-        Self { sink, dropped }
+        Self { sender, dropped }
     }
 
     fn push(&self, record: Record) -> bool {
-        match &self.sink {
-            SinkState::Active(sender) if sender.try_send(record).is_ok() => true,
-            SinkState::Active(_) | SinkState::Disabled { .. } => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
+        let accepted = self
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(record).is_ok());
+        if !accepted {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+        accepted
     }
 }
 
@@ -328,7 +319,7 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(1);
         let dropped = Arc::new(AtomicU64::new(0));
         let output = Output {
-            sink: SinkState::Active(sender),
+            sender: Some(sender),
             dropped: Arc::clone(&dropped),
         };
         let mut diagnostics = Diagnostics::new(1);

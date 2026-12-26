@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::fs;
 
 use agent_broker_domain::commands::{
     BrokerCommand, ClaimTaskCommand, CompleteTaskCommand, EnsureConsumerGroupCommand,
@@ -12,15 +13,17 @@ use agent_broker_domain::{
     Revision, TaskId, TaskObjective, TaskResult, Term, TimestampMs,
 };
 use agent_broker_storage::{
-    DomainJournalMutation, JournalRecord, StorageError, apply_journal_mutation,
-    decode_journal_mutation, decode_snapshot, encode_journal_mutation, encode_snapshot,
+    BrokerStateRepository, DomainJournalMutation, JournalCompactionPolicy, JournalRecord,
+    JournaledBrokerStateRepository, StorageError, apply_journal_mutation, decode_journal_mutation,
+    decode_snapshot, encode_snapshot,
 };
 use serde_json::Value;
+use tempfile::tempdir;
 
 const SNAPSHOT_CORPUS: &[u8] = include_bytes!("../../../compatibility/storage-v1/snapshot.json");
 const JOURNAL_CORPUS: &[u8] = include_bytes!("../../../compatibility/storage-v1/journal.ndjson");
 
-struct RustArtifacts {
+struct ReferenceArtifacts {
     snapshot: Vec<u8>,
     journal: Vec<u8>,
 }
@@ -35,28 +38,32 @@ struct ReferenceIds {
 fn apply_and_record(
     machine: &mut BrokerStateMachine,
     command: BrokerCommand,
-    journal: &mut Vec<u8>,
+    repository: &mut JournaledBrokerStateRepository,
 ) -> Result<BrokerMutationResult, Box<dyn Error>> {
     let applied = machine.apply(command)?;
-    journal.extend(encode_journal_mutation(machine.state(), &applied.changes)?);
+    repository.commit(machine.state(), &applied.changes)?;
     Ok(applied.result)
 }
 
-fn rust_reference_artifacts() -> Result<RustArtifacts, Box<dyn Error>> {
+fn reference_artifacts() -> Result<ReferenceArtifacts, Box<dyn Error>> {
+    let directory = tempdir()?;
+    let mut repository = JournaledBrokerStateRepository::new(
+        directory.path().join("broker-state.json"),
+        JournalCompactionPolicy::default(),
+    );
     let mut machine = BrokerStateMachine::default();
-    let mut journal = Vec::new();
-    let ids = setup_reference(&mut machine, &mut journal)?;
-    add_completed_task(&mut machine, &mut journal, &ids)?;
-    add_leased_and_queued_tasks(&mut machine, &mut journal, ids)?;
-    Ok(RustArtifacts {
+    let ids = setup_reference(&mut machine, &mut repository)?;
+    add_completed_task(&mut machine, &mut repository, &ids)?;
+    add_leased_and_queued_tasks(&mut machine, &mut repository, ids)?;
+    Ok(ReferenceArtifacts {
         snapshot: encode_snapshot(&machine.state().checkpoint())?,
-        journal,
+        journal: fs::read(repository.journal_path())?,
     })
 }
 
 fn setup_reference(
     machine: &mut BrokerStateMachine,
-    journal: &mut Vec<u8>,
+    repository: &mut JournaledBrokerStateRepository,
 ) -> Result<ReferenceIds, Box<dyn Error>> {
     let namespace_id = NamespaceId::new("project-a")?;
     let group_id = ConsumerGroupId::new("engineering")?;
@@ -67,7 +74,7 @@ fn setup_reference(
             namespace_id: namespace_id.clone(),
             max_namespaces: 64,
         }),
-        journal,
+        repository,
     )?;
     apply_and_record(
         machine,
@@ -76,7 +83,7 @@ fn setup_reference(
             group_id: group_id.clone(),
             max_namespace_groups: 64,
         }),
-        journal,
+        repository,
     )?;
     let joined = apply_and_record(
         machine,
@@ -87,7 +94,7 @@ fn setup_reference(
             now_ms: TimestampMs::new(1_000),
             max_group_members: 256,
         }),
-        journal,
+        repository,
     )?;
     let BrokerMutationResult::ConsumerGroup(joined) = joined else {
         return Err("join result must be ConsumerGroup".into());
@@ -102,7 +109,7 @@ fn setup_reference(
 
 fn add_completed_task(
     machine: &mut BrokerStateMachine,
-    journal: &mut Vec<u8>,
+    repository: &mut JournaledBrokerStateRepository,
     ids: &ReferenceIds,
 ) -> Result<(), Box<dyn Error>> {
     apply_and_record(
@@ -114,7 +121,7 @@ fn add_completed_task(
             created_at_ms: TimestampMs::new(1_500),
             max_namespace_tasks: 4_096,
         }),
-        journal,
+        repository,
     )?;
     let claim = apply_and_record(
         machine,
@@ -127,7 +134,7 @@ fn add_completed_task(
             now_ms: TimestampMs::new(2_000),
             lease_duration_ms: 60_000,
         }),
-        journal,
+        repository,
     )?;
     let BrokerMutationResult::TaskClaim(claim) = claim else {
         return Err("claim result must be TaskClaim".into());
@@ -149,14 +156,14 @@ fn add_completed_task(
             result: TaskResult::new("완료")?,
             completed_at_ms: TimestampMs::new(2_500),
         }),
-        journal,
+        repository,
     )?;
     Ok(())
 }
 
 fn add_leased_and_queued_tasks(
     machine: &mut BrokerStateMachine,
-    journal: &mut Vec<u8>,
+    repository: &mut JournaledBrokerStateRepository,
     ids: ReferenceIds,
 ) -> Result<(), Box<dyn Error>> {
     apply_and_record(
@@ -168,7 +175,7 @@ fn add_leased_and_queued_tasks(
             created_at_ms: TimestampMs::new(3_000),
             max_namespace_tasks: 4_096,
         }),
-        journal,
+        repository,
     )?;
     apply_and_record(
         machine,
@@ -181,7 +188,7 @@ fn add_leased_and_queued_tasks(
             now_ms: TimestampMs::new(3_500),
             lease_duration_ms: 60_000,
         }),
-        journal,
+        repository,
     )?;
     apply_and_record(
         machine,
@@ -192,7 +199,7 @@ fn add_leased_and_queued_tasks(
             created_at_ms: TimestampMs::new(4_000),
             max_namespace_tasks: 4_096,
         }),
-        journal,
+        repository,
     )?;
     Ok(())
 }
@@ -288,15 +295,15 @@ fn journal_frames() -> impl Iterator<Item = &'static [u8]> {
 }
 
 #[test]
-fn rust_storage_encoder_matches_python_snapshot_and_journal_bytes() -> Result<(), Box<dyn Error>> {
-    let artifacts = rust_reference_artifacts()?;
+fn storage_encoder_matches_reference_snapshot_and_journal_bytes() -> Result<(), Box<dyn Error>> {
+    let artifacts = reference_artifacts()?;
     assert_eq!(artifacts.snapshot, SNAPSHOT_CORPUS);
     assert_eq!(artifacts.journal, JOURNAL_CORPUS);
     Ok(())
 }
 
 #[test]
-fn python_snapshot_round_trips_and_python_journal_replays_to_same_checkpoint()
+fn reference_snapshot_round_trips_and_journal_replays_to_same_checkpoint()
 -> Result<(), Box<dyn Error>> {
     let expected = decode_snapshot(SNAPSHOT_CORPUS)?;
     assert_eq!(encode_snapshot(&expected)?, SNAPSHOT_CORPUS);
@@ -513,7 +520,7 @@ fn snapshot_decoder_rejects_invalid_task_type_state_and_journal_unknown_fields()
         Err(StorageError::InvalidFormat(_))
     ));
 
-    let invalid_journal = br#"{"deleted_tasks":[],"groups":[],"namespaces":[],"revision":1,"schema_version":1,"tasks":[],"term":1,"unexpected":true}\n"#;
+    let invalid_journal = br#"{"deleted_tasks":[],"groups":[],"namespaces":[],"revision":1,"schema_version":1,"tasks":[],"term":1,"unexpected":true}"#;
     assert!(matches!(
         decode_journal_mutation(invalid_journal),
         Err(StorageError::InvalidFormat(_))

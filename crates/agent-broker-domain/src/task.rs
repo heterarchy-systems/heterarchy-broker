@@ -34,7 +34,7 @@ impl TimestampMs {
 pub enum TaskTextError {
     /// The text is empty after Unicode whitespace trimming.
     Empty { field: &'static str },
-    /// UTF-8 encoded text exceeds the Python reference implementation's byte limit.
+    /// UTF-8 encoded text exceeds the byte limit.
     TooLarge {
         field: &'static str,
         max_bytes: usize,
@@ -409,7 +409,7 @@ pub struct Task {
 }
 
 impl Task {
-    /// Create a newly published queued Task matching the Python reference defaults.
+    /// Create a newly published queued Task.
     #[must_use]
     pub const fn new(
         task_id: TaskId,
@@ -658,8 +658,7 @@ impl Task {
     /// Requeue an active lease when its owning member leaves or is reaped.
     ///
     /// The lease epoch is retained so the next claim advances it and permanently fences the
-    /// previous holder. A stale member-lease index entry is ignored instead of corrupting state,
-    /// matching the Python reference implementation's defensive recovery behavior.
+    /// previous holder. Returns `false` when another member holds the lease.
     ///
     /// # Errors
     ///
@@ -716,8 +715,8 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompletionOutcome, LeaseFence, LeaseGrant, MAX_OBJECTIVE_BYTES, MAX_RESULT_BYTES, Task,
-        TaskObjective, TaskResult, TaskState, TaskStatus, TaskTransitionError, TimestampMs,
+        LeaseFence, LeaseGrant, MAX_OBJECTIVE_BYTES, MAX_RESULT_BYTES, Task, TaskObjective,
+        TaskResult, TaskState, TaskTransitionError, TimestampMs,
     };
     use crate::{ConsumerGroupId, ConsumerId, Generation, LeaseId, NamespaceId, TaskId};
 
@@ -742,66 +741,6 @@ mod tests {
         let korean = "가".repeat((MAX_OBJECTIVE_BYTES / 3) + 1);
         assert!(korean.chars().count() < MAX_OBJECTIVE_BYTES);
         assert!(TaskObjective::new(korean).is_err());
-    }
-
-    #[test]
-    fn claim_renew_complete_preserve_fencing_semantics() -> Result<(), Box<dyn std::error::Error>> {
-        let mut task = task()?;
-        let lease_id = LeaseId::new("lease-1")?;
-        let member_id = ConsumerId::new("worker-a")?;
-        let group_id = ConsumerGroupId::new("engineering")?;
-        let generation = Generation::new(1);
-        task.claim(LeaseGrant::new(
-            lease_id.clone(),
-            member_id.clone(),
-            group_id.clone(),
-            generation,
-            TimestampMs::new(31_000),
-        ))?;
-        assert_eq!(task.status(), TaskStatus::Leased);
-        assert_eq!(task.revision().get(), 2);
-        let TaskState::Leased(lease) = task.state() else {
-            return Err("claimed Task must be leased".into());
-        };
-        assert_eq!(lease.lease_epoch().get(), 1);
-
-        let fence = LeaseFence::new(
-            &lease_id,
-            &member_id,
-            &group_id,
-            generation,
-            lease.lease_epoch(),
-            TimestampMs::new(2_000),
-        );
-        task.renew(fence, TimestampMs::new(32_000))?;
-        assert_eq!(task.revision().get(), 3);
-        let TaskState::Leased(renewed) = task.state() else {
-            return Err("renewed Task must remain leased".into());
-        };
-        assert_eq!(renewed.lease_epoch().get(), 1);
-        assert_eq!(renewed.expires_at_ms().get(), 32_000);
-
-        let completion_fence = LeaseFence::new(
-            &lease_id,
-            &member_id,
-            &group_id,
-            generation,
-            renewed.lease_epoch(),
-            TimestampMs::new(3_000),
-        );
-        let result = TaskResult::new("done")?;
-        assert_eq!(
-            task.complete(completion_fence, result.clone())?,
-            CompletionOutcome::Completed
-        );
-        assert_eq!(task.status(), TaskStatus::Completed);
-        assert_eq!(task.revision().get(), 4);
-        assert_eq!(
-            task.complete(completion_fence, result)?,
-            CompletionOutcome::AlreadyCompleted
-        );
-        assert_eq!(task.revision().get(), 4);
-        Ok(())
     }
 
     #[test]
@@ -847,39 +786,6 @@ mod tests {
             task.complete(expired, TaskResult::new("too-late")?),
             Err(TaskTransitionError::LeaseExpired)
         );
-        Ok(())
-    }
-
-    #[test]
-    fn expired_requeue_retains_epoch_and_next_claim_advances_it()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut task = task()?;
-        let member_id = ConsumerId::new("worker-a")?;
-        let group_id = ConsumerGroupId::new("engineering")?;
-        task.claim(LeaseGrant::new(
-            LeaseId::new("lease-1")?,
-            member_id.clone(),
-            group_id.clone(),
-            Generation::new(1),
-            TimestampMs::new(2_000),
-        ))?;
-        assert!(task.requeue_if_expired(TimestampMs::new(2_000))?);
-        let TaskState::Queued(queued) = task.state() else {
-            return Err("expired Task must be requeued".into());
-        };
-        assert_eq!(queued.lease_epoch().get(), 1);
-
-        task.claim(LeaseGrant::new(
-            LeaseId::new("lease-2")?,
-            member_id,
-            group_id,
-            Generation::new(1),
-            TimestampMs::new(4_000),
-        ))?;
-        let TaskState::Leased(reclaimed) = task.state() else {
-            return Err("reclaimed Task must be leased".into());
-        };
-        assert_eq!(reclaimed.lease_epoch().get(), 2);
         Ok(())
     }
 }

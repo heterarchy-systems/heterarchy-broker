@@ -6,13 +6,12 @@ use crate::commands::{
     JoinConsumerGroupCommand, LeaveConsumerGroupCommand, ReapStaleMembersCommand,
     RecordAuthorityFenceCommand, ReleaseAuthorityFenceCommand,
 };
-use crate::group::GroupCoordinator;
 use crate::results::{
     AuthorityRecordedResult, AuthorityReleasedResult, ConsumerGroupResult, HeartbeatResult,
-    MutationMetadata, NamespaceResult, StaleMembersReapedResult, TermAdvancedResult,
+    NamespaceResult, StaleMembersReapedResult, TermAdvancedResult,
 };
 use crate::{
-    ConsumerGroup, ConsumerGroupError, ConsumerGroupId, ConsumerId, Generation, HeartbeatOutcome,
+    Consumer, ConsumerGroup, ConsumerGroupError, ConsumerGroupId, ConsumerId, HeartbeatOutcome,
     JoinOutcome, NamespaceId, Term,
 };
 
@@ -67,7 +66,7 @@ impl BrokerStateMachine {
             if group.namespace_id() != &command.namespace_id {
                 return Err(StateMachineError::ConsumerGroupConflict(command.group_id));
             }
-            return Ok(Self::consumer_group_result(self.metadata(), group));
+            return self.consumer_group_result(&command.group_id);
         }
         if command.max_namespace_groups == 0 {
             return Err(StateMachineError::InvalidCapacity {
@@ -95,12 +94,7 @@ impl BrokerStateMachine {
             .insert(namespace_id, current_count + 1);
         self.state.revision = next_revision;
         self.changed_groups.insert(group_id.clone());
-        let group = self
-            .state
-            .groups
-            .get(&group_id)
-            .ok_or_else(|| StateMachineError::ConsumerGroupConflict(group_id.clone()))?;
-        Ok(Self::consumer_group_result(self.metadata(), group))
+        self.consumer_group_result(&group_id)
     }
 
     pub(super) fn join_consumer_group(
@@ -108,36 +102,17 @@ impl BrokerStateMachine {
         command: JoinConsumerGroupCommand,
     ) -> Result<ConsumerGroupResult, StateMachineError> {
         let next_global_revision = self.state.revision.next()?;
-        let outcome = GroupCoordinator::join(
-            &mut self.state.groups,
-            &command.group_id,
+        let outcome = self.group_mut(&command.group_id)?.join(
             command.member_id,
             command.capabilities,
             command.now_ms,
             command.max_group_members,
         )?;
-        let (group_id, generation, group_revision, member_count) = {
-            let group = self.state.groups.get(&command.group_id).ok_or_else(|| {
-                StateMachineError::ConsumerGroupNotFound(command.group_id.clone())
-            })?;
-            (
-                group.group_id().clone(),
-                group.generation(),
-                group.revision(),
-                group.consumer_count(),
-            )
-        };
         if outcome != JoinOutcome::Unchanged {
             self.state.revision = next_global_revision;
-            self.changed_groups.insert(group_id.clone());
+            self.changed_groups.insert(command.group_id.clone());
         }
-        Ok(ConsumerGroupResult {
-            metadata: self.metadata(),
-            group_id,
-            generation,
-            group_revision,
-            member_count,
-        })
+        self.consumer_group_result(&command.group_id)
     }
 
     pub(super) fn heartbeat(
@@ -145,38 +120,24 @@ impl BrokerStateMachine {
         command: HeartbeatCommand,
     ) -> Result<HeartbeatResult, StateMachineError> {
         let next_global_revision = self.state.revision.next()?;
-        let outcome = GroupCoordinator::heartbeat(
-            &mut self.state.groups,
-            &command.group_id,
+        let group = self.group_mut(&command.group_id)?;
+        let outcome = group.heartbeat(
             &command.member_id,
             command.expected_generation,
             command.now_ms,
         )?;
-        let (group_id, generation, member_revision) = {
-            let group = self.state.groups.get(&command.group_id).ok_or_else(|| {
-                StateMachineError::ConsumerGroupNotFound(command.group_id.clone())
-            })?;
-            let member_revision = group
-                .consumer(&command.member_id)
-                .map(crate::Consumer::revision)
-                .ok_or_else(|| {
-                    StateMachineError::ConsumerGroupTransition(ConsumerGroupError::MemberNotFound(
-                        command.member_id.clone(),
-                    ))
-                })?;
-            (
-                group.group_id().clone(),
-                group.generation(),
-                member_revision,
-            )
-        };
+        let generation = group.generation();
+        let member_revision = group
+            .consumer(&command.member_id)
+            .map(Consumer::revision)
+            .ok_or_else(|| ConsumerGroupError::MemberNotFound(command.member_id.clone()))?;
         if outcome == HeartbeatOutcome::Updated {
             self.state.revision = next_global_revision;
-            self.changed_groups.insert(group_id.clone());
+            self.changed_groups.insert(command.group_id.clone());
         }
         Ok(HeartbeatResult {
             metadata: self.metadata(),
-            group_id,
+            group_id: command.group_id,
             member_id: command.member_id,
             generation,
             member_revision,
@@ -189,33 +150,12 @@ impl BrokerStateMachine {
     ) -> Result<ConsumerGroupResult, StateMachineError> {
         let next_global_revision = self.state.revision.next()?;
         self.preflight_member_lease_requeue(&command.group_id, &command.member_id)?;
-        let _removed_member = GroupCoordinator::leave(
-            &mut self.state.groups,
-            &command.group_id,
-            &command.member_id,
-            command.expected_generation,
-        )?;
-        let (group_id, generation, group_revision, member_count) = {
-            let group = self.state.groups.get(&command.group_id).ok_or_else(|| {
-                StateMachineError::ConsumerGroupNotFound(command.group_id.clone())
-            })?;
-            (
-                group.group_id().clone(),
-                group.generation(),
-                group.revision(),
-                group.consumer_count(),
-            )
-        };
-        self.requeue_member_leases(&group_id, &command.member_id)?;
+        self.group_mut(&command.group_id)?
+            .leave(&command.member_id, command.expected_generation)?;
+        self.requeue_member_leases(&command.group_id, &command.member_id)?;
         self.state.revision = next_global_revision;
-        self.changed_groups.insert(group_id.clone());
-        Ok(ConsumerGroupResult {
-            metadata: self.metadata(),
-            group_id,
-            generation,
-            group_revision,
-            member_count,
-        })
+        self.changed_groups.insert(command.group_id.clone());
+        self.consumer_group_result(&command.group_id)
     }
 
     pub(super) fn reap_stale_members(
@@ -265,11 +205,7 @@ impl BrokerStateMachine {
 
         let next_global_revision = self.state.revision.next()?;
         for (group_id, member_ids) in &selected_members {
-            let group = self
-                .state
-                .groups
-                .get(group_id)
-                .ok_or_else(|| StateMachineError::ConsumerGroupNotFound(group_id.clone()))?;
+            let group = self.group(group_id)?;
             group.generation().next()?;
             group.revision().next()?;
             for member_id in member_ids {
@@ -280,12 +216,9 @@ impl BrokerStateMachine {
         let mut reaped_count = 0;
         let mut affected_group_ids = Vec::with_capacity(selected_members.len());
         for (group_id, member_ids) in selected_members {
-            let removed = GroupCoordinator::reap_stale_members(
-                &mut self.state.groups,
-                &group_id,
-                command.stale_before_ms,
-                member_ids.len(),
-            )?;
+            let removed = self
+                .group_mut(&group_id)?
+                .reap_stale_members(command.stale_before_ms, member_ids.len())?;
             if !removed.is_empty() {
                 reaped_count += removed.len();
                 for member in &removed {
@@ -388,28 +321,24 @@ impl BrokerStateMachine {
         })
     }
 
-    pub(super) fn require_group_member(
+    pub(super) fn group(
         &self,
         group_id: &ConsumerGroupId,
-        member_id: &ConsumerId,
-        expected_generation: Generation,
-    ) -> Result<(NamespaceId, Generation), StateMachineError> {
-        GroupCoordinator::require_member(
-            &self.state.groups,
-            group_id,
-            member_id,
-            expected_generation,
-        )
-        .map_err(StateMachineError::from)
+    ) -> Result<&ConsumerGroup, StateMachineError> {
+        self.state
+            .groups
+            .get(group_id)
+            .ok_or_else(|| StateMachineError::ConsumerGroupNotFound(group_id.clone()))
     }
 
-    pub(super) fn require_current_group_member(
-        &self,
+    fn group_mut(
+        &mut self,
         group_id: &ConsumerGroupId,
-        member_id: &ConsumerId,
-    ) -> Result<NamespaceId, StateMachineError> {
-        GroupCoordinator::require_current_member(&self.state.groups, group_id, member_id)
-            .map_err(StateMachineError::from)
+    ) -> Result<&mut ConsumerGroup, StateMachineError> {
+        self.state
+            .groups
+            .get_mut(group_id)
+            .ok_or_else(|| StateMachineError::ConsumerGroupNotFound(group_id.clone()))
     }
 
     pub(super) fn require_namespace(
@@ -423,15 +352,16 @@ impl BrokerStateMachine {
     }
 
     fn consumer_group_result(
-        metadata: MutationMetadata,
-        group: &ConsumerGroup,
-    ) -> ConsumerGroupResult {
-        ConsumerGroupResult {
-            metadata,
+        &self,
+        group_id: &ConsumerGroupId,
+    ) -> Result<ConsumerGroupResult, StateMachineError> {
+        let group = self.group(group_id)?;
+        Ok(ConsumerGroupResult {
+            metadata: self.metadata(),
             group_id: group.group_id().clone(),
             generation: group.generation(),
             group_revision: group.revision(),
             member_count: group.consumer_count(),
-        }
+        })
     }
 }

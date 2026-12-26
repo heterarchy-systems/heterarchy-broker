@@ -225,7 +225,7 @@ fn leave_group(fixture: &mut Fixture, generation: Generation) -> Result<(), Box<
 }
 
 #[test]
-fn dispatcher_matches_python_request_to_application_semantics() -> Result<(), Box<dyn Error>> {
+fn dispatcher_drives_the_full_task_and_membership_lifecycle() -> Result<(), Box<dyn Error>> {
     let mut fixture = fixture()?;
     let generation = bootstrap_group_and_task(&mut fixture)?;
     let _lease_epoch = run_lease_lifecycle(&mut fixture, generation)?;

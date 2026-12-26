@@ -13,20 +13,19 @@ use std::time::Duration;
 use agent_broker_application::{BrokerApplicationService, ConsensusAdapter};
 use agent_broker_client::{BrokerClient, BrokerClientConfig};
 use agent_broker_consensus::{
-    ClusterRaftConfig, ClusterRaftConsensusAdapter, ClusterRaftTlsConfig,
+    ClusterRaftConfig, ClusterRaftConsensusAdapter, ClusterRaftObserver, ClusterRaftTlsConfig,
     StandaloneConsensusAdapter,
 };
 use agent_broker_domain::BrokerCapacityPolicy;
 use agent_broker_protocol::BrokerRequestDispatcher;
 use agent_broker_runtime::{
-    BrokerBindPolicy, BrokerServerConfig, BrokerStateProcessLock, ClusterOperationsObserver,
-    LeaderMaintenanceRunner, OperationsBindPolicy, OperationsServer, OperationsServerConfig,
-    StandaloneMaintenancePolicy, StandaloneMaintenanceRunner, StandaloneOperationsObserver,
-    StateOwnerHandle, TcpBrokerServer,
+    BrokerBindPolicy, BrokerServerConfig, BrokerStateProcessLock, MaintenancePolicy,
+    OperationsObserver, OperationsServer, OperationsServerConfig, StateOwnerHandle,
+    TcpBrokerServer, spawn_maintenance,
 };
 use agent_broker_storage::{JournalCompactionPolicy, JournaledBrokerStateRepository};
 use clap::{Args, Parser, Subcommand};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const DEFAULT_PORT: u16 = 8_811;
 const DEFAULT_OPERATIONS_PORT: u16 = 8_812;
@@ -90,8 +89,9 @@ struct MaintenanceArgs {
     maintenance_reap_batch: usize,
 }
 
+/// Client/operations listener and maintenance options shared by both serve modes.
 #[derive(Debug, Args)]
-struct ServeArgs {
+struct ListenerArgs {
     #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
     host: IpAddr,
     #[arg(long, default_value_t = DEFAULT_PORT)]
@@ -101,8 +101,6 @@ struct ServeArgs {
     /// Permit the configured listener on a container bridge interface.
     #[arg(long, default_value_t = false)]
     container_bridge_bind: bool,
-    #[arg(long)]
-    state_path: Option<PathBuf>,
     #[arg(long, default_value_t = DEFAULT_MAX_FRAME_BYTES)]
     max_frame_bytes: usize,
     #[arg(long, default_value_t = DEFAULT_MAX_CONNECTIONS)]
@@ -114,17 +112,17 @@ struct ServeArgs {
 }
 
 #[derive(Debug, Args)]
+struct ServeArgs {
+    #[arg(long)]
+    state_path: Option<PathBuf>,
+    #[command(flatten)]
+    listener: ListenerArgs,
+}
+
+#[derive(Debug, Args)]
 struct ServeClusterArgs {
     #[arg(long)]
     node_id: u64,
-    #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
-    host: IpAddr,
-    #[arg(long, default_value_t = DEFAULT_PORT)]
-    port: u16,
-    #[arg(long, default_value_t = DEFAULT_OPERATIONS_PORT)]
-    operations_port: u16,
-    #[arg(long, default_value_t = false)]
-    container_bridge_bind: bool,
     #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
     raft_host: IpAddr,
     #[arg(long, default_value_t = DEFAULT_RAFT_PORT)]
@@ -141,14 +139,8 @@ struct ServeClusterArgs {
     /// never silently fall back to a CWD-relative path.
     #[arg(long)]
     state_path: PathBuf,
-    #[arg(long, default_value_t = DEFAULT_MAX_FRAME_BYTES)]
-    max_frame_bytes: usize,
-    #[arg(long, default_value_t = DEFAULT_MAX_CONNECTIONS)]
-    max_connections: usize,
-    #[arg(long, default_value_t = DEFAULT_MAX_INFLIGHT_REQUESTS)]
-    max_inflight_requests: usize,
     #[command(flatten)]
-    maintenance: MaintenanceArgs,
+    listener: ListenerArgs,
 }
 
 fn main() {
@@ -217,93 +209,24 @@ fn health(args: &HealthArgs) -> Result<(), Box<dyn Error>> {
 }
 
 fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
-    let maintenance_policy = maintenance_policy(&args.maintenance)?;
+    let maintenance_policy = maintenance_policy(&args.listener.maintenance)?;
     let state_path =
         resolve_standalone_state_path(args.state_path, env::var_os("HOME").as_deref())?;
     let _state_lock = BrokerStateProcessLock::acquire(&state_path)?;
     let repository =
         JournaledBrokerStateRepository::new(state_path, JournalCompactionPolicy::default());
     let consensus = StandaloneConsensusAdapter::new(repository)?;
-    let initial_term = consensus.term();
-    let initial_revision = consensus.revision();
-    let service = BrokerApplicationService::new(consensus, BrokerCapacityPolicy::default());
-    let dispatcher = BrokerRequestDispatcher::new(service);
-    let state_owner = StateOwnerHandle::spawn(dispatcher, args.max_inflight_requests)?;
-    let maintenance = StandaloneMaintenanceRunner::new(state_owner.clone(), maintenance_policy);
-    let bind_policy = if args.container_bridge_bind {
-        BrokerBindPolicy::ContainerBridge
-    } else {
-        BrokerBindPolicy::LocalOnly
-    };
-    let server = TcpBrokerServer::bind_with_policy(
-        BrokerServerConfig {
-            address: SocketAddr::new(args.host, args.port),
-            max_frame_bytes: args.max_frame_bytes,
-            max_connections: args.max_connections,
-            connection_io_timeout: BrokerServerConfig::default().connection_io_timeout,
-        },
-        state_owner.clone(),
-        bind_policy,
-    )?;
-    let server_observer = server.observer();
-    let operations_observer = StandaloneOperationsObserver::new(state_owner, server_observer);
-    let operations_bind_policy = if args.container_bridge_bind {
-        OperationsBindPolicy::ContainerBridge
-    } else {
-        OperationsBindPolicy::LocalOnly
-    };
-    let operations_server = OperationsServer::bind_standalone_with_policy(
-        OperationsServerConfig {
-            address: SocketAddr::new(args.host, args.operations_port),
-            ..OperationsServerConfig::default()
-        },
-        operations_observer,
-        operations_bind_policy,
-    )?;
-    let address = server.local_addr()?;
-    let operations_address = operations_server.local_addr()?;
-    println!(
-        "{}",
-        json!({
-            "event": "broker_ready",
-            "mode": "standalone",
-            "host": address.ip().to_string(),
-            "port": address.port(),
-            "operations_host": operations_address.ip().to_string(),
-            "operations_port": operations_address.port(),
-            "term": initial_term.get(),
-            "revision": initial_revision.get(),
-            "runtime": "rust",
-        })
-    );
-    io::stdout().flush()?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let maintenance_handle = maintenance.spawn(Arc::clone(&stop))?;
-    let operations_stop = Arc::clone(&stop);
-    let operations_handle = thread::Builder::new()
-        .name("agent-broker-operations".to_owned())
-        .spawn(move || {
-            let result = operations_server.serve_until(operations_stop.as_ref());
-            if result.is_err() {
-                operations_stop.store(true, Ordering::Release);
-            }
-            result
-        })?;
-    let server_result = server.serve_until(stop.as_ref());
-    stop.store(true, Ordering::Release);
-    if maintenance_handle.join().is_err() {
-        return Err("standalone maintenance thread panicked".into());
-    }
-    match operations_handle.join() {
-        Ok(result) => result?,
-        Err(_) => return Err("operations server thread panicked".into()),
-    }
-    server_result?;
-    Ok(())
+    serve_consensus(
+        consensus,
+        None,
+        &args.listener,
+        maintenance_policy,
+        json!({ "mode": "standalone" }),
+    )
 }
 
 fn serve_cluster(args: ServeClusterArgs) -> Result<(), Box<dyn Error>> {
-    let maintenance_policy = maintenance_policy(&args.maintenance)?;
+    let maintenance_policy = maintenance_policy(&args.listener.maintenance)?;
     let state_path = validate_cluster_state_path(args.state_path)?;
     let _state_lock = BrokerStateProcessLock::acquire(&state_path)?;
     let nodes = parse_cluster_nodes(&args.raft_nodes)?;
@@ -315,13 +238,38 @@ fn serve_cluster(args: ServeClusterArgs) -> Result<(), Box<dyn Error>> {
         ClusterRaftTlsConfig::new(&args.raft_tls_dir)?,
         args.bootstrap,
     )?)?;
-    let consensus_observer = consensus.observer();
+    let observer = consensus.observer();
+    serve_consensus(
+        consensus,
+        Some(observer),
+        &args.listener,
+        maintenance_policy,
+        json!({
+            "mode": "cluster",
+            "node_id": args.node_id,
+            "raft_host": args.raft_host.to_string(),
+            "raft_port": args.raft_port,
+            "bootstrap": args.bootstrap,
+        }),
+    )
+}
+
+/// Serve clients and operations over an opened consensus adapter until a listener fails.
+fn serve_consensus<C>(
+    consensus: C,
+    consensus_observer: Option<ClusterRaftObserver>,
+    args: &ListenerArgs,
+    maintenance_policy: MaintenancePolicy,
+    mut ready_event: Value,
+) -> Result<(), Box<dyn Error>>
+where
+    C: ConsensusAdapter + Send + 'static,
+{
     let initial_term = consensus.term();
     let initial_revision = consensus.revision();
     let service = BrokerApplicationService::new(consensus, BrokerCapacityPolicy::default());
     let dispatcher = BrokerRequestDispatcher::new(service);
     let state_owner = StateOwnerHandle::spawn(dispatcher, args.max_inflight_requests)?;
-    let maintenance = LeaderMaintenanceRunner::new(state_owner.clone(), maintenance_policy);
     let bind_policy = if args.container_bridge_bind {
         BrokerBindPolicy::ContainerBridge
     } else {
@@ -332,70 +280,55 @@ fn serve_cluster(args: ServeClusterArgs) -> Result<(), Box<dyn Error>> {
             address: SocketAddr::new(args.host, args.port),
             max_frame_bytes: args.max_frame_bytes,
             max_connections: args.max_connections,
-            connection_io_timeout: BrokerServerConfig::default().connection_io_timeout,
+            ..BrokerServerConfig::default()
         },
         state_owner.clone(),
         bind_policy,
     )?;
-    let server_observer = server.observer();
-    let operations_observer =
-        ClusterOperationsObserver::new(consensus_observer, state_owner, server_observer);
-    let operations_bind_policy = if args.container_bridge_bind {
-        OperationsBindPolicy::ContainerBridge
-    } else {
-        OperationsBindPolicy::LocalOnly
-    };
-    let operations_server = OperationsServer::bind_with_policy(
+    let operations_server = OperationsServer::bind(
         OperationsServerConfig {
             address: SocketAddr::new(args.host, args.operations_port),
             ..OperationsServerConfig::default()
         },
-        operations_observer,
-        operations_bind_policy,
+        OperationsObserver {
+            state_owner: state_owner.clone(),
+            broker_server: server.observer(),
+            consensus: consensus_observer,
+        },
+        bind_policy,
     )?;
     let address = server.local_addr()?;
     let operations_address = operations_server.local_addr()?;
-    println!(
-        "{}",
-        json!({
-            "event": "broker_ready",
-            "mode": "cluster",
-            "node_id": args.node_id,
-            "host": address.ip().to_string(),
-            "port": address.port(),
-            "operations_host": operations_address.ip().to_string(),
-            "operations_port": operations_address.port(),
-            "raft_host": args.raft_host.to_string(),
-            "raft_port": args.raft_port,
-            "bootstrap": args.bootstrap,
-            "term": initial_term.get(),
-            "revision": initial_revision.get(),
-            "runtime": "rust",
-        })
-    );
+    ready_event["event"] = json!("broker_ready");
+    ready_event["host"] = json!(address.ip().to_string());
+    ready_event["port"] = json!(address.port());
+    ready_event["operations_host"] = json!(operations_address.ip().to_string());
+    ready_event["operations_port"] = json!(operations_address.port());
+    ready_event["term"] = json!(initial_term.get());
+    ready_event["revision"] = json!(initial_revision.get());
+    ready_event["runtime"] = json!("rust");
+    println!("{ready_event}");
     io::stdout().flush()?;
+
     let stop = Arc::new(AtomicBool::new(false));
-    let maintenance_handle = maintenance.spawn(Arc::clone(&stop))?;
+    let maintenance = spawn_maintenance(state_owner, maintenance_policy, Arc::clone(&stop))?;
     let operations_stop = Arc::clone(&stop);
-    let operations_handle = thread::Builder::new()
+    let operations = thread::Builder::new()
         .name("agent-broker-operations".to_owned())
         .spawn(move || {
             let result = operations_server.serve_until(operations_stop.as_ref());
-            if result.is_err() {
-                operations_stop.store(true, Ordering::Release);
-            }
+            // Also ends the Broker listener when operations fails.
+            operations_stop.store(true, Ordering::Release);
             result
         })?;
     let server_result = server.serve_until(stop.as_ref());
     stop.store(true, Ordering::Release);
-    if maintenance_handle.join().is_err() {
-        return Err("leader maintenance thread panicked".into());
-    }
-    match operations_handle.join() {
-        Ok(result) => result?,
-        Err(_) => return Err("operations server thread panicked".into()),
-    }
+    maintenance.thread().unpark();
+    let maintenance_result = maintenance.join();
+    let operations_result = operations.join();
     server_result?;
+    maintenance_result.map_err(|_| "maintenance thread panicked")?;
+    operations_result.map_err(|_| "operations server thread panicked")??;
     Ok(())
 }
 
@@ -416,9 +349,7 @@ fn parse_cluster_nodes(values: &[String]) -> Result<BTreeMap<u64, String>, Box<d
     Ok(nodes)
 }
 
-fn maintenance_policy(
-    args: &MaintenanceArgs,
-) -> Result<StandaloneMaintenancePolicy, Box<dyn Error>> {
+fn maintenance_policy(args: &MaintenanceArgs) -> Result<MaintenancePolicy, Box<dyn Error>> {
     let completed_task_retention_ms = args
         .completed_task_retention_seconds
         .checked_mul(1_000)
@@ -430,7 +361,7 @@ fn maintenance_policy(
     let interval = Duration::try_from_secs_f64(args.maintenance_interval_seconds)
         .map_err(|_| "maintenance interval seconds must be finite and non-negative")?;
     let interval_ms = u64::try_from(interval.as_millis())?;
-    Ok(StandaloneMaintenancePolicy::new(
+    Ok(MaintenancePolicy::new(
         completed_task_retention_ms,
         member_timeout_ms,
         interval_ms,

@@ -128,7 +128,7 @@ fn completed_task_pruning_is_oldest_first_bounded_and_releases_capacity()
         claim_and_complete(&mut machine, &worker, "lease-c", 4_200, 7_000)?,
         task_c
     );
-    assert_eq!(machine.state().task_count(), 3);
+    assert_eq!(machine.state().checkpoint().tasks.len(), 3);
 
     let before_first_prune = machine.state().revision();
     let first = machine.apply(BrokerCommand::PruneCompletedTasks(
@@ -150,7 +150,7 @@ fn completed_task_pruning_is_oldest_first_bounded_and_releases_capacity()
         std::slice::from_ref(&task_a)
     );
     assert!(machine.state().task(&task_a).is_none());
-    assert_eq!(machine.state().task_count(), 2);
+    assert_eq!(machine.state().checkpoint().tasks.len(), 2);
 
     let second = machine.apply(BrokerCommand::PruneCompletedTasks(
         PruneCompletedTasksCommand {
@@ -166,7 +166,7 @@ fn completed_task_pruning_is_oldest_first_bounded_and_releases_capacity()
         second.changes.deleted_tasks.as_slice(),
         std::slice::from_ref(&task_b)
     );
-    assert_eq!(machine.state().task_count(), 1);
+    assert_eq!(machine.state().checkpoint().tasks.len(), 1);
     assert_eq!(
         machine
             .state()
@@ -176,7 +176,7 @@ fn completed_task_pruning_is_oldest_first_bounded_and_releases_capacity()
     );
 
     let new_task = publish(&mut machine, &worker, "task-d", 8_000, 2)?;
-    assert_eq!(machine.state().task_count(), 2);
+    assert_eq!(machine.state().checkpoint().tasks.len(), 2);
     assert_eq!(
         machine
             .state()

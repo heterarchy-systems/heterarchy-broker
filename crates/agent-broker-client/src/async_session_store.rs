@@ -14,15 +14,9 @@ use crate::{
 
 /// Async facade over the crash-safe local command-session store.
 ///
-/// The underlying store intentionally remains synchronous because it performs filesystem locking,
-/// atomic replacement, and fsync. Every potentially blocking operation is isolated on Tokio's
-/// blocking pool; Broker network I/O is never routed through this adapter. A one-permit admission
-/// gate ensures concurrent callers do not occupy multiple blocking-pool threads while waiting on the
-/// store's exclusive mutex.
-///
-/// Once a submitted blocking operation starts, cancellation of the awaiting async Task does not
-/// abort that durability operation. The permit remains held until the blocking operation finishes,
-/// so subsequent calls serialize behind the final durable state instead of racing it.
+/// Every store operation runs on Tokio's blocking pool. A one-permit gate keeps waiting callers off
+/// that pool, and the permit is held until the operation finishes even if its caller is cancelled,
+/// so later calls always see the final durable state.
 #[derive(Clone)]
 pub struct AsyncDurableClientSessionStore {
     inner: Arc<Mutex<DurableClientSessionStore>>,
@@ -276,8 +270,6 @@ mod tests {
             .await?;
         assert!(store.in_flight().await?.is_none());
         assert_eq!(store.next_sequence().await?.get(), 2);
-        assert_eq!(store.state_path(), path.as_path());
-        assert!(store.lock_path().is_absolute() || store.lock_path().parent().is_some());
         Ok(())
     }
 }

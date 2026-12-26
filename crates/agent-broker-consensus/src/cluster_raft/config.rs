@@ -13,9 +13,6 @@ const DEFAULT_SNAPSHOT_LOG_INTERVAL: u64 = 256;
 const DEFAULT_REPLICATION_LAG_THRESHOLD: u64 = 5_000;
 const DEFAULT_MAX_IN_SNAPSHOT_LOG_TO_KEEP: u64 = 1_000;
 const DEFAULT_IDENTIFIED_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_IDENTIFIED_WRITE_TIMEOUT: Duration = Duration::from_mins(1);
-const DEFAULT_RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_ELECTION_TIMEOUT_MIN_MS: u64 = 1_000;
 const DEFAULT_ELECTION_TIMEOUT_MAX_MS: u64 = 2_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 100;
@@ -34,7 +31,6 @@ pub struct ClusterRaftConfig {
     pub(super) replication_lag_threshold: u64,
     pub(super) max_in_snapshot_log_to_keep: u64,
     pub(super) identified_write_timeout: Duration,
-    pub(super) rpc_connect_timeout: Duration,
     pub(super) election_timeout_min_ms: u64,
     pub(super) election_timeout_max_ms: u64,
     pub(super) heartbeat_interval_ms: u64,
@@ -72,7 +68,6 @@ impl ClusterRaftConfig {
             replication_lag_threshold: DEFAULT_REPLICATION_LAG_THRESHOLD,
             max_in_snapshot_log_to_keep: DEFAULT_MAX_IN_SNAPSHOT_LOG_TO_KEEP,
             identified_write_timeout: DEFAULT_IDENTIFIED_WRITE_TIMEOUT,
-            rpc_connect_timeout: DEFAULT_RPC_CONNECT_TIMEOUT,
             election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
             election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -81,71 +76,42 @@ impl ClusterRaftConfig {
         Ok(config)
     }
 
-    /// Test/fault-injection override for snapshot interval, lag threshold, and retained log count.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] when `snapshot_log_interval` is zero or not below
-    /// `replication_lag_threshold`.
+    /// Test override for snapshot interval, lag threshold, and retained log count.
     #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
     pub fn with_snapshot_catch_up_policy(
         mut self,
         snapshot_log_interval: u64,
         replication_lag_threshold: u64,
         max_in_snapshot_log_to_keep: u64,
-    ) -> Result<Self, BrokerError> {
+    ) -> Self {
         self.snapshot_log_interval = snapshot_log_interval;
         self.replication_lag_threshold = replication_lag_threshold;
         self.max_in_snapshot_log_to_keep = max_in_snapshot_log_to_keep;
-        self.validate_snapshot_catch_up_policy()?;
-        Ok(self)
+        self
     }
 
-    /// Test/fault-injection override for the post-submit response deadline on identified writes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] when `timeout` is zero or exceeds 60 seconds.
+    /// Test override for the post-submit response deadline on identified writes.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_identified_write_timeout(mut self, timeout: Duration) -> Result<Self, BrokerError> {
+    #[must_use]
+    pub fn with_identified_write_timeout(mut self, timeout: Duration) -> Self {
         self.identified_write_timeout = timeout;
-        self.validate_identified_write_timeout()?;
-        Ok(self)
+        self
     }
 
-    /// Test/fault-injection override for the outbound Raft TCP connect deadline.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] when `timeout` is zero or exceeds 30 seconds.
+    /// Test override for `OpenRaft` election and heartbeat intervals, in milliseconds.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_rpc_connect_timeout(mut self, timeout: Duration) -> Result<Self, BrokerError> {
-        self.rpc_connect_timeout = timeout;
-        self.validate_rpc_connect_timeout()?;
-        Ok(self)
-    }
-
-    /// Test/fault-injection override for `OpenRaft` election and heartbeat intervals.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] when any duration is below 1ms, overflows `u64` ms, or violates
-    /// `heartbeat_interval < election_timeout_min < election_timeout_max`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_raft_timing(
+    #[must_use]
+    pub fn with_raft_timing_ms(
         mut self,
-        election_timeout_min: Duration,
-        election_timeout_max: Duration,
-        heartbeat_interval: Duration,
-    ) -> Result<Self, BrokerError> {
-        self.election_timeout_min_ms =
-            duration_millis_u64(election_timeout_min, "cluster election_timeout_min")?;
-        self.election_timeout_max_ms =
-            duration_millis_u64(election_timeout_max, "cluster election_timeout_max")?;
-        self.heartbeat_interval_ms =
-            duration_millis_u64(heartbeat_interval, "cluster heartbeat_interval")?;
-        self.validate_raft_timing()?;
-        Ok(self)
+        election_timeout_min: u64,
+        election_timeout_max: u64,
+        heartbeat_interval: u64,
+    ) -> Self {
+        self.election_timeout_min_ms = election_timeout_min;
+        self.election_timeout_max_ms = election_timeout_max;
+        self.heartbeat_interval_ms = heartbeat_interval;
+        self
     }
 
     #[must_use]
@@ -160,20 +126,17 @@ impl ClusterRaftConfig {
 
     fn validate(&self) -> Result<(), BrokerError> {
         if self.node_id == 0 {
-            return Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
+            return Err(invalid_topology(
                 "cluster Raft node_id must be greater than zero",
             ));
         }
         if self.nodes.len() != THREE_NODE_CLUSTER_SIZE {
-            return Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
+            return Err(invalid_topology(
                 "initial Agent Broker cluster topology must contain exactly three nodes",
             ));
         }
         if !self.nodes.contains_key(&self.node_id) {
-            return Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
+            return Err(invalid_topology(
                 "cluster Raft topology does not contain the local node_id",
             ));
         }
@@ -182,88 +145,14 @@ impl ClusterRaftConfig {
             .iter()
             .any(|(id, node)| *id == 0 || node.addr.parse::<SocketAddr>().is_err())
         {
-            return Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
+            return Err(invalid_topology(
                 "cluster Raft node IDs must be positive and advertised addresses must be pre-resolved IP socket addresses",
-            ));
-        }
-        self.validate_snapshot_catch_up_policy()?;
-        self.validate_identified_write_timeout()?;
-        self.validate_rpc_connect_timeout()?;
-        self.tls.validate()?;
-        self.validate_raft_timing()?;
-        Ok(())
-    }
-
-    fn validate_snapshot_catch_up_policy(&self) -> Result<(), BrokerError> {
-        if self.snapshot_log_interval == 0 {
-            return Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
-                "cluster Raft snapshot log interval must be greater than zero",
-            ));
-        }
-        if self.replication_lag_threshold <= self.snapshot_log_interval {
-            return Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
-                "cluster Raft replication lag threshold must exceed the snapshot log interval",
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_identified_write_timeout(&self) -> Result<(), BrokerError> {
-        if self.identified_write_timeout.is_zero()
-            || self.identified_write_timeout > MAX_IDENTIFIED_WRITE_TIMEOUT
-        {
-            return Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
-                "cluster identified write timeout must be between 1ns and 60s",
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_rpc_connect_timeout(&self) -> Result<(), BrokerError> {
-        if self.rpc_connect_timeout.is_zero() || self.rpc_connect_timeout > MAX_RPC_CONNECT_TIMEOUT
-        {
-            return Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
-                "cluster Raft RPC connect timeout must be between 1ns and 30s",
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_raft_timing(&self) -> Result<(), BrokerError> {
-        if self.election_timeout_min_ms >= self.election_timeout_max_ms {
-            return Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
-                "cluster election_timeout_min must be below election_timeout_max",
-            ));
-        }
-        if self.election_timeout_min_ms <= self.heartbeat_interval_ms {
-            return Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
-                "cluster election_timeout_min must be greater than heartbeat_interval",
             ));
         }
         Ok(())
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-fn duration_millis_u64(duration: Duration, label: &'static str) -> Result<u64, BrokerError> {
-    let millis = u64::try_from(duration.as_millis()).map_err(|_| {
-        BrokerError::new(
-            BrokerErrorCode::InvalidRequest,
-            format!("{label} exceeds u64 milliseconds"),
-        )
-    })?;
-    if millis == 0 {
-        return Err(BrokerError::new(
-            BrokerErrorCode::InvalidRequest,
-            format!("{label} must be at least one millisecond"),
-        ));
-    }
-    Ok(millis)
+fn invalid_topology(message: &'static str) -> BrokerError {
+    BrokerError::new(BrokerErrorCode::InvalidRequest, message)
 }

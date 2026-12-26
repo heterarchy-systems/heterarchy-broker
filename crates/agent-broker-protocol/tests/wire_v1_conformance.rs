@@ -140,7 +140,7 @@ fn lease_reference_responses() -> Result<Vec<BrokerResponse>, Box<dyn Error>> {
 }
 
 #[test]
-fn python_request_corpus_round_trips_byte_for_byte() -> Result<(), Box<dyn Error>> {
+fn request_corpus_round_trips_byte_for_byte() -> Result<(), Box<dyn Error>> {
     let mut frame_count = 0;
     for frame in REQUEST_CORPUS.split_inclusive(|byte| *byte == b'\n') {
         if frame.is_empty() {
@@ -156,7 +156,7 @@ fn python_request_corpus_round_trips_byte_for_byte() -> Result<(), Box<dyn Error
 }
 
 #[test]
-fn rust_response_encoder_matches_python_corpus_byte_for_byte() -> Result<(), Box<dyn Error>> {
+fn response_encoder_matches_corpus_byte_for_byte() -> Result<(), Box<dyn Error>> {
     let expected = RESPONSE_CORPUS
         .split_inclusive(|byte| *byte == b'\n')
         .filter(|frame| !frame.is_empty())
@@ -172,13 +172,13 @@ fn rust_response_encoder_matches_python_corpus_byte_for_byte() -> Result<(), Box
 #[test]
 fn strict_request_decoder_rejects_schema_and_type_drift() {
     let invalid_frames: [&[u8]; 7] = [
-        br#"{"version":1,"request_id":"x","operation":"health","payload":{},"extra":1}\n"#,
-        br#"{"version":1,"request_id":"x","operation":"namespace.ensure","payload":{"namespace_id":"project-a","extra":1}}\n"#,
-        br#"{"version":1,"request_id":"x","operation":"namespace.ensure"}\n"#,
-        br#"{"version":2,"request_id":"x","operation":"health","payload":{}}\n"#,
-        br#"{"version":1,"request_id":"x","operation":"unknown","payload":{}}\n"#,
-        br#"{"version":1,"request_id":"x","operation":"group.heartbeat","payload":{"group_id":"engineering","member_id":"worker-a","expected_generation":true}}\n"#,
-        br#"{"version":1,"request_id":"?","operation":"health","payload":{}}\n"#,
+        br#"{"version":1,"request_id":"x","operation":"health","payload":{},"extra":1}"#,
+        br#"{"version":1,"request_id":"x","operation":"namespace.ensure","payload":{"namespace_id":"project-a","extra":1}}"#,
+        br#"{"version":1,"request_id":"x","operation":"namespace.ensure"}"#,
+        br#"{"version":2,"request_id":"x","operation":"health","payload":{}}"#,
+        br#"{"version":1,"request_id":"x","operation":"unknown","payload":{}}"#,
+        br#"{"version":1,"request_id":"x","operation":"group.heartbeat","payload":{"group_id":"engineering","member_id":"worker-a","expected_generation":true}}"#,
+        br#"{"version":1,"request_id":"?","operation":"health","payload":{}}"#,
     ];
     for frame in invalid_frames {
         assert!(matches!(
@@ -198,7 +198,7 @@ fn codec_enforces_request_response_bounds() -> Result<(), Box<dyn Error>> {
         Err(ProtocolCodecError::FrameTooLarge { .. })
     ));
     assert!(matches!(
-        decode_request_with_limit(br#"{"version":1}\n"#, 4),
+        decode_request_with_limit(br#"{"version":1}"#, 4),
         Err(ProtocolCodecError::FrameTooLarge { .. })
     ));
 

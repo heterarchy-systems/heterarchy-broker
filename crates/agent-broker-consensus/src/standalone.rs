@@ -1,16 +1,14 @@
 use std::collections::BTreeMap;
 
-use agent_broker_application::{BrokerError, BrokerErrorCode, ConsensusAdapter};
 use agent_broker_application::{
-    CommandSessionId, CommandSessionOwnerRecord, CommandSessionOwnerStatus, SessionOwnerEpoch,
-    SessionOwnerInstanceId,
+    BrokerError, BrokerErrorCode, CommandSessionId, CommandSessionOwnerRecord,
+    CommandSessionOwnerStatus, ConsensusAdapter, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
-use agent_broker_domain::authority::AuthorityFence;
 use agent_broker_domain::commands::BrokerCommand;
 use agent_broker_domain::results::BrokerMutationResult;
 use agent_broker_domain::{
-    AuthorityFenceCheckpoint, AuthorityFenceKey, AuthorityId, AuthorityOwnerId, BrokerStateMachine,
-    CommandSessionOwnerCheckpoint, ConsumerGroupDirectory, Revision, Term,
+    AuthorityFence, AuthorityFenceCheckpoint, AuthorityFenceKey, AuthorityId, AuthorityOwnerId,
+    BrokerStateMachine, CommandSessionOwnerCheckpoint, ConsumerGroupDirectory, Revision, Term,
 };
 use agent_broker_storage::{
     BrokerStateRepository, CommandSessionOwnerTransition, OwnerTransitionPrior, RepositoryError,
@@ -40,7 +38,7 @@ enum StandaloneOwnerPlan {
     },
 }
 
-/// Single-node commit adapter preserving the same durability/fencing contract as future consensus.
+/// Single-node commit adapter with the same durability/fencing contract as cluster consensus.
 #[derive(Debug)]
 pub struct StandaloneConsensusAdapter<R> {
     repository: R,
@@ -58,23 +56,17 @@ impl<R: BrokerStateRepository> StandaloneConsensusAdapter<R> {
     /// Returns [`BrokerErrorCode::PersistenceError`] when durable recovery fails or the recovered
     /// checkpoint cannot reconstruct the deterministic state machine.
     pub fn new(mut repository: R) -> Result<Self, BrokerError> {
-        let mut checkpoint = repository
-            .load()
-            .map_err(|error| persistence_error(&error))?;
+        let mut checkpoint = repository.load().map_err(persistence_error)?;
         let applied_index = checkpoint.standalone_commit_position;
         let command_session_owners =
             decode_persisted_owners(std::mem::take(&mut checkpoint.command_session_owners))?;
         if command_session_owners.len() > crate::MAX_COMMAND_SESSIONS {
-            return Err(BrokerError::new(
-                BrokerErrorCode::PersistenceError,
+            return Err(persistence_error(
                 "durable command-session owner count exceeds the configured Broker limit",
             ));
         }
         let machine = BrokerStateMachine::from_checkpoint(checkpoint).map_err(|error| {
-            BrokerError::new(
-                BrokerErrorCode::PersistenceError,
-                format!("durable Broker checkpoint is invalid: {error}"),
-            )
+            persistence_error(format!("durable Broker checkpoint is invalid: {error}"))
         })?;
         Ok(Self {
             repository,
@@ -85,16 +77,24 @@ impl<R: BrokerStateRepository> StandaloneConsensusAdapter<R> {
         })
     }
 
-    /// Return whether a durability failure has permanently fail-stopped this adapter instance.
-    #[must_use]
-    pub const fn is_poisoned(&self) -> bool {
-        self.poisoned
+    fn ensure_available(&self) -> Result<(), BrokerError> {
+        if self.poisoned {
+            return Err(persistence_error(FAIL_STOPPED_MESSAGE));
+        }
+        Ok(())
     }
 
-    /// Borrow the current in-process state for diagnostics/read-model construction.
-    #[must_use]
-    pub const fn state_machine(&self) -> &BrokerStateMachine {
-        &self.machine
+    /// Fail-stop on a durability error, otherwise advance to the committed position.
+    fn finish_commit(&mut self, committed: Result<(), RepositoryError>) -> Result<(), BrokerError> {
+        if let Err(error) = committed {
+            self.poisoned = true;
+            return Err(persistence_error(error));
+        }
+        self.applied_index = self
+            .repository
+            .standalone_commit_position()
+            .max(self.applied_index);
+        Ok(())
     }
 }
 
@@ -108,22 +108,12 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
     }
 
     fn group_directory(&mut self) -> Result<ConsumerGroupDirectory, BrokerError> {
-        if self.poisoned {
-            return Err(BrokerError::new(
-                BrokerErrorCode::PersistenceError,
-                FAIL_STOPPED_MESSAGE,
-            ));
-        }
+        self.ensure_available()?;
         Ok(self.machine.state().group_directory())
     }
 
     fn propose(&mut self, command: BrokerCommand) -> Result<BrokerMutationResult, BrokerError> {
-        if self.poisoned {
-            return Err(BrokerError::new(
-                BrokerErrorCode::PersistenceError,
-                FAIL_STOPPED_MESSAGE,
-            ));
-        }
+        self.ensure_available()?;
 
         if let Some(key) = generic_authority_key(&command)
             && self
@@ -143,17 +133,10 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
             return Ok(applied.result);
         }
 
-        if let Err(error) = self
+        let committed = self
             .repository
-            .commit(self.machine.state(), &applied.changes)
-        {
-            self.poisoned = true;
-            return Err(persistence_error(&error));
-        }
-        self.applied_index = self
-            .repository
-            .standalone_commit_position()
-            .max(self.applied_index);
+            .commit(self.machine.state(), &applied.changes);
+        self.finish_commit(committed)?;
         Ok(applied.result)
     }
 
@@ -163,12 +146,7 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
         expected_owner_epoch: SessionOwnerEpoch,
         owner_instance_id: SessionOwnerInstanceId,
     ) -> Result<SessionOwnerEpoch, BrokerError> {
-        if self.poisoned {
-            return Err(BrokerError::new(
-                BrokerErrorCode::PersistenceError,
-                FAIL_STOPPED_MESSAGE,
-            ));
-        }
+        self.ensure_available()?;
 
         let plan = plan_owner_transition(
             &self.command_session_owners,
@@ -188,17 +166,10 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
             owner_instance_id: owner_instance_id.as_str().to_owned(),
         };
         let transition = CommandSessionOwnerTransition { prior, next_owner };
-        if let Err(error) = self
+        let committed = self
             .repository
-            .commit_command_session_owner_transition(self.machine.state(), &transition)
-        {
-            self.poisoned = true;
-            return Err(persistence_error(&error));
-        }
-        self.applied_index = self
-            .repository
-            .standalone_commit_position()
-            .max(self.applied_index);
+            .commit_command_session_owner_transition(self.machine.state(), &transition);
+        self.finish_commit(committed)?;
         self.command_session_owners.insert(
             session_id,
             AcquiredSessionOwner {
@@ -213,12 +184,7 @@ impl<R: BrokerStateRepository> ConsensusAdapter for StandaloneConsensusAdapter<R
         &mut self,
         session_id: &CommandSessionId,
     ) -> Result<CommandSessionOwnerStatus, BrokerError> {
-        if self.poisoned {
-            return Err(BrokerError::new(
-                BrokerErrorCode::PersistenceError,
-                FAIL_STOPPED_MESSAGE,
-            ));
-        }
+        self.ensure_available()?;
         let owner = match self.command_session_owners.get(session_id) {
             Some(owner) => Some(owner.to_record()),
             None => {
@@ -308,31 +274,27 @@ fn decode_persisted_owners(
     let mut decoded = BTreeMap::new();
     for owner in owners {
         let session_id = CommandSessionId::new(owner.session_id).map_err(|error| {
-            BrokerError::new(
-                BrokerErrorCode::PersistenceError,
-                format!("durable command-session owner ID is invalid: {error}"),
-            )
+            persistence_error(format!(
+                "durable command-session owner ID is invalid: {error}"
+            ))
         })?;
         let owner_epoch = SessionOwnerEpoch::new(owner.owner_epoch).map_err(|error| {
-            BrokerError::new(
-                BrokerErrorCode::PersistenceError,
-                format!("durable command-session owner epoch is invalid: {error}"),
-            )
+            persistence_error(format!(
+                "durable command-session owner epoch is invalid: {error}"
+            ))
         })?;
         let owner_instance_id =
             SessionOwnerInstanceId::new(owner.owner_instance_id).map_err(|error| {
-                BrokerError::new(
-                    BrokerErrorCode::PersistenceError,
-                    format!("durable command-session owner instance is invalid: {error}"),
-                )
+                persistence_error(format!(
+                    "durable command-session owner instance is invalid: {error}"
+                ))
             })?;
         let record = AcquiredSessionOwner {
             owner_epoch,
             owner_instance_id,
         };
         if decoded.insert(session_id, record).is_some() {
-            return Err(BrokerError::new(
-                BrokerErrorCode::PersistenceError,
+            return Err(persistence_error(
                 "durable command-session owner checkpoint contains duplicate sessions",
             ));
         }
@@ -412,40 +374,22 @@ fn standalone_owner_authority_id(
     owner_epoch: SessionOwnerEpoch,
     owner_instance_id: &AuthorityOwnerId,
 ) -> Result<AuthorityId, BrokerError> {
-    const REQUEST_DOMAIN: &[u8] = b"heterarchy-orchestration:broker-owner:v1";
-    let mut input = Vec::with_capacity(
-        REQUEST_DOMAIN.len()
-            + 1
-            + 21
-            + 1
-            + session_id.as_str().len()
-            + 1
-            + 8
-            + 1
-            + owner_instance_id.as_str().len(),
-    );
-    input.extend_from_slice(REQUEST_DOMAIN);
-    input.extend_from_slice(b":standalone-authority");
-    input.push(0);
+    let mut input = b"heterarchy-orchestration:broker-owner:v1:standalone-authority\0".to_vec();
     input.extend_from_slice(session_id.as_str().as_bytes());
     input.push(0);
     input.extend_from_slice(&owner_epoch.get().to_be_bytes());
     input.push(0);
     input.extend_from_slice(owner_instance_id.as_str().as_bytes());
     let digest = digest(&SHA256, &input);
-    let mut hex = String::with_capacity(32);
-    for byte in &digest.as_ref()[..16] {
-        hex.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        hex.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+    let mut value = String::from("orch-owner-auth");
+    for (index, byte) in digest.as_ref()[..16].iter().enumerate() {
+        // UUID grouping: 8-4-4-4-12 hex digits.
+        if matches!(index, 0 | 4 | 6 | 8 | 10) {
+            value.push('-');
+        }
+        value.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        value.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
     }
-    let value = format!(
-        "orch-owner-auth-{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32],
-    );
     AuthorityId::new(value).map_err(|error| {
         BrokerError::new(
             BrokerErrorCode::InternalError,
@@ -491,6 +435,6 @@ fn stale_owner_epoch(
     )
 }
 
-fn persistence_error(error: &RepositoryError) -> BrokerError {
+fn persistence_error(error: impl std::fmt::Display) -> BrokerError {
     BrokerError::new(BrokerErrorCode::PersistenceError, error.to_string())
 }

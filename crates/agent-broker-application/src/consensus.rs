@@ -9,8 +9,8 @@ use crate::{
 
 /// Provider-neutral proposal boundary between Broker application use cases and consensus/storage.
 ///
-/// Standalone and future Raft implementations must expose identical committed command semantics
-/// through this interface. Provider runtimes never implement this trait.
+/// Standalone and Raft implementations expose identical committed command semantics through this
+/// interface. Provider runtimes never implement this trait.
 pub trait ConsensusAdapter {
     /// Return the current authoritative Broker term.
     fn term(&self) -> Term;

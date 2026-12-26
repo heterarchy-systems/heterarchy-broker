@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
-//! Python-compatible Agent Broker storage formats and deterministic recovery primitives.
+//! Durable Broker snapshot and journal formats, replay, and the fsync-backed repository.
 //!
-//! Filesystem durability/atomic-snapshot repository composition is layered above these codecs. The
-//! codec/replay layer remains independent from provider runtimes and serializes only the logical
-//! [`agent_broker_domain::BrokerCheckpoint`] contract.
+//! The codecs serialize only the logical [`agent_broker_domain::BrokerCheckpoint`] contract.
 
 mod error;
 mod filesystem_durability;
@@ -15,7 +13,7 @@ pub use error::{RepositoryError, StorageError};
 pub use journal_v1::{
     CommandSessionOwnerTransition, DomainJournalMutation, JournalRecord,
     OwnerTransitionJournalRecord, OwnerTransitionPrior, apply_journal_mutation,
-    decode_journal_mutation, encode_journal_mutation,
+    decode_journal_mutation,
 };
 pub use repository::{
     BrokerStateRepository, JournalCompactionPolicy, JournaledBrokerStateRepository,

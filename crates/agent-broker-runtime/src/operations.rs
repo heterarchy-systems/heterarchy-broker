@@ -1,19 +1,21 @@
+use std::collections::BTreeSet;
 use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
-use agent_broker_consensus::{
-    ClusterRaftObserver, ClusterRaftProgress, ClusterRaftReadiness, ClusterRaftReadinessStatus,
-};
+use agent_broker_application::BrokerErrorCode;
+use agent_broker_consensus::{ClusterRaftObserver, ClusterRaftProgress, ClusterRaftReadiness};
 use agent_broker_domain::{ConsumerGroupDirectory, ConsumerGroupId, ConsumerGroupSummary};
 use serde_json::{Value, json};
 
-use crate::tcp_server::{FrameRead, configure_connection, read_request_frame, write_frame};
+use crate::tcp_server::{
+    FrameRead, configure_connection, read_request_frame, serve_connections, write_frame,
+};
 use crate::{
-    BrokerServerLoad, BrokerServerObserver, RuntimeError, StateOwnerHandle, StateOwnerLoad,
+    BrokerBindPolicy, BrokerServerLoad, BrokerServerObserver, RuntimeError, StateOwnerHandle,
+    StateOwnerLoad,
 };
 
 const OPERATIONS_SCHEMA_VERSION: u64 = 1;
@@ -24,17 +26,9 @@ const DEFAULT_MAX_CONNECTIONS: usize = 32;
 const MAX_CONNECTIONS: usize = 256;
 const DEFAULT_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(30);
-const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_REPORTED_MEMBERS: usize = 64;
 const DEFAULT_GROUP_PAGE_LIMIT: usize = 8;
 const MAX_GROUP_PAGE_LIMIT: usize = 8;
-
-#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
-pub enum OperationsBindPolicy {
-    #[default]
-    LocalOnly,
-    ContainerBridge,
-}
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct OperationsServerConfig {
@@ -56,8 +50,8 @@ impl Default for OperationsServerConfig {
 }
 
 impl OperationsServerConfig {
-    fn validate(self, bind_policy: OperationsBindPolicy) -> Result<Self, RuntimeError> {
-        if bind_policy == OperationsBindPolicy::LocalOnly && !self.address.ip().is_loopback() {
+    fn validate(self, bind_policy: BrokerBindPolicy) -> Result<Self, RuntimeError> {
+        if bind_policy == BrokerBindPolicy::LocalOnly && !self.address.ip().is_loopback() {
             return Err(RuntimeError::InvalidConfiguration(
                 "operations server address must be loopback-only",
             ));
@@ -83,81 +77,40 @@ impl OperationsServerConfig {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum ClusterOperationsReason {
-    Ready,
-    BrokerServerNotServing,
-    StateOwnerSaturated,
-    Consensus(ClusterRaftReadinessStatus),
+struct ClusterOperationsSnapshot {
+    reason: &'static str,
+    write_ready: bool,
+    broker_server: BrokerServerLoad,
+    state_owner: StateOwnerLoad,
+    consensus: ClusterRaftReadiness,
+    maintenance_authority: bool,
 }
 
-impl ClusterOperationsReason {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ready => "ready",
-            Self::BrokerServerNotServing => "broker_server_not_serving",
-            Self::StateOwnerSaturated => "state_owner_saturated",
-            Self::Consensus(status) => status.as_str(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ClusterOperationsSnapshot {
-    pub live: bool,
-    pub write_ready: bool,
-    pub reason: ClusterOperationsReason,
-    pub broker_server: BrokerServerLoad,
-    pub state_owner: StateOwnerLoad,
-    pub consensus: ClusterRaftReadiness,
-    pub maintenance_authority: bool,
-}
-
+/// Read-only view behind the operations-v1 listener.
+///
+/// `consensus` is absent in standalone mode, which has no Raft readiness surface.
 #[derive(Clone)]
-pub struct ClusterOperationsObserver {
-    consensus: ClusterRaftObserver,
-    state_owner: StateOwnerHandle,
-    broker_server: BrokerServerObserver,
+pub struct OperationsObserver {
+    pub state_owner: StateOwnerHandle,
+    pub broker_server: BrokerServerObserver,
+    pub consensus: Option<ClusterRaftObserver>,
 }
 
-impl ClusterOperationsObserver {
-    #[must_use]
-    pub fn new(
-        consensus: ClusterRaftObserver,
-        state_owner: StateOwnerHandle,
-        broker_server: BrokerServerObserver,
-    ) -> Self {
-        Self {
-            consensus,
-            state_owner,
-            broker_server,
-        }
-    }
-
-    #[must_use]
-    pub fn liveness(&self) -> bool {
-        self.broker_server.load().serving
-    }
-
-    #[must_use]
-    pub fn snapshot(&self) -> ClusterOperationsSnapshot {
+impl OperationsObserver {
+    fn cluster_snapshot(&self, consensus: &ClusterRaftObserver) -> ClusterOperationsSnapshot {
         let broker_server = self.broker_server.load();
         let state_owner = self.state_owner.load();
-        let consensus = self.consensus.readiness();
-        let consensus_status = consensus.status();
-        let state_owner_saturated = state_owner.queued_jobs >= state_owner.capacity;
-        let live = broker_server.serving;
-        let reason = if !live {
-            ClusterOperationsReason::BrokerServerNotServing
+        let consensus = consensus.readiness();
+        let reason = if !broker_server.serving {
+            "broker_server_not_serving"
         } else if !consensus.is_write_ready() {
-            ClusterOperationsReason::Consensus(consensus_status)
-        } else if state_owner_saturated {
-            ClusterOperationsReason::StateOwnerSaturated
+            consensus.status().as_str()
+        } else if state_owner.queued_jobs >= state_owner.capacity {
+            "state_owner_saturated"
         } else {
-            ClusterOperationsReason::Ready
+            "ready"
         };
-        let write_ready = reason == ClusterOperationsReason::Ready;
+        let write_ready = reason == "ready";
         let maintenance_authority = write_ready
             && matches!(
                 &consensus,
@@ -165,60 +118,12 @@ impl ClusterOperationsObserver {
                     if progress.current_leader == Some(progress.node_id)
             );
         ClusterOperationsSnapshot {
-            live,
-            write_ready,
             reason,
+            write_ready,
             broker_server,
             state_owner,
             consensus,
             maintenance_authority,
-        }
-    }
-}
-
-/// Standalone topology observer for the same read-only operations-v1 listener.
-///
-/// Standalone mode has no Raft readiness surface, but it shares the same bounded state-owner
-/// query path for authoritative Consumer Group management reads.
-#[derive(Clone)]
-pub struct StandaloneOperationsObserver {
-    state_owner: StateOwnerHandle,
-    broker_server: BrokerServerObserver,
-}
-
-impl StandaloneOperationsObserver {
-    #[must_use]
-    pub fn new(state_owner: StateOwnerHandle, broker_server: BrokerServerObserver) -> Self {
-        Self {
-            state_owner,
-            broker_server,
-        }
-    }
-
-    #[must_use]
-    pub fn liveness(&self) -> bool {
-        self.broker_server.load().serving
-    }
-}
-
-#[derive(Clone)]
-enum OperationsObserver {
-    Cluster(ClusterOperationsObserver),
-    Standalone(StandaloneOperationsObserver),
-}
-
-impl OperationsObserver {
-    fn state_owner(&self) -> &StateOwnerHandle {
-        match self {
-            Self::Cluster(observer) => &observer.state_owner,
-            Self::Standalone(observer) => &observer.state_owner,
-        }
-    }
-
-    fn liveness(&self) -> bool {
-        match self {
-            Self::Cluster(observer) => observer.liveness(),
-            Self::Standalone(observer) => observer.liveness(),
         }
     }
 }
@@ -245,72 +150,15 @@ pub struct OperationsServer {
 }
 
 impl OperationsServer {
-    /// Bind a local-only operations listener.
+    /// Bind the operations listener.
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] for invalid bounds or socket setup failures.
+    /// Returns [`RuntimeError`] for invalid bounds, exposure, or socket setup failures.
     pub fn bind(
         config: OperationsServerConfig,
-        observer: ClusterOperationsObserver,
-    ) -> Result<Self, RuntimeError> {
-        Self::bind_with_observer(
-            config,
-            OperationsObserver::Cluster(observer),
-            OperationsBindPolicy::LocalOnly,
-        )
-    }
-
-    /// Bind an operations listener using an explicit exposure policy.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError`] for invalid bounds, exposure, or socket setup failures.
-    pub fn bind_with_policy(
-        config: OperationsServerConfig,
-        observer: ClusterOperationsObserver,
-        bind_policy: OperationsBindPolicy,
-    ) -> Result<Self, RuntimeError> {
-        Self::bind_with_observer(config, OperationsObserver::Cluster(observer), bind_policy)
-    }
-
-    /// Bind a local-only operations listener for standalone Broker topology.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError`] for invalid bounds or socket setup failures.
-    pub fn bind_standalone(
-        config: OperationsServerConfig,
-        observer: StandaloneOperationsObserver,
-    ) -> Result<Self, RuntimeError> {
-        Self::bind_with_observer(
-            config,
-            OperationsObserver::Standalone(observer),
-            OperationsBindPolicy::LocalOnly,
-        )
-    }
-
-    /// Bind a standalone operations listener using an explicit exposure policy.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError`] for invalid bounds, exposure, or socket setup failures.
-    pub fn bind_standalone_with_policy(
-        config: OperationsServerConfig,
-        observer: StandaloneOperationsObserver,
-        bind_policy: OperationsBindPolicy,
-    ) -> Result<Self, RuntimeError> {
-        Self::bind_with_observer(
-            config,
-            OperationsObserver::Standalone(observer),
-            bind_policy,
-        )
-    }
-
-    fn bind_with_observer(
-        config: OperationsServerConfig,
         observer: OperationsObserver,
-        bind_policy: OperationsBindPolicy,
+        bind_policy: BrokerBindPolicy,
     ) -> Result<Self, RuntimeError> {
         let config = config.validate(bind_policy)?;
         let listener = TcpListener::bind(config.address)
@@ -342,75 +190,37 @@ impl OperationsServer {
     ///
     /// Returns [`RuntimeError`] on accept or worker-thread creation failures.
     pub fn serve_until(&self, stop: &AtomicBool) -> Result<(), RuntimeError> {
-        let active = Arc::new(AtomicUsize::new(0));
-        while !stop.load(Ordering::Acquire) {
-            match self.listener.accept() {
-                Ok((stream, _peer)) => {
-                    if active.fetch_add(1, Ordering::AcqRel) >= self.config.max_connections {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        drop(stream);
-                        continue;
-                    }
-                    let active_guard = Arc::clone(&active);
-                    let observer = self.observer.clone();
-                    let max_frame_bytes = self.config.max_frame_bytes;
-                    let connection_io_timeout = self.config.connection_io_timeout;
-                    let spawn = thread::Builder::new()
-                        .name("agent-broker-operations-connection".to_owned())
-                        .spawn(move || {
-                            let _guard = OperationsConnectionGuard(active_guard);
-                            if let Err(error) = handle_operations_connection(
-                                stream,
-                                &observer,
-                                max_frame_bytes,
-                                connection_io_timeout,
-                            ) {
-                                eprintln!("agentbrokerd operations connection failed: {error}");
-                            }
-                        });
-                    if let Err(error) = spawn {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        return Err(RuntimeError::io(
-                            "operations connection thread spawn failed",
-                            error,
-                        ));
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(ACCEPT_POLL_INTERVAL);
-                }
-                Err(error) => return Err(RuntimeError::io("operations TCP accept failed", error)),
-            }
-        }
-        Ok(())
-    }
-}
-
-struct OperationsConnectionGuard(Arc<AtomicUsize>);
-
-impl Drop for OperationsConnectionGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let observer = self.observer.clone();
+        let config = self.config;
+        serve_connections(
+            &self.listener,
+            stop,
+            &Arc::new(AtomicUsize::new(0)),
+            config.max_connections,
+            "agent-broker-operations-connection",
+            move |stream| handle_operations_connection(stream, &observer, config),
+        )
+        .map_err(|error| RuntimeError::io("operations TCP serving failed", error))
     }
 }
 
 fn handle_operations_connection(
     stream: TcpStream,
     observer: &OperationsObserver,
-    max_frame_bytes: usize,
-    connection_io_timeout: Duration,
+    config: OperationsServerConfig,
 ) -> Result<(), RuntimeError> {
-    configure_connection(&stream, connection_io_timeout)?;
+    configure_connection(&stream, config.connection_io_timeout)?;
     let mut reader = BufReader::new(stream);
-    let response = match read_request_frame(&mut reader, max_frame_bytes)? {
+    let response = match read_request_frame(&mut reader, config.max_frame_bytes)? {
         FrameRead::Eof => return Ok(()),
-        FrameRead::TooLarge => encode_error("frame_too_large", max_frame_bytes)?,
+        FrameRead::TooLarge => operations_error_json("frame_too_large"),
         FrameRead::Frame(frame) => match parse_request(&frame) {
-            Ok(request) => encode_response(request, observer, max_frame_bytes)?,
-            Err(code) => encode_error(code, max_frame_bytes)?,
+            Ok(request) => response_json(request, observer),
+            Err(code) => operations_error_json(code),
         },
     };
-    write_frame(reader.get_mut(), &response)
+    let encoded = encode_bounded(&response, config.max_frame_bytes)?;
+    write_frame(reader.get_mut(), &encoded)
 }
 
 fn parse_request(frame: &[u8]) -> Result<OperationsRequest, &'static str> {
@@ -489,31 +299,19 @@ fn parse_list_groups_request(
     })
 }
 
-fn encode_response(
-    request: OperationsRequest,
-    observer: &OperationsObserver,
-    max_frame_bytes: usize,
-) -> Result<Vec<u8>, RuntimeError> {
-    let value = match request {
+fn response_json(request: OperationsRequest, observer: &OperationsObserver) -> Value {
+    let cluster_status = |operation| match &observer.consensus {
+        Some(consensus) => snapshot_json(operation, &observer.cluster_snapshot(consensus)),
+        None => operations_error_json("unsupported_operation_for_topology"),
+    };
+    match request {
         OperationsRequest::Liveness => json!({
             "schema_version": OPERATIONS_SCHEMA_VERSION,
             "operation": "liveness",
-            "live": observer.liveness(),
+            "live": observer.broker_server.load().serving,
         }),
-        OperationsRequest::Readiness => match observer {
-            OperationsObserver::Cluster(observer) => {
-                snapshot_json("readiness", &observer.snapshot())
-            }
-            OperationsObserver::Standalone(_) => {
-                operations_error_json("unsupported_operation_for_topology")
-            }
-        },
-        OperationsRequest::Status => match observer {
-            OperationsObserver::Cluster(observer) => snapshot_json("status", &observer.snapshot()),
-            OperationsObserver::Standalone(_) => {
-                operations_error_json("unsupported_operation_for_topology")
-            }
-        },
+        OperationsRequest::Readiness => cluster_status("readiness"),
+        OperationsRequest::Status => cluster_status("status"),
         OperationsRequest::DescribeGroup { group_id } => {
             group_directory_value(observer, |directory| match directory.group(&group_id) {
                 Some(group) => json!({
@@ -533,21 +331,18 @@ fn encode_response(
         } => group_directory_value(observer, |directory| {
             group_page_json(&directory, after_group_id.as_ref(), limit)
         }),
-    };
-    encode_bounded(&value, max_frame_bytes)
+    }
 }
 
 fn group_directory_value(
     observer: &OperationsObserver,
     build: impl FnOnce(ConsumerGroupDirectory) -> Value,
 ) -> Value {
-    match observer.state_owner().group_directory() {
+    match observer.state_owner.group_directory() {
         Ok(Ok(directory)) => build(directory),
         Ok(Err(error)) => operations_error_json(match error.code() {
-            agent_broker_application::BrokerErrorCode::TransportError => {
-                "read_authority_unavailable"
-            }
-            agent_broker_application::BrokerErrorCode::PersistenceError => "broker_fail_stopped",
+            BrokerErrorCode::TransportError => "read_authority_unavailable",
+            BrokerErrorCode::PersistenceError => "broker_fail_stopped",
             _ => "broker_read_failed",
         }),
         Err(RuntimeError::StateOwnerSaturated) => operations_error_json("state_owner_saturated"),
@@ -577,7 +372,7 @@ fn group_page_json(
         "broker_term": directory.term().get(),
         "broker_revision": directory.revision().get(),
         "groups": page.iter().map(group_summary_json).collect::<Vec<_>>(),
-        "next_after_group_id": has_more.then(|| page.last().map(ConsumerGroupSummary::group_id).map(ToString::to_string)).flatten(),
+        "next_after_group_id": page.last().filter(|_| has_more).map(|group| group.group_id().as_str()),
     })
 }
 
@@ -597,17 +392,6 @@ fn operations_error_json(code: &'static str) -> Value {
         "status": "error",
         "code": code,
     })
-}
-
-fn encode_error(code: &'static str, max_frame_bytes: usize) -> Result<Vec<u8>, RuntimeError> {
-    encode_bounded(
-        &json!({
-            "schema_version": OPERATIONS_SCHEMA_VERSION,
-            "status": "error",
-            "code": code,
-        }),
-        max_frame_bytes,
-    )
 }
 
 fn encode_bounded(value: &Value, max_frame_bytes: usize) -> Result<Vec<u8>, RuntimeError> {
@@ -630,9 +414,9 @@ fn snapshot_json(operation: &'static str, snapshot: &ClusterOperationsSnapshot) 
     json!({
         "schema_version": OPERATIONS_SCHEMA_VERSION,
         "operation": operation,
-        "live": snapshot.live,
+        "live": snapshot.broker_server.serving,
         "write_ready": snapshot.write_ready,
-        "reason": snapshot.reason.as_str(),
+        "reason": snapshot.reason,
         "maintenance_authority": snapshot.maintenance_authority,
         "broker_server": {
             "serving": snapshot.broker_server.serving,
@@ -656,18 +440,13 @@ fn snapshot_json(operation: &'static str, snapshot: &ClusterOperationsSnapshot) 
 }
 
 fn progress_json(progress: &ClusterRaftProgress) -> Value {
-    let voters = progress
-        .voters
-        .iter()
-        .copied()
-        .take(MAX_REPORTED_MEMBERS)
-        .collect::<Vec<_>>();
-    let learners = progress
-        .learners
-        .iter()
-        .copied()
-        .take(MAX_REPORTED_MEMBERS)
-        .collect::<Vec<_>>();
+    let reported = |members: &BTreeSet<u64>| {
+        members
+            .iter()
+            .copied()
+            .take(MAX_REPORTED_MEMBERS)
+            .collect::<Vec<_>>()
+    };
     json!({
         "node_id": progress.node_id,
         "raft_rpc_addr": progress.raft_rpc_addr.to_string(),
@@ -682,8 +461,8 @@ fn progress_json(progress: &ClusterRaftProgress) -> Value {
         "broker_term": progress.broker_term.get(),
         "broker_revision": progress.broker_revision.get(),
         "current_leader": progress.current_leader,
-        "voters": voters,
-        "learners": learners,
+        "voters": reported(&progress.voters),
+        "learners": reported(&progress.learners),
         "membership_truncated": progress.voters.len() > MAX_REPORTED_MEMBERS
             || progress.learners.len() > MAX_REPORTED_MEMBERS,
     })
@@ -700,7 +479,7 @@ mod tests {
     };
 
     use super::{
-        OPERATIONS_SCHEMA_VERSION, OperationsBindPolicy, OperationsRequest, OperationsServerConfig,
+        BrokerBindPolicy, OPERATIONS_SCHEMA_VERSION, OperationsRequest, OperationsServerConfig,
         group_page_json, parse_request,
     };
 
@@ -808,13 +587,13 @@ mod tests {
     #[test]
     fn operations_server_bounds_listener_resources_and_exposure() {
         let default = OperationsServerConfig::default();
-        assert!(default.validate(OperationsBindPolicy::LocalOnly).is_ok());
+        assert!(default.validate(BrokerBindPolicy::LocalOnly).is_ok());
         assert!(
             OperationsServerConfig {
                 address: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8_812),
                 ..default
             }
-            .validate(OperationsBindPolicy::LocalOnly)
+            .validate(BrokerBindPolicy::LocalOnly)
             .is_err()
         );
         assert!(
@@ -822,7 +601,7 @@ mod tests {
                 max_connections: 0,
                 ..default
             }
-            .validate(OperationsBindPolicy::LocalOnly)
+            .validate(BrokerBindPolicy::LocalOnly)
             .is_err()
         );
         assert!(
@@ -830,7 +609,7 @@ mod tests {
                 connection_io_timeout: Duration::ZERO,
                 ..default
             }
-            .validate(OperationsBindPolicy::LocalOnly)
+            .validate(BrokerBindPolicy::LocalOnly)
             .is_err()
         );
     }

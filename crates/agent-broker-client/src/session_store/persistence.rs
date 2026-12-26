@@ -13,6 +13,7 @@ use tempfile::Builder;
 use super::{
     ClientSessionStoreError, DurableSessionOwner, InFlightEntry, OwnedActivity,
     PendingOwnerAcquisition, ReservedCommand, SESSION_STORE_VERSION, SessionLifecycle,
+    invalid_state,
 };
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -140,16 +141,15 @@ fn decode_lifecycle(
             state.version
         )));
     }
-    let stored_session_id = CommandSessionId::new(state.session_id.clone())
-        .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?;
+    let stored_session_id =
+        CommandSessionId::new(state.session_id.clone()).map_err(invalid_state)?;
     if &stored_session_id != expected_session_id {
         return Err(ClientSessionStoreError::InvalidState(format!(
             "session id mismatch: expected {expected_session_id}, found {}",
             state.session_id
         )));
     }
-    let next_sequence = CommandSequence::new(state.next_sequence)
-        .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?;
+    let next_sequence = CommandSequence::new(state.next_sequence).map_err(invalid_state)?;
     let owner = state.owner.as_ref().map(decode_owner).transpose()?;
     let pending = state
         .pending_owner_acquisition
@@ -161,19 +161,19 @@ fn decode_lifecycle(
         .map(|in_flight| decode_in_flight(expected_session_id, in_flight))
         .transpose()?;
     match (owner, pending, in_flight) {
-        (_, Some(_), Some(_)) => Err(ClientSessionStoreError::InvalidState(
-            "owner acquisition and command cannot both be in flight".to_owned(),
+        (_, Some(_), Some(_)) => Err(invalid_state(
+            "owner acquisition and command cannot both be in flight",
         )),
         (None, pending, None) => {
             if next_sequence.get() != 1 {
-                return Err(ClientSessionStoreError::InvalidState(
-                    "unowned session must keep next_sequence at 1".to_owned(),
+                return Err(invalid_state(
+                    "unowned session must keep next_sequence at 1",
                 ));
             }
             Ok(SessionLifecycle::Unowned { pending })
         }
-        (None, None, Some(_)) => Err(ClientSessionStoreError::InvalidState(
-            "in-flight command requires a confirmed owner".to_owned(),
+        (None, None, Some(_)) => Err(invalid_state(
+            "in-flight command requires a confirmed owner",
         )),
         (Some(owner), None, None) => Ok(SessionLifecycle::Owned {
             owner,
@@ -190,9 +190,8 @@ fn decode_lifecycle(
                 || entry.command.identity().owner_instance_id() != Some(&owner.owner_instance_id)
                 || entry.command.identity().sequence() != next_sequence
             {
-                return Err(ClientSessionStoreError::InvalidState(
-                    "in-flight command identity does not match durable owner/next sequence"
-                        .to_owned(),
+                return Err(invalid_state(
+                    "in-flight command identity does not match durable owner/next sequence",
                 ));
             }
             Ok(SessionLifecycle::Owned {
@@ -206,10 +205,9 @@ fn decode_lifecycle(
 
 fn decode_owner(owner: &PersistedOwner) -> Result<DurableSessionOwner, ClientSessionStoreError> {
     Ok(DurableSessionOwner {
-        owner_epoch: SessionOwnerEpoch::new(owner.owner_epoch)
-            .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?,
+        owner_epoch: SessionOwnerEpoch::new(owner.owner_epoch).map_err(invalid_state)?,
         owner_instance_id: SessionOwnerInstanceId::new(owner.owner_instance_id.clone())
-            .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?,
+            .map_err(invalid_state)?,
     })
 }
 
@@ -220,9 +218,9 @@ fn decode_pending(
     Ok(PendingOwnerAcquisition {
         session_id: session_id.clone(),
         expected_owner_epoch: SessionOwnerEpoch::new(pending.expected_owner_epoch)
-            .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?,
+            .map_err(invalid_state)?,
         owner_instance_id: SessionOwnerInstanceId::new(pending.owner_instance_id.clone())
-            .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?,
+            .map_err(invalid_state)?,
     })
 }
 
@@ -230,17 +228,13 @@ fn decode_in_flight(
     session_id: &CommandSessionId,
     in_flight: PersistedInFlight,
 ) -> Result<InFlightEntry, ClientSessionStoreError> {
-    let owner_epoch = SessionOwnerEpoch::new(in_flight.owner_epoch)
-        .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?;
-    let owner_instance_id = SessionOwnerInstanceId::new(in_flight.owner_instance_id)
-        .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?;
-    let sequence = CommandSequence::new(in_flight.sequence)
-        .map_err(|error| ClientSessionStoreError::InvalidState(error.to_string()))?;
+    let owner_epoch = SessionOwnerEpoch::new(in_flight.owner_epoch).map_err(invalid_state)?;
+    let owner_instance_id =
+        SessionOwnerInstanceId::new(in_flight.owner_instance_id).map_err(invalid_state)?;
+    let sequence = CommandSequence::new(in_flight.sequence).map_err(invalid_state)?;
     let request = decode_request(in_flight.request_frame.as_bytes())?;
     if request.operation() == Operation::Health {
-        return Err(ClientSessionStoreError::InvalidState(
-            "in-flight durable command cannot be health".to_owned(),
-        ));
+        return Err(invalid_state("in-flight durable command cannot be health"));
     }
     Ok(InFlightEntry {
         command: ReservedCommand {
@@ -327,7 +321,10 @@ fn lock_path_for(path: &Path) -> PathBuf {
 }
 
 fn ensure_parent(path: &Path) -> Result<&Path, ClientSessionStoreError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|error| {
         ClientSessionStoreError::io("client session directory creation failed", error)
     })?;

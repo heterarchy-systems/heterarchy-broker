@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     DEFAULT_MAX_FRAME_BYTES, ProtocolCodecError, ResponseDecodeError, ensure_error_message_bound,
-    ensure_frame_limit, invalid_field, invalid_request,
+    ensure_frame_limit, field, invalid_request,
 };
 
 #[derive(Debug, Deserialize)]
@@ -145,7 +145,7 @@ struct NamespaceResultWire {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TaskPublishedResultWire {
+struct TaskStatusResultWire {
     term: u64,
     revision: u64,
     task_id: String,
@@ -175,16 +175,23 @@ struct HeartbeatResultWire {
     member_revision: u64,
 }
 
+/// An empty claim carries explicit nulls: `deserialize_with` makes serde reject an absent field.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaskClaimResultWire {
     term: u64,
     revision: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
     task_id: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     objective: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     task_revision: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     lease_id: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     lease_epoch: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     lease_expires_at_ms: Option<u64>,
     generation: u64,
 }
@@ -200,16 +207,6 @@ struct TaskLeaseRenewedResultWire {
     lease_epoch: u64,
     lease_expires_at_ms: u64,
     generation: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TaskCompletedResultWire {
-    term: u64,
-    revision: u64,
-    task_id: String,
-    task_revision: u64,
-    status: String,
 }
 
 /// Decode one bounded protocol-v1 JSON/NDJSON request frame.
@@ -243,11 +240,19 @@ pub fn decode_request_with_limit(
             envelope.version
         )));
     }
-    let request_id =
-        RequestId::new(envelope.request_id).map_err(|error| invalid_field("request_id", &error))?;
-    let operation = Operation::try_from(envelope.operation.as_str())
-        .map_err(|error| invalid_request(error.to_string()))?;
-    decode_operation(operation, request_id, envelope.payload)
+    decode_request_parts(envelope.request_id, &envelope.operation, envelope.payload)
+}
+
+/// Validate the request fields shared by every protocol version.
+pub(crate) fn decode_request_parts(
+    request_id: String,
+    operation: &str,
+    payload: Value,
+) -> Result<BrokerRequest, ProtocolCodecError> {
+    let request_id = field("request_id", RequestId::new(request_id))?;
+    let operation =
+        Operation::try_from(operation).map_err(|error| invalid_request(error.to_string()))?;
+    decode_operation(operation, request_id, payload)
 }
 
 /// Decode one correlated response for the operation that produced it.
@@ -303,12 +308,10 @@ pub fn decode_response_for_operation_with_limit(
         let error = envelope
             .error
             .ok_or_else(|| invalid_request("Error response must contain error."))?;
-        ensure_error_message_bound(&error.message)?;
-        let code = parse_error_code(&error.code)?;
-        return Err(ResponseDecodeError::Broker(BrokerError::new(
-            code,
+        return Err(ResponseDecodeError::Broker(broker_error(
+            &error.code,
             error.message,
-        )));
+        )?));
     }
     if envelope.error.is_some() {
         return Err(invalid_request("Success response must not contain error.").into());
@@ -319,7 +322,13 @@ pub fn decode_response_for_operation_with_limit(
     decode_success_payload(operation, result).map_err(ResponseDecodeError::from)
 }
 
-fn decode_success_payload(
+/// Rebuild the application error carried by an error response.
+pub(crate) fn broker_error(code: &str, message: String) -> Result<BrokerError, ProtocolCodecError> {
+    ensure_error_message_bound(&message)?;
+    Ok(BrokerError::new(parse_error_code(code)?, message))
+}
+
+pub(crate) fn decode_success_payload(
     operation: Operation,
     value: Value,
 ) -> Result<SuccessPayload, ProtocolCodecError> {
@@ -338,12 +347,7 @@ fn decode_success_payload(
 }
 
 fn decode_health_result(value: Value) -> Result<SuccessPayload, ProtocolCodecError> {
-    require_object_keys(
-        &value,
-        &["protocol_version", "revision", "term"],
-        "health result",
-    )?;
-    let wire: HealthResultWire = decode_payload(value)?;
+    let wire: HealthResultWire = decode_result(value, "health result")?;
     if wire.protocol_version != PROTOCOL_VERSION {
         return Err(invalid_request(
             "Health protocol_version does not match protocol-v1.",
@@ -351,62 +355,38 @@ fn decode_health_result(value: Value) -> Result<SuccessPayload, ProtocolCodecErr
     }
     Ok(SuccessPayload::Health {
         protocol_version: wire.protocol_version,
-        term: term(wire.term, "term")?,
+        term: field("term", Term::new(wire.term))?,
         revision: Revision::new(wire.revision),
     })
 }
 
 fn decode_namespace_result(value: Value) -> Result<SuccessPayload, ProtocolCodecError> {
-    require_object_keys(
-        &value,
-        &["namespace_id", "namespace_revision", "revision", "term"],
-        "namespace result",
-    )?;
-    let wire: NamespaceResultWire = decode_payload(value)?;
+    let wire: NamespaceResultWire = decode_result(value, "namespace result")?;
     Ok(SuccessPayload::Namespace {
-        term: term(wire.term, "term")?,
+        term: field("term", Term::new(wire.term))?,
         revision: Revision::new(wire.revision),
-        namespace_id: NamespaceId::new(wire.namespace_id)
-            .map_err(|error| invalid_field("namespace_id", &error))?,
+        namespace_id: field("namespace_id", NamespaceId::new(wire.namespace_id))?,
         namespace_revision: positive_revision(wire.namespace_revision, "namespace_revision")?,
     })
 }
 
 fn decode_task_published_result(value: Value) -> Result<SuccessPayload, ProtocolCodecError> {
-    require_object_keys(
-        &value,
-        &["revision", "status", "task_id", "task_revision", "term"],
-        "task publish result",
-    )?;
-    let wire: TaskPublishedResultWire = decode_payload(value)?;
+    let wire: TaskStatusResultWire = decode_result(value, "task publish result")?;
     Ok(SuccessPayload::TaskPublished {
-        term: term(wire.term, "term")?,
+        term: field("term", Term::new(wire.term))?,
         revision: Revision::new(wire.revision),
-        task_id: TaskId::new(wire.task_id).map_err(|error| invalid_field("task_id", &error))?,
+        task_id: field("task_id", TaskId::new(wire.task_id))?,
         task_revision: positive_revision(wire.task_revision, "task_revision")?,
         status: task_status(&wire.status)?,
     })
 }
 
 fn decode_consumer_group_result(value: Value) -> Result<SuccessPayload, ProtocolCodecError> {
-    require_object_keys(
-        &value,
-        &[
-            "generation",
-            "group_id",
-            "group_revision",
-            "member_count",
-            "revision",
-            "term",
-        ],
-        "Consumer Group result",
-    )?;
-    let wire: ConsumerGroupResultWire = decode_payload(value)?;
+    let wire: ConsumerGroupResultWire = decode_result(value, "Consumer Group result")?;
     Ok(SuccessPayload::ConsumerGroup {
-        term: term(wire.term, "term")?,
+        term: field("term", Term::new(wire.term))?,
         revision: Revision::new(wire.revision),
-        group_id: ConsumerGroupId::new(wire.group_id)
-            .map_err(|error| invalid_field("group_id", &error))?,
+        group_id: field("group_id", ConsumerGroupId::new(wire.group_id))?,
         generation: Generation::new(wire.generation),
         group_revision: positive_revision(wire.group_revision, "group_revision")?,
         member_count: wire.member_count,
@@ -414,68 +394,24 @@ fn decode_consumer_group_result(value: Value) -> Result<SuccessPayload, Protocol
 }
 
 fn decode_heartbeat_result(value: Value) -> Result<SuccessPayload, ProtocolCodecError> {
-    require_object_keys(
-        &value,
-        &[
-            "generation",
-            "group_id",
-            "member_id",
-            "member_revision",
-            "revision",
-            "term",
-        ],
-        "heartbeat result",
-    )?;
-    let wire: HeartbeatResultWire = decode_payload(value)?;
+    let wire: HeartbeatResultWire = decode_result(value, "heartbeat result")?;
     Ok(SuccessPayload::Heartbeat {
-        term: term(wire.term, "term")?,
+        term: field("term", Term::new(wire.term))?,
         revision: Revision::new(wire.revision),
-        group_id: ConsumerGroupId::new(wire.group_id)
-            .map_err(|error| invalid_field("group_id", &error))?,
-        member_id: ConsumerId::new(wire.member_id)
-            .map_err(|error| invalid_field("member_id", &error))?,
+        group_id: field("group_id", ConsumerGroupId::new(wire.group_id))?,
+        member_id: field("member_id", ConsumerId::new(wire.member_id))?,
         generation: Generation::new(wire.generation),
         member_revision: positive_revision(wire.member_revision, "member_revision")?,
     })
 }
 
 fn decode_task_claim_result(value: Value) -> Result<SuccessPayload, ProtocolCodecError> {
-    require_object_keys(
-        &value,
-        &[
-            "generation",
-            "lease_epoch",
-            "lease_expires_at_ms",
-            "lease_id",
-            "objective",
-            "revision",
-            "task_id",
-            "task_revision",
-            "term",
-        ],
-        "task claim result",
-    )?;
-    let wire: TaskClaimResultWire = decode_payload(value)?;
-    let task_id = wire
-        .task_id
-        .map(TaskId::new)
-        .transpose()
-        .map_err(|error| invalid_field("task_id", &error))?;
-    let objective = wire
-        .objective
-        .map(TaskObjective::new)
-        .transpose()
-        .map_err(|error| invalid_field("objective", &error))?;
-    let lease_id = wire
-        .lease_id
-        .map(LeaseId::new)
-        .transpose()
-        .map_err(|error| invalid_field("lease_id", &error))?;
+    let wire: TaskClaimResultWire = decode_result(value, "task claim result")?;
     let claimed = match (
-        task_id,
-        objective,
+        wire.task_id,
+        wire.objective,
         wire.task_revision,
-        lease_id,
+        wire.lease_id,
         wire.lease_epoch,
         wire.lease_expires_at_ms,
     ) {
@@ -488,10 +424,10 @@ fn decode_task_claim_result(value: Value) -> Result<SuccessPayload, ProtocolCode
             Some(lease_epoch),
             Some(lease_expires_at_ms),
         ) => Some(ClaimedTaskLease {
-            task_id,
-            objective,
+            task_id: field("task_id", TaskId::new(task_id))?,
+            objective: field("objective", TaskObjective::new(objective))?,
             task_revision: Revision::new(task_revision),
-            lease_id,
+            lease_id: field("lease_id", LeaseId::new(lease_id))?,
             lease_epoch: LeaseEpoch::new(lease_epoch),
             lease_expires_at_ms: TimestampMs::new(lease_expires_at_ms),
         }),
@@ -502,7 +438,7 @@ fn decode_task_claim_result(value: Value) -> Result<SuccessPayload, ProtocolCode
         }
     };
     Ok(SuccessPayload::TaskClaimed {
-        term: term(wire.term, "term")?,
+        term: field("term", Term::new(wire.term))?,
         revision: Revision::new(wire.revision),
         claimed,
         generation: Generation::new(wire.generation),
@@ -510,27 +446,13 @@ fn decode_task_claim_result(value: Value) -> Result<SuccessPayload, ProtocolCode
 }
 
 fn decode_task_lease_renewed_result(value: Value) -> Result<SuccessPayload, ProtocolCodecError> {
-    require_object_keys(
-        &value,
-        &[
-            "generation",
-            "lease_epoch",
-            "lease_expires_at_ms",
-            "lease_id",
-            "revision",
-            "task_id",
-            "task_revision",
-            "term",
-        ],
-        "task renew result",
-    )?;
-    let wire: TaskLeaseRenewedResultWire = decode_payload(value)?;
+    let wire: TaskLeaseRenewedResultWire = decode_result(value, "task renew result")?;
     Ok(SuccessPayload::TaskLeaseRenewed {
-        term: term(wire.term, "term")?,
+        term: field("term", Term::new(wire.term))?,
         revision: Revision::new(wire.revision),
-        task_id: TaskId::new(wire.task_id).map_err(|error| invalid_field("task_id", &error))?,
+        task_id: field("task_id", TaskId::new(wire.task_id))?,
         task_revision: positive_revision(wire.task_revision, "task_revision")?,
-        lease_id: LeaseId::new(wire.lease_id).map_err(|error| invalid_field("lease_id", &error))?,
+        lease_id: field("lease_id", LeaseId::new(wire.lease_id))?,
         lease_epoch: LeaseEpoch::new(wire.lease_epoch),
         lease_expires_at_ms: TimestampMs::new(wire.lease_expires_at_ms),
         generation: Generation::new(wire.generation),
@@ -538,39 +460,23 @@ fn decode_task_lease_renewed_result(value: Value) -> Result<SuccessPayload, Prot
 }
 
 fn decode_task_completed_result(value: Value) -> Result<SuccessPayload, ProtocolCodecError> {
-    require_object_keys(
-        &value,
-        &["revision", "status", "task_id", "task_revision", "term"],
-        "task complete result",
-    )?;
-    let wire: TaskCompletedResultWire = decode_payload(value)?;
+    let wire: TaskStatusResultWire = decode_result(value, "task complete result")?;
     Ok(SuccessPayload::TaskCompleted {
-        term: term(wire.term, "term")?,
+        term: field("term", Term::new(wire.term))?,
         revision: Revision::new(wire.revision),
-        task_id: TaskId::new(wire.task_id).map_err(|error| invalid_field("task_id", &error))?,
+        task_id: field("task_id", TaskId::new(wire.task_id))?,
         task_revision: positive_revision(wire.task_revision, "task_revision")?,
         status: task_status(&wire.status)?,
     })
 }
 
-fn require_object_keys(
-    value: &Value,
-    expected: &[&str],
-    label: &str,
-) -> Result<(), ProtocolCodecError> {
-    let Value::Object(object) = value else {
+/// Decode a result object. Serde alone would also accept a positional JSON array.
+fn decode_result<T: DeserializeOwned>(value: Value, label: &str) -> Result<T, ProtocolCodecError> {
+    if !value.is_object() {
         return Err(invalid_request(format!("{label} must be a JSON object.")));
-    };
-    if object.len() != expected.len() || expected.iter().any(|key| !object.contains_key(*key)) {
-        return Err(invalid_request(format!(
-            "{label} fields do not match the protocol-v1 schema."
-        )));
     }
-    Ok(())
-}
-
-fn term(value: u64, field: &str) -> Result<Term, ProtocolCodecError> {
-    Term::new(value).map_err(|error| invalid_field(field, &error))
+    serde_json::from_value(value)
+        .map_err(|error| invalid_request(format!("{label} does not match schema: {error}")))
 }
 
 fn positive_revision(value: u64, field: &str) -> Result<Revision, ProtocolCodecError> {
@@ -613,159 +519,126 @@ fn decode_operation(
 ) -> Result<BrokerRequest, ProtocolCodecError> {
     match operation {
         Operation::Health => {
-            let _: EmptyPayload = decode_payload(payload)?;
+            let EmptyPayload {} = decode_payload(payload)?;
             Ok(BrokerRequest::Health(HealthRequest { request_id }))
         }
         Operation::EnsureNamespace => {
-            let payload: NamespacePayload = decode_payload(payload)?;
+            let wire: NamespacePayload = decode_payload(payload)?;
             Ok(BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
                 request_id,
-                namespace_id: NamespaceId::new(payload.namespace_id)
-                    .map_err(|error| invalid_field("namespace_id", &error))?,
+                namespace_id: field("namespace_id", NamespaceId::new(wire.namespace_id))?,
             }))
         }
         Operation::PublishTask => {
-            let payload: PublishTaskPayload = decode_payload(payload)?;
+            let wire: PublishTaskPayload = decode_payload(payload)?;
             Ok(BrokerRequest::PublishTask(PublishTaskRequest {
                 request_id,
-                namespace_id: NamespaceId::new(payload.namespace_id)
-                    .map_err(|error| invalid_field("namespace_id", &error))?,
-                task_id: TaskId::new(payload.task_id)
-                    .map_err(|error| invalid_field("task_id", &error))?,
-                objective: TaskObjective::new(payload.objective)
-                    .map_err(|error| invalid_field("objective", &error))?,
+                namespace_id: field("namespace_id", NamespaceId::new(wire.namespace_id))?,
+                task_id: field("task_id", TaskId::new(wire.task_id))?,
+                objective: field("objective", TaskObjective::new(wire.objective))?,
             }))
         }
-        Operation::EnsureConsumerGroup
-        | Operation::JoinConsumerGroup
-        | Operation::Heartbeat
-        | Operation::LeaveConsumerGroup => decode_group_operation(operation, request_id, payload),
-        Operation::ClaimTask | Operation::RenewTaskLease | Operation::CompleteTask => {
-            decode_lease_operation(operation, request_id, payload)
-        }
-    }
-}
-
-fn decode_group_operation(
-    operation: Operation,
-    request_id: RequestId,
-    payload: Value,
-) -> Result<BrokerRequest, ProtocolCodecError> {
-    match operation {
         Operation::EnsureConsumerGroup => {
-            let payload: EnsureGroupPayload = decode_payload(payload)?;
+            let wire: EnsureGroupPayload = decode_payload(payload)?;
             Ok(BrokerRequest::EnsureConsumerGroup(
                 EnsureConsumerGroupRequest {
                     request_id,
-                    namespace_id: NamespaceId::new(payload.namespace_id)
-                        .map_err(|error| invalid_field("namespace_id", &error))?,
-                    group_id: ConsumerGroupId::new(payload.group_id)
-                        .map_err(|error| invalid_field("group_id", &error))?,
+                    namespace_id: field("namespace_id", NamespaceId::new(wire.namespace_id))?,
+                    group_id: field("group_id", ConsumerGroupId::new(wire.group_id))?,
                 },
             ))
         }
         Operation::JoinConsumerGroup => {
-            let payload: JoinGroupPayload = decode_payload(payload)?;
+            let wire: JoinGroupPayload = decode_payload(payload)?;
             Ok(BrokerRequest::JoinConsumerGroup(JoinConsumerGroupRequest {
                 request_id,
-                group_id: ConsumerGroupId::new(payload.group_id)
-                    .map_err(|error| invalid_field("group_id", &error))?,
-                member_id: ConsumerId::new(payload.member_id)
-                    .map_err(|error| invalid_field("member_id", &error))?,
-                capabilities: DeclaredCapabilities::new(payload.capabilities)
-                    .map_err(|error| invalid_field("capabilities", &error))?,
+                group_id: field("group_id", ConsumerGroupId::new(wire.group_id))?,
+                member_id: field("member_id", ConsumerId::new(wire.member_id))?,
+                capabilities: field("capabilities", DeclaredCapabilities::new(wire.capabilities))?,
             }))
         }
         Operation::Heartbeat => {
-            let payload: MembershipPayload = decode_payload(payload)?;
+            let wire: MembershipPayload = decode_payload(payload)?;
             Ok(BrokerRequest::Heartbeat(HeartbeatRequest {
                 request_id,
-                group_id: ConsumerGroupId::new(payload.group_id)
-                    .map_err(|error| invalid_field("group_id", &error))?,
-                member_id: ConsumerId::new(payload.member_id)
-                    .map_err(|error| invalid_field("member_id", &error))?,
-                expected_generation: Generation::new(payload.expected_generation),
+                group_id: field("group_id", ConsumerGroupId::new(wire.group_id))?,
+                member_id: field("member_id", ConsumerId::new(wire.member_id))?,
+                expected_generation: Generation::new(wire.expected_generation),
             }))
         }
         Operation::LeaveConsumerGroup => {
-            let payload: MembershipPayload = decode_payload(payload)?;
+            let wire: MembershipPayload = decode_payload(payload)?;
             Ok(BrokerRequest::LeaveConsumerGroup(
                 LeaveConsumerGroupRequest {
                     request_id,
-                    group_id: ConsumerGroupId::new(payload.group_id)
-                        .map_err(|error| invalid_field("group_id", &error))?,
-                    member_id: ConsumerId::new(payload.member_id)
-                        .map_err(|error| invalid_field("member_id", &error))?,
-                    expected_generation: Generation::new(payload.expected_generation),
+                    group_id: field("group_id", ConsumerGroupId::new(wire.group_id))?,
+                    member_id: field("member_id", ConsumerId::new(wire.member_id))?,
+                    expected_generation: Generation::new(wire.expected_generation),
                 },
             ))
         }
-        _ => Err(invalid_request("unexpected non-group operation")),
+        Operation::ClaimTask => decode_claim(request_id, payload),
+        Operation::RenewTaskLease => decode_renew(request_id, payload),
+        Operation::CompleteTask => decode_complete(request_id, payload),
     }
 }
 
-fn decode_lease_operation(
-    operation: Operation,
+fn decode_claim(
     request_id: RequestId,
     payload: Value,
 ) -> Result<BrokerRequest, ProtocolCodecError> {
-    match operation {
-        Operation::ClaimTask => {
-            let payload: ClaimTaskPayload = decode_payload(payload)?;
-            Ok(BrokerRequest::ClaimTask(ClaimTaskRequest {
-                request_id,
-                group_id: ConsumerGroupId::new(payload.group_id)
-                    .map_err(|error| invalid_field("group_id", &error))?,
-                member_id: ConsumerId::new(payload.member_id)
-                    .map_err(|error| invalid_field("member_id", &error))?,
-                expected_term: term(payload.expected_term, "expected_term")?,
-                expected_generation: Generation::new(payload.expected_generation),
-                lease_id: LeaseId::new(payload.lease_id)
-                    .map_err(|error| invalid_field("lease_id", &error))?,
-                lease_duration: LeaseDurationMs::new(payload.lease_duration_ms)
-                    .map_err(|error| invalid_field("lease_duration_ms", &error))?,
-            }))
-        }
-        Operation::RenewTaskLease => {
-            let payload: RenewTaskPayload = decode_payload(payload)?;
-            Ok(BrokerRequest::RenewTaskLease(RenewTaskLeaseRequest {
-                request_id,
-                task_id: TaskId::new(payload.task_id)
-                    .map_err(|error| invalid_field("task_id", &error))?,
-                group_id: ConsumerGroupId::new(payload.group_id)
-                    .map_err(|error| invalid_field("group_id", &error))?,
-                member_id: ConsumerId::new(payload.member_id)
-                    .map_err(|error| invalid_field("member_id", &error))?,
-                expected_term: term(payload.expected_term, "expected_term")?,
-                expected_generation: Generation::new(payload.expected_generation),
-                expected_lease_epoch: LeaseEpoch::new(payload.expected_lease_epoch),
-                lease_id: LeaseId::new(payload.lease_id)
-                    .map_err(|error| invalid_field("lease_id", &error))?,
-                lease_duration: LeaseDurationMs::new(payload.lease_duration_ms)
-                    .map_err(|error| invalid_field("lease_duration_ms", &error))?,
-            }))
-        }
-        Operation::CompleteTask => {
-            let payload: CompleteTaskPayload = decode_payload(payload)?;
-            Ok(BrokerRequest::CompleteTask(CompleteTaskRequest {
-                request_id,
-                task_id: TaskId::new(payload.task_id)
-                    .map_err(|error| invalid_field("task_id", &error))?,
-                group_id: ConsumerGroupId::new(payload.group_id)
-                    .map_err(|error| invalid_field("group_id", &error))?,
-                member_id: ConsumerId::new(payload.member_id)
-                    .map_err(|error| invalid_field("member_id", &error))?,
-                expected_term: term(payload.expected_term, "expected_term")?,
-                expected_generation: Generation::new(payload.expected_generation),
-                expected_lease_epoch: LeaseEpoch::new(payload.expected_lease_epoch),
-                lease_id: LeaseId::new(payload.lease_id)
-                    .map_err(|error| invalid_field("lease_id", &error))?,
-                result: TaskResult::new(payload.result)
-                    .map_err(|error| invalid_field("result", &error))?,
-            }))
-        }
-        _ => Err(invalid_request("unexpected non-lease operation")),
-    }
+    let wire: ClaimTaskPayload = decode_payload(payload)?;
+    Ok(BrokerRequest::ClaimTask(ClaimTaskRequest {
+        request_id,
+        group_id: field("group_id", ConsumerGroupId::new(wire.group_id))?,
+        member_id: field("member_id", ConsumerId::new(wire.member_id))?,
+        expected_term: field("expected_term", Term::new(wire.expected_term))?,
+        expected_generation: Generation::new(wire.expected_generation),
+        lease_id: field("lease_id", LeaseId::new(wire.lease_id))?,
+        lease_duration: field(
+            "lease_duration_ms",
+            LeaseDurationMs::new(wire.lease_duration_ms),
+        )?,
+    }))
+}
+
+fn decode_renew(
+    request_id: RequestId,
+    payload: Value,
+) -> Result<BrokerRequest, ProtocolCodecError> {
+    let wire: RenewTaskPayload = decode_payload(payload)?;
+    Ok(BrokerRequest::RenewTaskLease(RenewTaskLeaseRequest {
+        request_id,
+        task_id: field("task_id", TaskId::new(wire.task_id))?,
+        group_id: field("group_id", ConsumerGroupId::new(wire.group_id))?,
+        member_id: field("member_id", ConsumerId::new(wire.member_id))?,
+        expected_term: field("expected_term", Term::new(wire.expected_term))?,
+        expected_generation: Generation::new(wire.expected_generation),
+        expected_lease_epoch: LeaseEpoch::new(wire.expected_lease_epoch),
+        lease_id: field("lease_id", LeaseId::new(wire.lease_id))?,
+        lease_duration: field(
+            "lease_duration_ms",
+            LeaseDurationMs::new(wire.lease_duration_ms),
+        )?,
+    }))
+}
+
+fn decode_complete(
+    request_id: RequestId,
+    payload: Value,
+) -> Result<BrokerRequest, ProtocolCodecError> {
+    let wire: CompleteTaskPayload = decode_payload(payload)?;
+    Ok(BrokerRequest::CompleteTask(CompleteTaskRequest {
+        request_id,
+        task_id: field("task_id", TaskId::new(wire.task_id))?,
+        group_id: field("group_id", ConsumerGroupId::new(wire.group_id))?,
+        member_id: field("member_id", ConsumerId::new(wire.member_id))?,
+        expected_term: field("expected_term", Term::new(wire.expected_term))?,
+        expected_generation: Generation::new(wire.expected_generation),
+        expected_lease_epoch: LeaseEpoch::new(wire.expected_lease_epoch),
+        lease_id: field("lease_id", LeaseId::new(wire.lease_id))?,
+        result: field("result", TaskResult::new(wire.result))?,
+    }))
 }
 
 fn decode_payload<T: DeserializeOwned>(payload: Value) -> Result<T, ProtocolCodecError> {

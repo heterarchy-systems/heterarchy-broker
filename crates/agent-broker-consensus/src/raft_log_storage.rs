@@ -9,7 +9,7 @@ use openraft::{
     Vote,
 };
 
-use crate::raft_persistence::RedbRaftPersistence;
+use crate::raft_persistence::{RedbRaftPersistence, run_blocking};
 use crate::raft_type_config::{AgentBrokerRaftNodeId, AgentBrokerRaftTypeConfig};
 
 const VOTE_KEY: &str = "vote_v1";
@@ -40,7 +40,7 @@ impl AgentBrokerRaftLogStorage {
         T: serde::de::DeserializeOwned + Send + 'static,
     {
         let persistence = self.persistence.clone();
-        let bytes = spawn_blocking_io(move || persistence.read_meta(key))
+        let bytes = run_blocking(move || persistence.read_meta(key))
             .await
             .map_err(read_storage_error)?;
         let decoded = bytes
@@ -61,7 +61,7 @@ impl AgentBrokerRaftLogStorage {
     {
         let encoded = serde_json::to_vec(value).map_err(write_storage_error)?;
         let persistence = self.persistence.clone();
-        spawn_blocking_io(move || persistence.write_meta(key, &encoded))
+        run_blocking(move || persistence.write_meta(&[(key, &encoded)]))
             .await
             .map_err(write_storage_error)
     }
@@ -79,7 +79,7 @@ impl RaftLogReader<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
             return Ok(Vec::new());
         };
         let persistence = self.persistence.clone();
-        let encoded_entries = spawn_blocking_io(move || persistence.read_log_range(start, end))
+        let encoded_entries = run_blocking(move || persistence.read_log_range(start, end))
             .await
             .map_err(|error| StorageIOError::read_logs(&error))?;
 
@@ -100,7 +100,7 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         let last_purged: Option<LogId<AgentBrokerRaftNodeId>> =
             self.read_meta(LAST_PURGED_KEY).await?;
         let persistence = self.persistence.clone();
-        let last_present = spawn_blocking_io(move || persistence.read_last_log())
+        let last_present = run_blocking(move || persistence.read_last_log())
             .await
             .map_err(|error| StorageIOError::read_logs(&error))?;
         let last_present = last_present
@@ -129,7 +129,7 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         let encoded =
             serde_json::to_vec(vote).map_err(|error| StorageIOError::write_vote(&error))?;
         let persistence = self.persistence.clone();
-        spawn_blocking_io(move || persistence.write_meta(VOTE_KEY, &encoded))
+        run_blocking(move || persistence.write_meta(&[(VOTE_KEY, &encoded)]))
             .await
             .map_err(|error| StorageIOError::write_vote(&error).into())
     }
@@ -138,7 +138,7 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         &mut self,
     ) -> Result<Option<Vote<AgentBrokerRaftNodeId>>, StorageError<AgentBrokerRaftNodeId>> {
         let persistence = self.persistence.clone();
-        let encoded = spawn_blocking_io(move || persistence.read_meta(VOTE_KEY))
+        let encoded = run_blocking(move || persistence.read_meta(VOTE_KEY))
             .await
             .map_err(|error| StorageIOError::read_vote(&error))?;
         let decoded = encoded
@@ -171,8 +171,7 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         I::IntoIter: OptionalSend,
     {
         let _write_guard = self.write_serial.lock().await;
-        let entries = entries.into_iter().collect::<Vec<_>>();
-        let mut encoded = Vec::with_capacity(entries.len());
+        let mut encoded = Vec::new();
         for entry in entries {
             let log_id = *entry.get_log_id();
             let payload = match serde_json::to_vec(&entry) {
@@ -194,7 +193,7 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         }
 
         let persistence = self.persistence.clone();
-        match spawn_blocking_io(move || persistence.append_log_batch(&encoded)).await {
+        match run_blocking(move || persistence.append_log_batch(&encoded)).await {
             Ok(()) => {
                 callback.log_io_completed(Ok(()));
                 Ok(())
@@ -213,7 +212,7 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
     ) -> Result<(), StorageError<AgentBrokerRaftNodeId>> {
         let _write_guard = self.write_serial.lock().await;
         let persistence = self.persistence.clone();
-        spawn_blocking_io(move || persistence.truncate_from(log_id.index))
+        run_blocking(move || persistence.truncate_from(log_id.index))
             .await
             .map_err(|error| StorageIOError::write_logs(&error).into())
     }
@@ -225,22 +224,12 @@ impl RaftLogStorage<AgentBrokerRaftTypeConfig> for AgentBrokerRaftLogStorage {
         let _write_guard = self.write_serial.lock().await;
         let encoded = serde_json::to_vec(&log_id).map_err(write_storage_error)?;
         let persistence = self.persistence.clone();
-        spawn_blocking_io(move || {
+        run_blocking(move || {
             persistence.purge_through_and_write_meta(log_id.index, LAST_PURGED_KEY, &encoded)
         })
         .await
         .map_err(|error| StorageIOError::write_logs(&error).into())
     }
-}
-
-async fn spawn_blocking_io<T, F>(operation: F) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-{
-    tokio::task::spawn_blocking(operation)
-        .await
-        .map_err(io::Error::other)?
 }
 
 fn normalize_range<RB>(range: &RB) -> io::Result<Option<(u64, Option<u64>)>>

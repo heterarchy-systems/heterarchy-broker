@@ -32,24 +32,16 @@ pub struct ClusterRaftProgress {
     pub learners: BTreeSet<AgentBrokerRaftNodeId>,
 }
 
-/// Fail-closed consensus readiness classification for one cluster member.
+/// Status discriminant of a [`ClusterRaftReadiness`] observation.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ClusterRaftReadinessStatus {
-    /// The local node is current leader and `OpenRaft` confirmed current-term quorum authority.
     Ready,
-    /// The local node observes another node as leader.
     Follower,
-    /// The local node does not currently observe a leader.
     NoLeader,
-    /// The local node still appeared to be leader locally, but quorum confirmation failed.
     QuorumUnavailable,
-    /// The local consensus adapter entered its fail-stop state.
     ConsensusFailStopped,
-    /// The consensus controller is no longer reachable.
     ConsensusUnavailable,
-    /// The bounded consensus control queue could not accept an observation request.
     ObservationSaturated,
-    /// The bounded readiness deadline elapsed before a definitive observation completed.
     ProbeTimedOut,
 }
 
@@ -71,9 +63,6 @@ impl ClusterRaftReadinessStatus {
 }
 
 /// Bounded read-only consensus readiness observation.
-///
-/// States that carry authoritative progress always require it at the type level, making illegal
-/// combinations such as `Ready` without progress unrepresentable.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum ClusterRaftReadiness {
     /// The local node is current leader and `OpenRaft` confirmed current-term quorum authority.

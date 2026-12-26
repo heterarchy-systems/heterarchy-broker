@@ -78,6 +78,18 @@ fn replicated_claim_rejects_partial_optional_payload() {
     assert!(serde_json::from_value::<ReplicatedBrokerResponseV1>(malformed).is_err());
 }
 
+#[test]
+fn replicated_claim_keeps_its_flat_nullable_json_shape() -> Result<(), Box<dyn std::error::Error>> {
+    for frozen in [
+        r#"{"status":"success","payload":{"result_type":"task_claim","metadata":{"term":1,"revision":7},"task_id":"task-1","objective":"work","task_revision":7,"lease_id":"lease-1","lease_epoch":1,"lease_expires_at_ms":2000,"generation":1}}"#,
+        r#"{"status":"success","payload":{"result_type":"task_claim","metadata":{"term":1,"revision":7},"task_id":null,"objective":null,"task_revision":null,"lease_id":null,"lease_epoch":null,"lease_expires_at_ms":null,"generation":1}}"#,
+    ] {
+        let decoded: ReplicatedBrokerResponseV1 = serde_json::from_str(frozen)?;
+        assert_eq!(serde_json::to_string(&decoded)?, frozen);
+    }
+    Ok(())
+}
+
 fn sample_commands() -> Result<Vec<BrokerCommand>, Box<dyn std::error::Error>> {
     let namespace_id = NamespaceId::new("project-a")?;
     let task_id = TaskId::new("task-1")?;

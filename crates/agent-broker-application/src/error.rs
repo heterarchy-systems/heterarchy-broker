@@ -140,9 +140,7 @@ fn state_machine_error_code(error: &StateMachineError) -> BrokerErrorCode {
         StateMachineError::ConsumerGroupTransition(error) => consumer_group_error_code(error),
         StateMachineError::TaskTransition(error) => task_transition_error_code(error),
         StateMachineError::AuthorityFence(error) => authority_fence_error_code(error),
-        StateMachineError::TaskCountUnderflow(_) | StateMachineError::FencingValue(_) => {
-            BrokerErrorCode::InternalError
-        }
+        StateMachineError::FencingValue(_) => BrokerErrorCode::InternalError,
     }
 }
 

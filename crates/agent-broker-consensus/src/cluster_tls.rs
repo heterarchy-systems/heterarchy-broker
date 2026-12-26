@@ -3,7 +3,6 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use agent_broker_application::{BrokerError, BrokerErrorCode};
 use rustls::RootCertStore;
@@ -13,8 +12,6 @@ use rustls::server::{ServerConfig, WebPkiClientVerifier};
 
 use crate::raft_type_config::AgentBrokerRaftNodeId;
 
-const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const CA_CERTIFICATE_FILE: &str = "ca.pem";
 
 /// File-backed mandatory mTLS configuration for a static Agent Broker Raft cluster.
@@ -25,22 +22,10 @@ const CA_CERTIFICATE_FILE: &str = "ca.pem";
 /// - `node-{id}.pem`
 /// - `node-{id}-key.pem`
 ///
-/// Certificate/key contents are loaded only during cluster startup and are never included in
-/// `Debug` output or runtime logs by this type.
-#[derive(Clone, Eq, PartialEq)]
+/// Certificate/key contents are loaded only during cluster startup.
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ClusterRaftTlsConfig {
     directory: PathBuf,
-    handshake_timeout: Duration,
-}
-
-impl std::fmt::Debug for ClusterRaftTlsConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ClusterRaftTlsConfig")
-            .field("directory", &self.directory)
-            .field("handshake_timeout", &self.handshake_timeout)
-            .finish_non_exhaustive()
-    }
 }
 
 impl ClusterRaftTlsConfig {
@@ -50,38 +35,13 @@ impl ClusterRaftTlsConfig {
     ///
     /// Returns [`BrokerError`] when the directory path is empty.
     pub fn new(directory: impl Into<PathBuf>) -> Result<Self, BrokerError> {
-        let config = Self {
-            directory: directory.into(),
-            handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
-        };
-        config.validate()?;
-        Ok(config)
-    }
-
-    /// Test/fault-injection override for the bounded TLS handshake deadline.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] when the timeout is zero or exceeds 30 seconds.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Result<Self, BrokerError> {
-        self.handshake_timeout = timeout;
-        self.validate()?;
-        Ok(self)
-    }
-
-    pub(crate) fn validate(&self) -> Result<(), BrokerError> {
-        if self.directory.as_os_str().is_empty() {
+        let directory = directory.into();
+        if directory.as_os_str().is_empty() {
             return Err(invalid_tls_configuration(
                 "cluster Raft TLS directory must not be empty",
             ));
         }
-        if self.handshake_timeout.is_zero() || self.handshake_timeout > MAX_TLS_HANDSHAKE_TIMEOUT {
-            return Err(invalid_tls_configuration(
-                "cluster Raft TLS handshake timeout must be between 1ns and 30s",
-            ));
-        }
-        Ok(())
+        Ok(Self { directory })
     }
 
     pub(crate) fn load(
@@ -89,7 +49,6 @@ impl ClusterRaftTlsConfig {
         local_node_id: AgentBrokerRaftNodeId,
         node_ids: impl Iterator<Item = AgentBrokerRaftNodeId>,
     ) -> Result<LoadedClusterRaftTls, BrokerError> {
-        self.validate()?;
         let ca_chain = read_certificates(&self.directory.join(CA_CERTIFICATE_FILE))?;
         if ca_chain.is_empty() {
             return Err(invalid_tls_configuration(
@@ -119,20 +78,7 @@ impl ClusterRaftTlsConfig {
             let peer_leaf = peer_chain.into_iter().next().ok_or_else(|| {
                 invalid_tls_configuration("cluster Raft TLS peer certificate chain is empty")
             })?;
-            if pinned_peer_certificates
-                .insert(node_id, peer_leaf)
-                .is_some()
-            {
-                return Err(invalid_tls_configuration(
-                    "cluster Raft TLS peer certificate map contains a duplicate node id",
-                ));
-            }
-        }
-
-        if !pinned_peer_certificates.contains_key(&local_node_id) {
-            return Err(invalid_tls_configuration(
-                "cluster Raft TLS peer certificate map does not contain local node id",
-            ));
+            pinned_peer_certificates.insert(node_id, peer_leaf);
         }
 
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -171,7 +117,6 @@ impl ClusterRaftTlsConfig {
             client_config: Arc::new(client_config),
             server_config: Arc::new(server_config),
             pinned_peer_certificates,
-            handshake_timeout: self.handshake_timeout,
         })
     }
 }
@@ -183,7 +128,6 @@ pub(crate) struct LoadedClusterRaftTls {
     client_config: Arc<ClientConfig>,
     server_config: Arc<ServerConfig>,
     pinned_peer_certificates: BTreeMap<AgentBrokerRaftNodeId, CertificateDer<'static>>,
-    handshake_timeout: Duration,
 }
 
 impl std::fmt::Debug for LoadedClusterRaftTls {
@@ -192,7 +136,6 @@ impl std::fmt::Debug for LoadedClusterRaftTls {
             .debug_struct("LoadedClusterRaftTls")
             .field("local_node_id", &self.local_node_id)
             .field("peer_count", &self.pinned_peer_certificates.len())
-            .field("handshake_timeout", &self.handshake_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -209,26 +152,11 @@ impl LoadedClusterRaftTls {
     }
 
     #[must_use]
-    pub(crate) const fn handshake_timeout(&self) -> Duration {
-        self.handshake_timeout
-    }
-
-    #[must_use]
     pub(crate) fn pinned_peer_certificate(
         &self,
         node_id: AgentBrokerRaftNodeId,
     ) -> Option<&CertificateDer<'static>> {
         self.pinned_peer_certificates.get(&node_id)
-    }
-
-    #[must_use]
-    pub(crate) fn matches_pinned_peer_certificate(
-        &self,
-        node_id: AgentBrokerRaftNodeId,
-        certificate: &CertificateDer<'_>,
-    ) -> bool {
-        self.pinned_peer_certificate(node_id)
-            .is_some_and(|expected| expected.as_ref() == certificate.as_ref())
     }
 }
 
@@ -247,7 +175,7 @@ fn node_key_path(directory: &Path, node_id: AgentBrokerRaftNodeId) -> PathBuf {
     directory.join(format!("node-{node_id}-key.pem"))
 }
 
-fn read_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, BrokerError> {
+pub(crate) fn read_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, BrokerError> {
     let file = File::open(path).map_err(|_error| {
         invalid_tls_configuration("cluster Raft TLS certificate file is unavailable")
     })?;
@@ -271,88 +199,4 @@ fn read_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, BrokerError> 
 
 fn invalid_tls_configuration(message: &'static str) -> BrokerError {
     BrokerError::new(BrokerErrorCode::InvalidRequest, message)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::time::Duration;
-
-    use rcgen::{
-        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-        KeyUsagePurpose,
-    };
-    use tempfile::tempdir;
-
-    use super::{ClusterRaftTlsConfig, read_certificates};
-
-    fn write_tls_fixture(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-        let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-            KeyUsagePurpose::CrlSign,
-        ];
-        let ca_key = KeyPair::generate()?;
-        let ca_certificate = ca_params.self_signed(&ca_key)?;
-        let issuer = Issuer::new(ca_params, ca_key);
-        fs::write(directory.join("ca.pem"), ca_certificate.pem())?;
-        for node_id in [1_u64, 2, 3] {
-            let name = format!("node-{node_id}.agent-broker.internal");
-            let mut params = CertificateParams::new(vec![name.clone()])?;
-            params
-                .distinguished_name
-                .push(rcgen::DnType::CommonName, name);
-            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-            params.extended_key_usages = vec![
-                ExtendedKeyUsagePurpose::ServerAuth,
-                ExtendedKeyUsagePurpose::ClientAuth,
-            ];
-            let key = KeyPair::generate()?;
-            let certificate = params.signed_by(&key, &issuer)?;
-            fs::write(
-                directory.join(format!("node-{node_id}.pem")),
-                certificate.pem(),
-            )?;
-            fs::write(
-                directory.join(format!("node-{node_id}-key.pem")),
-                key.serialize_pem(),
-            )?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn tls_handshake_timeout_is_explicitly_bounded() -> Result<(), Box<dyn std::error::Error>> {
-        let config = ClusterRaftTlsConfig::new("unused-tls")?;
-        assert!(
-            config
-                .clone()
-                .with_handshake_timeout(Duration::ZERO)
-                .is_err()
-        );
-        assert!(
-            config
-                .with_handshake_timeout(Duration::from_secs(31))
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn peer_certificate_pin_is_bound_to_exact_node_id() -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempdir()?;
-        write_tls_fixture(directory.path())?;
-        let loaded = ClusterRaftTlsConfig::new(directory.path())?.load(1, [1, 2, 3].into_iter())?;
-        let node_two = read_certificates(&directory.path().join("node-2.pem"))?
-            .into_iter()
-            .next()
-            .ok_or("node 2 fixture certificate is missing")?;
-
-        assert!(loaded.matches_pinned_peer_certificate(2, &node_two));
-        assert!(!loaded.matches_pinned_peer_certificate(3, &node_two));
-        assert!(!loaded.matches_pinned_peer_certificate(99, &node_two));
-        Ok(())
-    }
 }

@@ -53,24 +53,6 @@ impl Term {
     pub const fn get(self) -> u64 {
         self.0.get()
     }
-
-    /// Advance to the next term while preserving monotonicity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FencingValueError::Overflow`] if the term cannot advance.
-    pub fn next(self) -> Result<Self, FencingValueError> {
-        self.get()
-            .checked_add(1)
-            .ok_or(FencingValueError::Overflow { counter: "term" })
-            .and_then(Self::new)
-    }
-}
-
-impl Default for Term {
-    fn default() -> Self {
-        Self::INITIAL
-    }
 }
 
 macro_rules! define_counter {
@@ -155,11 +137,8 @@ mod tests {
     use super::{AuthorityRevision, Term};
 
     #[test]
-    fn term_and_authority_revision_are_one_based_and_monotonic() {
+    fn term_and_authority_revision_reject_zero() {
         assert!(Term::new(0).is_err());
         assert!(AuthorityRevision::new(0).is_err());
-        let term = Term::new(1);
-        assert_eq!(term.as_ref().map(|value| value.get()), Ok(1));
-        assert_eq!(term.and_then(Term::next).map(Term::get), Ok(2));
     }
 }

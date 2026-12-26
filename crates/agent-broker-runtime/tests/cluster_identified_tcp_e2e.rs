@@ -35,8 +35,8 @@ use agent_broker_protocol::{
     encode_identified_request, encode_owner_acquisition_request_with_limit,
 };
 use agent_broker_runtime::{
-    BrokerServerConfig, ClusterOperationsObserver, LeaderMaintenanceResult, OperationsServer,
-    OperationsServerConfig, RuntimeError, StandaloneMaintenancePolicy, StateOwnerHandle,
+    BrokerBindPolicy, BrokerServerConfig, MaintenanceOutcome, MaintenancePolicy,
+    OperationsObserver, OperationsServer, OperationsServerConfig, RuntimeError, StateOwnerHandle,
     TcpBrokerServer,
 };
 use serde_json::Value;
@@ -177,18 +177,18 @@ impl RunningTcpCluster {
             },
             state_owner.clone(),
         )?;
-        let server_observer = server.observer();
         let client_address = server.local_addr()?;
         let operations_server = OperationsServer::bind(
             OperationsServerConfig {
                 address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 ..OperationsServerConfig::default()
             },
-            ClusterOperationsObserver::new(
-                consensus_observer,
-                state_owner.clone(),
-                server_observer,
-            ),
+            OperationsObserver {
+                state_owner: state_owner.clone(),
+                broker_server: server.observer(),
+                consensus: Some(consensus_observer),
+            },
+            BrokerBindPolicy::LocalOnly,
         )?;
         let operations_address = operations_server.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -512,11 +512,11 @@ fn cluster_maintenance_is_leader_gated_and_commits_through_raft() -> Result<(), 
     )?;
     let before = client.health()?;
 
-    let policy = StandaloneMaintenancePolicy::new(24 * 60 * 60 * 1_000, 1, 100, 32, 1, 32, 1)?;
+    let policy = MaintenancePolicy::new(24 * 60 * 60 * 1_000, 1, 100, 32, 1, 32, 1)?;
     let result = cluster
         .state_owner
-        .run_leader_maintenance(policy, TimestampMs::new(u64::MAX - 1))?;
-    let LeaderMaintenanceResult::Applied(applied) = result else {
+        .run_maintenance(policy, TimestampMs::new(u64::MAX - 1))?;
+    let MaintenanceOutcome::Applied(applied) = result else {
         return Err("leader maintenance was unexpectedly skipped".into());
     };
     assert_eq!(applied.reaped_stale_members, 1);

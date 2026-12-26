@@ -1,3 +1,5 @@
+use std::fmt;
+
 use agent_broker_application::{
     CommandIdentity, CommandSequence, CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
@@ -5,17 +7,17 @@ use agent_broker_domain::{AuthorityFenceKey, AuthorityId, AuthorityOwnerId, Auth
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{
-    PROTOCOL_VERSION, ProtocolCodecError, RequestId, decode_request_with_limit,
-    encode_request_with_limit,
+use crate::wire_v1::{
+    decode_request_parts, encode_bounded, ensure_frame_limit, invalid_request, object,
+    request_payload,
 };
+use crate::{ProtocolCodecError, RequestId};
 
 use super::{
     ACQUIRE_COMMAND_SESSION_OWNER_OPERATION, AUTHORITY_RECORD_OPERATION,
     AUTHORITY_RELEASE_OPERATION, AuthorityRecordRequestV3, AuthorityReleaseRequestV3,
     BrokerRequestV3, OWNER_STATUS_OPERATION, OwnerAcquisitionRequestV3,
-    OwnerIdentifiedBrokerRequestV3, OwnerStatusRequestV3, PROTOCOL_VERSION_V3, ensure_frame_limit,
-    invalid_request, object, serialize_bounded,
+    OwnerIdentifiedBrokerRequestV3, OwnerStatusRequestV3, PROTOCOL_VERSION_V3,
 };
 
 #[derive(Debug, Deserialize)]
@@ -71,13 +73,27 @@ pub fn decode_request_v3_with_limit(
         OWNER_STATUS_OPERATION => decode_owner_status(envelope),
         AUTHORITY_RECORD_OPERATION => decode_authority_record(envelope),
         AUTHORITY_RELEASE_OPERATION => decode_authority_release(envelope),
-        _ => decode_owner_mutation(envelope, max_frame_bytes),
+        _ => decode_owner_mutation(envelope),
     }
 }
 
-fn require_absent<T>(field: Option<&T>, message: &str) -> Result<(), ProtocolCodecError> {
-    if field.is_some() {
-        return Err(invalid_request(message));
+fn valid<T, E: fmt::Display>(value: Result<T, E>) -> Result<T, ProtocolCodecError> {
+    value.map_err(|error| invalid_request(error.to_string()))
+}
+
+fn required<T>(value: Option<T>, operation: &str, name: &str) -> Result<T, ProtocolCodecError> {
+    value.ok_or_else(|| invalid_request(format!("protocol-v3 {operation} requires {name}")))
+}
+
+fn require_absent<T>(
+    value: Option<&T>,
+    operation: &str,
+    name: &str,
+) -> Result<(), ProtocolCodecError> {
+    if value.is_some() {
+        return Err(invalid_request(format!(
+            "protocol-v3 {operation} must not contain {name}"
+        )));
     }
     Ok(())
 }
@@ -124,175 +140,122 @@ fn require_empty_payload(payload: &Value, operation: &str) -> Result<(), Protoco
 }
 
 fn decode_owner_status(envelope: RequestEnvelopeV3) -> Result<BrokerRequestV3, ProtocolCodecError> {
+    let operation = OWNER_STATUS_OPERATION;
     require_absent(
         envelope.expected_owner_epoch.as_ref(),
-        "protocol-v3 owner.status must not contain expected_owner_epoch",
+        operation,
+        "expected_owner_epoch",
     )?;
-    require_absent(
-        envelope.owner_epoch.as_ref(),
-        "protocol-v3 owner.status must not contain owner_epoch",
-    )?;
+    require_absent(envelope.owner_epoch.as_ref(), operation, "owner_epoch")?;
     require_absent(
         envelope.command_sequence.as_ref(),
-        "protocol-v3 owner.status must not contain command_sequence",
+        operation,
+        "command_sequence",
     )?;
-    require_no_authority_fields(&envelope, "owner.status")?;
-    require_empty_payload(&envelope.payload, "owner.status")?;
-    let request_id =
-        RequestId::new(envelope.request_id).map_err(|error| invalid_request(error.to_string()))?;
-    let session_id =
-        CommandSessionId::new(envelope.command_session_id.ok_or_else(|| {
-            invalid_request("protocol-v3 owner.status requires command_session_id")
-        })?)
-        .map_err(|error| invalid_request(error.to_string()))?;
-    let caller_instance_id = SessionOwnerInstanceId::new(envelope.owner_instance_id)
-        .map_err(|error| invalid_request(error.to_string()))?;
+    require_no_authority_fields(&envelope, operation)?;
+    require_empty_payload(&envelope.payload, operation)?;
+    let session_id = required(envelope.command_session_id, operation, "command_session_id")?;
     Ok(BrokerRequestV3::OwnerStatus(OwnerStatusRequestV3::new(
-        request_id,
-        session_id,
-        caller_instance_id,
+        valid(RequestId::new(envelope.request_id))?,
+        valid(CommandSessionId::new(session_id))?,
+        valid(SessionOwnerInstanceId::new(envelope.owner_instance_id))?,
     )))
 }
 
 fn decode_authority_record(
     envelope: RequestEnvelopeV3,
 ) -> Result<BrokerRequestV3, ProtocolCodecError> {
-    require_no_session_fields(&envelope, "authority.record")?;
+    let operation = AUTHORITY_RECORD_OPERATION;
+    require_no_session_fields(&envelope, operation)?;
     require_absent(
         envelope.expected_revision.as_ref(),
-        "protocol-v3 authority.record must not contain expected_revision",
+        operation,
+        "expected_revision",
     )?;
-    require_empty_payload(&envelope.payload, "authority.record")?;
-    let request_id =
-        RequestId::new(envelope.request_id).map_err(|error| invalid_request(error.to_string()))?;
-    let key = AuthorityFenceKey::new(
-        envelope
-            .key
-            .ok_or_else(|| invalid_request("protocol-v3 authority.record requires key"))?,
-    )
-    .map_err(|error| invalid_request(error.to_string()))?;
-    let revision = AuthorityRevision::new(
-        envelope
-            .revision
-            .ok_or_else(|| invalid_request("protocol-v3 authority.record requires revision"))?,
-    )
-    .map_err(|error| invalid_request(error.to_string()))?;
-    let authority_id =
-        AuthorityId::new(envelope.authority_id.ok_or_else(|| {
-            invalid_request("protocol-v3 authority.record requires authority_id")
-        })?)
-        .map_err(|error| invalid_request(error.to_string()))?;
-    let owner_instance_id = AuthorityOwnerId::new(envelope.owner_instance_id)
-        .map_err(|error| invalid_request(error.to_string()))?;
+    require_empty_payload(&envelope.payload, operation)?;
+    let key = required(envelope.key, operation, "key")?;
+    let revision = required(envelope.revision, operation, "revision")?;
+    let authority_id = required(envelope.authority_id, operation, "authority_id")?;
     Ok(BrokerRequestV3::AuthorityRecord(
-        AuthorityRecordRequestV3::new(request_id, key, revision, authority_id, owner_instance_id),
+        AuthorityRecordRequestV3::new(
+            valid(RequestId::new(envelope.request_id))?,
+            valid(AuthorityFenceKey::new(key))?,
+            valid(AuthorityRevision::new(revision))?,
+            valid(AuthorityId::new(authority_id))?,
+            valid(AuthorityOwnerId::new(envelope.owner_instance_id))?,
+        ),
     ))
 }
 
 fn decode_authority_release(
     envelope: RequestEnvelopeV3,
 ) -> Result<BrokerRequestV3, ProtocolCodecError> {
-    require_no_session_fields(&envelope, "authority.release")?;
-    require_absent(
-        envelope.revision.as_ref(),
-        "protocol-v3 authority.release must not contain revision",
-    )?;
-    require_absent(
-        envelope.authority_id.as_ref(),
-        "protocol-v3 authority.release must not contain authority_id",
-    )?;
-    require_empty_payload(&envelope.payload, "authority.release")?;
-    let request_id =
-        RequestId::new(envelope.request_id).map_err(|error| invalid_request(error.to_string()))?;
-    let key = AuthorityFenceKey::new(
-        envelope
-            .key
-            .ok_or_else(|| invalid_request("protocol-v3 authority.release requires key"))?,
-    )
-    .map_err(|error| invalid_request(error.to_string()))?;
-    let expected_revision =
-        AuthorityRevision::new(envelope.expected_revision.ok_or_else(|| {
-            invalid_request("protocol-v3 authority.release requires expected_revision")
-        })?)
-        .map_err(|error| invalid_request(error.to_string()))?;
-    let owner_instance_id = AuthorityOwnerId::new(envelope.owner_instance_id)
-        .map_err(|error| invalid_request(error.to_string()))?;
+    let operation = AUTHORITY_RELEASE_OPERATION;
+    require_no_session_fields(&envelope, operation)?;
+    require_absent(envelope.revision.as_ref(), operation, "revision")?;
+    require_absent(envelope.authority_id.as_ref(), operation, "authority_id")?;
+    require_empty_payload(&envelope.payload, operation)?;
+    let key = required(envelope.key, operation, "key")?;
+    let expected_revision = required(envelope.expected_revision, operation, "expected_revision")?;
     Ok(BrokerRequestV3::AuthorityRelease(
-        AuthorityReleaseRequestV3::new(request_id, key, expected_revision, owner_instance_id),
+        AuthorityReleaseRequestV3::new(
+            valid(RequestId::new(envelope.request_id))?,
+            valid(AuthorityFenceKey::new(key))?,
+            valid(AuthorityRevision::new(expected_revision))?,
+            valid(AuthorityOwnerId::new(envelope.owner_instance_id))?,
+        ),
     ))
 }
 
 fn decode_owner_acquisition(
     envelope: RequestEnvelopeV3,
 ) -> Result<BrokerRequestV3, ProtocolCodecError> {
-    require_absent(
-        envelope.owner_epoch.as_ref(),
-        "protocol-v3 owner acquisition must not contain owner_epoch or command_sequence",
-    )?;
+    let operation = "owner acquisition";
+    let mutation_fields = "owner_epoch or command_sequence";
+    require_absent(envelope.owner_epoch.as_ref(), operation, mutation_fields)?;
     require_absent(
         envelope.command_sequence.as_ref(),
-        "protocol-v3 owner acquisition must not contain owner_epoch or command_sequence",
+        operation,
+        mutation_fields,
     )?;
-    require_no_authority_fields(&envelope, "owner acquisition")?;
-    let expected_owner_epoch = envelope.expected_owner_epoch.ok_or_else(|| {
-        invalid_request("protocol-v3 owner acquisition requires expected_owner_epoch")
-    })?;
-    require_empty_payload(&envelope.payload, "owner acquisition")?;
-    let request_id =
-        RequestId::new(envelope.request_id).map_err(|error| invalid_request(error.to_string()))?;
-    let session_id = CommandSessionId::new(envelope.command_session_id.ok_or_else(|| {
-        invalid_request("protocol-v3 owner acquisition requires command_session_id")
-    })?)
-    .map_err(|error| invalid_request(error.to_string()))?;
-    let expected_owner_epoch = SessionOwnerEpoch::new(expected_owner_epoch)
-        .map_err(|error| invalid_request(error.to_string()))?;
-    let owner_instance_id = SessionOwnerInstanceId::new(envelope.owner_instance_id)
-        .map_err(|error| invalid_request(error.to_string()))?;
+    require_no_authority_fields(&envelope, operation)?;
+    let expected_owner_epoch = required(
+        envelope.expected_owner_epoch,
+        operation,
+        "expected_owner_epoch",
+    )?;
+    require_empty_payload(&envelope.payload, operation)?;
+    let session_id = required(envelope.command_session_id, operation, "command_session_id")?;
     Ok(BrokerRequestV3::AcquireOwner(
         OwnerAcquisitionRequestV3::new(
-            request_id,
-            session_id,
-            expected_owner_epoch,
-            owner_instance_id,
+            valid(RequestId::new(envelope.request_id))?,
+            valid(CommandSessionId::new(session_id))?,
+            valid(SessionOwnerEpoch::new(expected_owner_epoch))?,
+            valid(SessionOwnerInstanceId::new(envelope.owner_instance_id))?,
         ),
     ))
 }
 
 fn decode_owner_mutation(
     envelope: RequestEnvelopeV3,
-    max_frame_bytes: usize,
 ) -> Result<BrokerRequestV3, ProtocolCodecError> {
+    let operation = "owner-aware mutation";
     require_absent(
         envelope.expected_owner_epoch.as_ref(),
-        "protocol-v3 owner-aware mutation must not contain expected_owner_epoch",
+        operation,
+        "expected_owner_epoch",
     )?;
-    require_no_authority_fields(&envelope, "owner-aware mutation")?;
-    let owner_epoch = envelope
-        .owner_epoch
-        .ok_or_else(|| invalid_request("protocol-v3 owner-aware mutation requires owner_epoch"))?;
-    let command_sequence = envelope.command_sequence.ok_or_else(|| {
-        invalid_request("protocol-v3 owner-aware mutation requires command_sequence")
-    })?;
-    let session_id = CommandSessionId::new(envelope.command_session_id.ok_or_else(|| {
-        invalid_request("protocol-v3 owner-aware mutation requires command_session_id")
-    })?)
-    .map_err(|error| invalid_request(error.to_string()))?;
-    let owner_epoch =
-        SessionOwnerEpoch::new(owner_epoch).map_err(|error| invalid_request(error.to_string()))?;
-    let owner_instance_id = SessionOwnerInstanceId::new(envelope.owner_instance_id)
-        .map_err(|error| invalid_request(error.to_string()))?;
-    let sequence = CommandSequence::new(command_sequence)
-        .map_err(|error| invalid_request(error.to_string()))?;
-    let identity =
-        CommandIdentity::new_with_owner(session_id, owner_epoch, owner_instance_id, sequence);
-    let v1 = object([
-        ("operation", Value::String(envelope.operation)),
-        ("payload", envelope.payload),
-        ("request_id", Value::String(envelope.request_id)),
-        ("version", Value::from(PROTOCOL_VERSION)),
-    ]);
-    let v1_frame = serialize_bounded(&v1, max_frame_bytes)?;
-    let request = decode_request_with_limit(&v1_frame, max_frame_bytes)?;
+    require_no_authority_fields(&envelope, operation)?;
+    let owner_epoch = required(envelope.owner_epoch, operation, "owner_epoch")?;
+    let sequence = required(envelope.command_sequence, operation, "command_sequence")?;
+    let session_id = required(envelope.command_session_id, operation, "command_session_id")?;
+    let identity = CommandIdentity::new_with_owner(
+        valid(CommandSessionId::new(session_id))?,
+        valid(SessionOwnerEpoch::new(owner_epoch))?,
+        valid(SessionOwnerInstanceId::new(envelope.owner_instance_id))?,
+        valid(CommandSequence::new(sequence))?,
+    );
+    let request = decode_request_parts(envelope.request_id, &envelope.operation, envelope.payload)?;
     OwnerIdentifiedBrokerRequestV3::new(identity, request).map(BrokerRequestV3::Mutation)
 }
 
@@ -308,7 +271,7 @@ pub fn encode_owner_acquisition_request_with_limit(
     let root = object([
         (
             "command_session_id",
-            Value::String(request.session_id().as_str().to_owned()),
+            Value::from(request.session_id().as_str()),
         ),
         (
             "expected_owner_epoch",
@@ -316,20 +279,17 @@ pub fn encode_owner_acquisition_request_with_limit(
         ),
         (
             "operation",
-            Value::String(ACQUIRE_COMMAND_SESSION_OWNER_OPERATION.to_owned()),
+            Value::from(ACQUIRE_COMMAND_SESSION_OWNER_OPERATION),
         ),
         (
             "owner_instance_id",
-            Value::String(request.owner_instance_id().as_str().to_owned()),
+            Value::from(request.owner_instance_id().as_str()),
         ),
         ("payload", Value::Object(Map::new())),
-        (
-            "request_id",
-            Value::String(request.request_id().as_str().to_owned()),
-        ),
+        ("request_id", Value::from(request.request_id().as_str())),
         ("version", Value::from(PROTOCOL_VERSION_V3)),
     ]);
-    serialize_bounded(&root, max_frame_bytes)
+    encode_bounded(&root, max_frame_bytes)
 }
 
 /// Encode one strict protocol-v3 read-only `owner.status` request.
@@ -344,24 +304,18 @@ pub fn encode_owner_status_request_with_limit(
     let root = object([
         (
             "command_session_id",
-            Value::String(request.session_id().as_str().to_owned()),
+            Value::from(request.session_id().as_str()),
         ),
-        (
-            "operation",
-            Value::String(OWNER_STATUS_OPERATION.to_owned()),
-        ),
+        ("operation", Value::from(OWNER_STATUS_OPERATION)),
         (
             "owner_instance_id",
-            Value::String(request.caller_instance_id().as_str().to_owned()),
+            Value::from(request.caller_instance_id().as_str()),
         ),
         ("payload", Value::Object(Map::new())),
-        (
-            "request_id",
-            Value::String(request.request_id().as_str().to_owned()),
-        ),
+        ("request_id", Value::from(request.request_id().as_str())),
         ("version", Value::from(PROTOCOL_VERSION_V3)),
     ]);
-    serialize_bounded(&root, max_frame_bytes)
+    encode_bounded(&root, max_frame_bytes)
 }
 
 /// Encode one strict protocol-v3 owner-aware mutation request.
@@ -374,13 +328,6 @@ pub fn encode_owner_mutation_request_with_limit(
     request: &OwnerIdentifiedBrokerRequestV3,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, ProtocolCodecError> {
-    let v1_frame = encode_request_with_limit(request.request(), max_frame_bytes)?;
-    let mut v1: Value = serde_json::from_slice(&v1_frame)
-        .map_err(|error| ProtocolCodecError::Serialization(error.to_string()))?;
-    let payload = v1
-        .get_mut("payload")
-        .map(Value::take)
-        .ok_or_else(|| invalid_request("internal protocol-v1 request encoding omitted payload"))?;
     let owner_instance_id = request.identity().owner_instance_id().ok_or_else(|| {
         invalid_request("protocol-v3 owner-aware mutation omitted owner instance identity")
     })?;
@@ -391,28 +338,19 @@ pub fn encode_owner_mutation_request_with_limit(
         ),
         (
             "command_session_id",
-            Value::String(request.identity().session_id().as_str().to_owned()),
+            Value::from(request.identity().session_id().as_str()),
         ),
-        (
-            "operation",
-            Value::String(request.operation().as_str().to_owned()),
-        ),
+        ("operation", Value::from(request.operation().as_str())),
         (
             "owner_epoch",
             Value::from(request.identity().owner_epoch().get()),
         ),
-        (
-            "owner_instance_id",
-            Value::String(owner_instance_id.as_str().to_owned()),
-        ),
-        ("payload", payload),
-        (
-            "request_id",
-            Value::String(request.request_id().as_str().to_owned()),
-        ),
+        ("owner_instance_id", Value::from(owner_instance_id.as_str())),
+        ("payload", request_payload(request.request())),
+        ("request_id", Value::from(request.request_id().as_str())),
         ("version", Value::from(PROTOCOL_VERSION_V3)),
     ]);
-    serialize_bounded(&root, max_frame_bytes)
+    encode_bounded(&root, max_frame_bytes)
 }
 
 /// Encode one strict protocol-v3 `authority.record` request.
@@ -425,28 +363,19 @@ pub fn encode_authority_record_request_with_limit(
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, ProtocolCodecError> {
     let root = object([
-        (
-            "authority_id",
-            Value::String(request.authority_id().as_str().to_owned()),
-        ),
-        ("key", Value::String(request.key().as_str().to_owned())),
-        (
-            "operation",
-            Value::String(AUTHORITY_RECORD_OPERATION.to_owned()),
-        ),
+        ("authority_id", Value::from(request.authority_id().as_str())),
+        ("key", Value::from(request.key().as_str())),
+        ("operation", Value::from(AUTHORITY_RECORD_OPERATION)),
         (
             "owner_instance_id",
-            Value::String(request.owner_instance_id().as_str().to_owned()),
+            Value::from(request.owner_instance_id().as_str()),
         ),
         ("payload", Value::Object(Map::new())),
-        (
-            "request_id",
-            Value::String(request.request_id().as_str().to_owned()),
-        ),
+        ("request_id", Value::from(request.request_id().as_str())),
         ("revision", Value::from(request.revision().get())),
         ("version", Value::from(PROTOCOL_VERSION_V3)),
     ]);
-    serialize_bounded(&root, max_frame_bytes)
+    encode_bounded(&root, max_frame_bytes)
 }
 
 /// Encode one strict protocol-v3 `authority.release` request.
@@ -463,21 +392,15 @@ pub fn encode_authority_release_request_with_limit(
             "expected_revision",
             Value::from(request.expected_revision().get()),
         ),
-        ("key", Value::String(request.key().as_str().to_owned())),
-        (
-            "operation",
-            Value::String(AUTHORITY_RELEASE_OPERATION.to_owned()),
-        ),
+        ("key", Value::from(request.key().as_str())),
+        ("operation", Value::from(AUTHORITY_RELEASE_OPERATION)),
         (
             "owner_instance_id",
-            Value::String(request.owner_instance_id().as_str().to_owned()),
+            Value::from(request.owner_instance_id().as_str()),
         ),
         ("payload", Value::Object(Map::new())),
-        (
-            "request_id",
-            Value::String(request.request_id().as_str().to_owned()),
-        ),
+        ("request_id", Value::from(request.request_id().as_str())),
         ("version", Value::from(PROTOCOL_VERSION_V3)),
     ]);
-    serialize_bounded(&root, max_frame_bytes)
+    encode_bounded(&root, max_frame_bytes)
 }

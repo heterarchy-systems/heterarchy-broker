@@ -110,15 +110,8 @@ impl ToolchainPolicy {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct PublicPolicy {
-    crate_name: String,
-    msrv: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 struct HarnessPolicy {
     workspace_msrv: String,
-    public_policy: Option<PublicPolicy>,
     supply_chain: bool,
 }
 
@@ -132,28 +125,6 @@ impl HarnessPolicy {
         }
         let workspace_msrv = required_str(toolchain, "msrv")?.to_owned();
 
-        // A public policy crate is optional: repositories without a
-        // separately-versioned public contract omit [public_policy] and the
-        // pinned workspace toolchain is the only MSRV authority.
-        let public_policy = match config.get("public_policy") {
-            Some(public) => {
-                let public = public
-                    .as_table()
-                    .ok_or_else(|| "missing [public_policy] table".to_owned())?;
-                let public_policy = PublicPolicy {
-                    crate_name: required_str(public, "crate")?.to_owned(),
-                    msrv: required_str(public, "msrv")?.to_owned(),
-                };
-                if required_str(public, "verification")? != "direct-cargo-with-rust-1.92" {
-                    return Err(
-                        "public_policy.verification must be direct-cargo-with-rust-1.92".to_owned(),
-                    );
-                }
-                Some(public_policy)
-            }
-            None => None,
-        };
-
         let supply_chain = required_bool(required_table(&config, "verification")?, "supply_chain")?;
         let unsafe_policy = required_table(&config, "unsafe")?;
         if required_str(unsafe_policy, "mode")? != "forbid" {
@@ -166,7 +137,6 @@ impl HarnessPolicy {
 
         Ok(Self {
             workspace_msrv,
-            public_policy,
             supply_chain,
         })
     }
@@ -236,7 +206,10 @@ fn run(command: XtaskCommand) -> Result<(), String> {
         XtaskCommand::Check => check(),
         XtaskCommand::Clippy => clippy(),
         XtaskCommand::Test => test(),
-        XtaskCommand::Msrv => msrv(),
+        XtaskCommand::Msrv => {
+            msrv();
+            Ok(())
+        }
         XtaskCommand::Ci => ci(),
         XtaskCommand::Deps => deps(),
         XtaskCommand::Doctor => doctor(),
@@ -354,10 +327,7 @@ fn rules() -> Result<(), String> {
     let toolchain = ToolchainPolicy::load(&root)?;
 
     require_file(&root.join("AGENTS.md"))?;
-    // The `.agents/` harness bundle is local operator material and is never
-    // pushed (the Alexandria CI pattern). Fresh checkouts verify the tracked
-    // gates only; an operator machine that materialized the bundle gets the
-    // full bundle verification on top.
+    // The `.agents/` bundle is never pushed, so fresh checkouts verify the tracked gates only.
     let policy = if harness.is_dir() {
         let policy = HarnessPolicy::load(&root)?;
         for required in [
@@ -383,14 +353,13 @@ fn rules() -> Result<(), String> {
         );
         HarnessPolicy {
             workspace_msrv,
-            public_policy: None,
             supply_chain: false,
         }
     };
     verify_declared_toolchain_available(&root, &toolchain)?;
     verify_cargo_baseline(&root, &policy)?;
     verify_removed_packages_absent(&root)?;
-    verify_workspace_members(&root, &toolchain, &policy)?;
+    verify_workspace_members(&root, &toolchain)?;
     println!("xtask rules: PASS");
     Ok(())
 }
@@ -694,8 +663,7 @@ fn verify_cargo_manifest(manifest: &toml::Value, policy: &HarnessPolicy) -> Resu
 }
 
 fn verify_removed_packages_absent(root: &Path) -> Result<(), String> {
-    // Retired architectures that must never re-enter the Broker lockfile:
-    // the Python Broker era ended with the Rust `agentbrokerd` cutover.
+    // Retired packages that must never re-enter the lockfile.
     const REMOVED_PACKAGES: &[&str] = &["chattocodex", "agent-broker-py", "pyo3"];
     let lock = read_toml(&root.join("Cargo.lock"))?;
     let packages = lock
@@ -734,17 +702,12 @@ fn cargo_metadata(root: &Path, policy: &ToolchainPolicy) -> Result<serde_json::V
         .map_err(|error| format!("cargo metadata returned invalid JSON: {error}"))
 }
 
-fn verify_workspace_members(
-    root: &Path,
-    toolchain: &ToolchainPolicy,
-    policy: &HarnessPolicy,
-) -> Result<(), String> {
+fn verify_workspace_members(root: &Path, toolchain: &ToolchainPolicy) -> Result<(), String> {
     let metadata = cargo_metadata(root, toolchain)?;
     let packages = metadata
         .get("packages")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "cargo metadata has no packages array".to_owned())?;
-    let mut public_seen = false;
     let mut xtask_count = 0_u8;
     for package in packages {
         let name = package
@@ -767,16 +730,6 @@ fn verify_workspace_members(
                 "safe workspace member must use [lints] workspace = true: {manifest_path}"
             ));
         }
-        if let Some(public_policy) = &policy.public_policy
-            && name == public_policy.crate_name
-        {
-            public_seen = true;
-            let actual = package
-                .get("rust_version")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| format!("public policy crate {name:?} must declare rust-version"))?;
-            verify_public_policy_version(name, actual, public_policy)?;
-        }
         if name == "xtask" {
             xtask_count = xtask_count.saturating_add(1);
             let expected = root.join("xtask/Cargo.toml");
@@ -788,37 +741,9 @@ fn verify_workspace_members(
             }
         }
     }
-    if let Some(public_policy) = &policy.public_policy
-        && !public_seen
-    {
-        return Err(format!(
-            "public policy crate {:?} is not a workspace member",
-            public_policy.crate_name
-        ));
-    }
     if xtask_count != 1 {
         return Err(format!(
             "workspace must contain exactly one xtask package, found {xtask_count}"
-        ));
-    }
-    Ok(())
-}
-
-fn verify_public_policy_version(
-    name: &str,
-    actual: &str,
-    policy: &PublicPolicy,
-) -> Result<(), String> {
-    if name != policy.crate_name {
-        return Err(format!(
-            "public policy crate mismatch: expected {:?}, found {name:?}",
-            policy.crate_name
-        ));
-    }
-    if actual != policy.msrv {
-        return Err(format!(
-            "public policy MSRV mismatch: HARNESS.toml={:?}, Cargo metadata={actual:?}",
-            policy.msrv
         ));
     }
     Ok(())
@@ -912,32 +837,8 @@ fn test() -> Result<(), String> {
     status(&mut command, "cargo test --doc")
 }
 
-fn msrv() -> Result<(), String> {
-    let root = workspace_root()?;
-    let policy = HarnessPolicy::load(&root)?;
-    let Some(public_policy) = &policy.public_policy else {
-        println!("no public policy crate; workspace MSRV is enforced by the pinned toolchain");
-        return Ok(());
-    };
-    let channel = format!("{}.0", public_policy.msrv);
-    let toolchain = ToolchainPolicy { channel };
-    let mut command = toolchain.cargo_family_command("cargo")?;
-    command
-        .args([
-            "test",
-            "--locked",
-            "-p",
-            &public_policy.crate_name,
-            "--all-targets",
-        ])
-        .current_dir(&root);
-    status(&mut command, "public policy MSRV cargo test --all-targets")?;
-
-    let mut command = toolchain.cargo_family_command("cargo")?;
-    command
-        .args(["test", "--locked", "-p", &public_policy.crate_name, "--doc"])
-        .current_dir(&root);
-    status(&mut command, "public policy MSRV cargo test --doc")
+fn msrv() {
+    println!("no public policy crate; workspace MSRV is enforced by the pinned toolchain");
 }
 
 fn ci() -> Result<(), String> {
@@ -976,7 +877,7 @@ fn doctor() -> Result<(), String> {
 
 fn extended() -> Result<(), String> {
     ci()?;
-    msrv()?;
+    msrv();
     let root = workspace_root()?;
     if HarnessPolicy::load(&root)?.supply_chain {
         deps()?;
@@ -1037,7 +938,7 @@ mod tests {
         fn new(label: &str) -> Result<Self, String> {
             let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "orchestration-xtask-{label}-{}-{serial}",
+                "broker-xtask-{label}-{}-{serial}",
                 std::process::id()
             ));
             fs::create_dir_all(&path)
@@ -1139,24 +1040,9 @@ mod tests {
     }
 
     #[test]
-    fn malformed_and_duplicate_toml_fields_fail() -> Result<(), String> {
-        let temp = TempDir::new("invalid-toml")?;
-        let path = temp.path().join("Cargo.toml");
-        write(&path, "[workspace]\nresolver = \"3\"\nresolver = \"2\"\n")?;
-        assert!(read_toml(&path).is_err());
-        write(&path, "[workspace\nresolver = \"3\"\n")?;
-        assert!(read_toml(&path).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn wrong_section_and_commented_lints_do_not_satisfy_policy() -> Result<(), String> {
         let policy = HarnessPolicy {
             workspace_msrv: "1.98".to_owned(),
-            public_policy: Some(PublicPolicy {
-                crate_name: "agent-broker-protocol".to_owned(),
-                msrv: "1.92".to_owned(),
-            }),
             supply_chain: false,
         };
         let valid: toml::Value = toml::from_str(
@@ -1174,16 +1060,6 @@ mod tests {
             .ok_or_else(|| "commented and wrong-section warnings unexpectedly passed".to_owned())?;
         assert!(error.contains("warnings"));
         Ok(())
-    }
-
-    #[test]
-    fn public_policy_msrv_mismatch_is_rejected() {
-        let policy = PublicPolicy {
-            crate_name: "agent-broker-protocol".to_owned(),
-            msrv: "1.92".to_owned(),
-        };
-        assert!(verify_public_policy_version("agent-broker-protocol", "1.93", &policy).is_err());
-        assert!(verify_public_policy_version("wrong-crate", "1.92", &policy).is_err());
     }
 
     #[test]

@@ -3,14 +3,12 @@ mod response_codec;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
-
 use agent_broker_application::{
     CommandIdentity, CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
 use agent_broker_domain::{AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision};
-use serde_json::Value;
 
+use crate::wire_v1::invalid_request;
 use crate::{BrokerRequest, Operation, ProtocolCodecError, RequestId};
 
 pub use request_codec::{
@@ -288,31 +286,4 @@ impl BrokerRequestV3 {
             Self::AuthorityRelease(request) => request.request_id(),
         }
     }
-}
-
-fn ensure_frame_limit(actual: usize, max: usize) -> Result<(), ProtocolCodecError> {
-    if actual > max {
-        return Err(ProtocolCodecError::FrameTooLarge { actual, max });
-    }
-    Ok(())
-}
-
-fn serialize_bounded(value: &Value, max: usize) -> Result<Vec<u8>, ProtocolCodecError> {
-    let mut encoded = serde_json::to_vec(value)
-        .map_err(|error| ProtocolCodecError::Serialization(error.to_string()))?;
-    encoded.push(b'\n');
-    ensure_frame_limit(encoded.len(), max)?;
-    Ok(encoded)
-}
-
-fn object<const N: usize>(entries: [(&'static str, Value); N]) -> Value {
-    let ordered: BTreeMap<String, Value> = entries
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value))
-        .collect();
-    Value::Object(ordered.into_iter().collect())
-}
-
-fn invalid_request(message: impl Into<String>) -> ProtocolCodecError {
-    ProtocolCodecError::InvalidRequest(message.into())
 }

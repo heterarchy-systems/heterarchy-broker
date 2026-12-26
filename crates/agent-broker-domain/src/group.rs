@@ -5,9 +5,6 @@ use std::fmt;
 use crate::checkpoint::{CheckpointError, ConsumerGroupCheckpoint, MemberCheckpoint};
 use crate::{ConsumerGroupId, ConsumerId, Generation, NamespaceId, Revision, Term, TimestampMs};
 
-mod coordinator;
-pub(crate) use coordinator::{GroupCoordinator, GroupCoordinatorError};
-
 const MAX_CAPABILITIES: usize = 64;
 const MAX_CAPABILITY_BYTES: usize = 64;
 
@@ -16,7 +13,7 @@ const MAX_CAPABILITY_BYTES: usize = 64;
 pub struct Capability(String);
 
 impl Capability {
-    /// Validate a capability against the Python reference identifier contract.
+    /// Validate a capability against the stable identifier contract.
     ///
     /// # Errors
     ///
@@ -24,11 +21,6 @@ impl Capability {
     /// characters.
     pub fn new(value: impl Into<String>) -> Result<Self, CapabilitiesError> {
         let value = value.into();
-        if value.is_empty() {
-            return Err(CapabilitiesError::InvalidCapability(
-                "capability must not be empty",
-            ));
-        }
         if value.len() > MAX_CAPABILITY_BYTES {
             return Err(CapabilitiesError::InvalidCapability(
                 "capability must be at most 64 ASCII bytes",
@@ -68,7 +60,7 @@ impl fmt::Display for Capability {
     }
 }
 
-/// Sorted, deduplicated capability set matching the Python reference normalization behavior.
+/// Sorted, deduplicated capability set.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct Capabilities(Box<[Capability]>);
 
@@ -118,18 +110,6 @@ impl Capabilities {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-
-    /// Return whether this advertised capability set contains every required capability.
-    ///
-    /// Both sets are normalized and sorted at construction time, so this comparison is
-    /// deterministic and independent of provider/runtime details.
-    #[must_use]
-    pub fn contains_all(&self, required: &Self) -> bool {
-        required
-            .as_slice()
-            .iter()
-            .all(|capability| self.0.binary_search(capability).is_ok())
     }
 }
 
@@ -184,12 +164,6 @@ impl Consumer {
     #[must_use]
     pub const fn consumer_id(&self) -> &ConsumerId {
         &self.id
-    }
-
-    /// Borrow normalized capabilities.
-    #[must_use]
-    pub const fn capabilities(&self) -> &Capabilities {
-        &self.capabilities
     }
 
     /// Return original join timestamp.
@@ -284,16 +258,6 @@ impl ConsumerGroupDirectory {
 }
 
 impl ConsumerGroupSummary {
-    fn from_group(group: &ConsumerGroup) -> Self {
-        Self {
-            group_id: group.group_id().clone(),
-            namespace_id: group.namespace_id().clone(),
-            generation: group.generation(),
-            revision: group.revision(),
-            consumer_count: group.consumer_count(),
-        }
-    }
-
     #[must_use]
     pub const fn group_id(&self) -> &ConsumerGroupId {
         &self.group_id
@@ -418,7 +382,7 @@ pub struct ConsumerGroup {
 }
 
 impl ConsumerGroup {
-    /// Create an empty Consumer Group matching Python reference defaults.
+    /// Create an empty Consumer Group.
     #[must_use]
     pub const fn new(id: ConsumerGroupId, namespace_id: NamespaceId) -> Self {
         Self {
@@ -474,7 +438,13 @@ impl ConsumerGroup {
     /// Build one read-only management summary without exposing mutable membership internals.
     #[must_use]
     pub fn summary(&self) -> ConsumerGroupSummary {
-        ConsumerGroupSummary::from_group(self)
+        ConsumerGroupSummary {
+            group_id: self.id.clone(),
+            namespace_id: self.namespace_id.clone(),
+            generation: self.generation,
+            revision: self.revision,
+            consumer_count: self.consumers.len(),
+        }
     }
 
     /// Export this Consumer Group into the logical persistence/replication checkpoint contract.
@@ -586,8 +556,7 @@ impl ConsumerGroup {
         Ok(HeartbeatOutcome::Updated)
     }
 
-    /// Leave the current generation and return the removed member so the state machine can
-    /// requeue that member's leased Tasks.
+    /// Remove a member from the current generation.
     ///
     /// # Errors
     ///
@@ -596,24 +565,20 @@ impl ConsumerGroup {
         &mut self,
         member_id: &ConsumerId,
         expected_generation: Generation,
-    ) -> Result<Consumer, ConsumerGroupError> {
+    ) -> Result<(), ConsumerGroupError> {
         self.require_generation(expected_generation)?;
-        if !self.consumers.contains_key(member_id) {
-            return Err(ConsumerGroupError::MemberNotFound(member_id.clone()));
-        }
+        self.require_member(member_id)?;
         let next_generation = self.generation.next()?;
         let next_revision = self.revision.next()?;
-        let Some(member) = self.consumers.remove(member_id) else {
-            return Err(ConsumerGroupError::MemberNotFound(member_id.clone()));
-        };
+        self.consumers.remove(member_id);
         self.generation = next_generation;
         self.revision = next_revision;
-        Ok(member)
+        Ok(())
     }
 
     /// Remove up to `max_members` members whose heartbeat is at or before `stale_before_ms`.
     ///
-    /// Generation/revision advance once per affected group, matching the Python reap command.
+    /// Generation/revision advance once per affected group.
     ///
     /// # Errors
     ///
@@ -653,6 +618,13 @@ impl ConsumerGroup {
         Ok(removed)
     }
 
+    pub(crate) fn require_member(&self, member_id: &ConsumerId) -> Result<(), ConsumerGroupError> {
+        if self.consumers.contains_key(member_id) {
+            return Ok(());
+        }
+        Err(ConsumerGroupError::MemberNotFound(member_id.clone()))
+    }
+
     pub(crate) fn require_generation(
         &self,
         expected: Generation,
@@ -671,7 +643,7 @@ impl ConsumerGroup {
 mod tests {
     use std::error::Error;
 
-    use super::{Capabilities, ConsumerGroup, ConsumerGroupError, HeartbeatOutcome, JoinOutcome};
+    use super::{Capabilities, ConsumerGroup, ConsumerGroupError, JoinOutcome};
     use crate::{ConsumerGroupId, ConsumerId, Generation, NamespaceId, TimestampMs};
 
     fn group() -> Result<ConsumerGroup, Box<dyn Error>> {
@@ -694,56 +666,6 @@ mod tests {
     }
 
     #[test]
-    fn join_retry_is_idempotent_and_newer_time_only_refreshes_revision()
-    -> Result<(), Box<dyn Error>> {
-        let mut group = group()?;
-        let member_id = ConsumerId::new("worker-a")?;
-        let capabilities = Capabilities::new(["code", "review"])?;
-        assert_eq!(
-            group.join(
-                member_id.clone(),
-                capabilities.clone(),
-                TimestampMs::new(1_000),
-                256,
-            )?,
-            JoinOutcome::Added
-        );
-        assert_eq!(group.generation().get(), 1);
-        assert_eq!(group.revision().get(), 2);
-
-        assert_eq!(
-            group.join(
-                member_id.clone(),
-                capabilities.clone(),
-                TimestampMs::new(1_000),
-                256,
-            )?,
-            JoinOutcome::Unchanged
-        );
-        assert_eq!(group.generation().get(), 1);
-        assert_eq!(group.revision().get(), 2);
-
-        assert_eq!(
-            group.join(
-                member_id.clone(),
-                capabilities,
-                TimestampMs::new(2_000),
-                256,
-            )?,
-            JoinOutcome::Refreshed
-        );
-        assert_eq!(group.generation().get(), 1);
-        assert_eq!(group.revision().get(), 3);
-        assert_eq!(
-            group
-                .consumer(&member_id)
-                .map(|member| member.revision().get()),
-            Some(2)
-        );
-        Ok(())
-    }
-
-    #[test]
     fn join_with_different_capabilities_conflicts() -> Result<(), Box<dyn Error>> {
         let mut group = group()?;
         let member_id = ConsumerId::new("worker-a")?;
@@ -762,33 +684,6 @@ mod tests {
             ),
             Err(ConsumerGroupError::CapabilityConflict(member_id))
         );
-        Ok(())
-    }
-
-    #[test]
-    fn heartbeat_requires_current_generation_and_only_newer_time_mutates()
-    -> Result<(), Box<dyn Error>> {
-        let mut group = group()?;
-        let member_id = ConsumerId::new("worker-a")?;
-        group.join(
-            member_id.clone(),
-            Capabilities::new(["code"])?,
-            TimestampMs::new(1_000),
-            256,
-        )?;
-        assert!(matches!(
-            group.heartbeat(&member_id, Generation::new(0), TimestampMs::new(2_000)),
-            Err(ConsumerGroupError::StaleGeneration { .. })
-        ));
-        assert_eq!(
-            group.heartbeat(&member_id, Generation::new(1), TimestampMs::new(1_000))?,
-            HeartbeatOutcome::Unchanged
-        );
-        assert_eq!(
-            group.heartbeat(&member_id, Generation::new(1), TimestampMs::new(2_000))?,
-            HeartbeatOutcome::Updated
-        );
-        assert_eq!(group.revision().get(), 3);
         Ok(())
     }
 

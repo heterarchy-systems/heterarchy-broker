@@ -13,7 +13,8 @@ use crate::snapshot_v1::{
     AuthorityFenceWire, CommandSessionOwnerWire, GroupWire, NamespaceWire, SCHEMA_VERSION,
     SESSION_OWNER_SCHEMA_VERSION, TaskWire, authority_fence_from_wire, authority_fence_to_wire,
     command_session_owner_from_wire, command_session_owner_to_wire, group_from_wire, group_to_wire,
-    namespace_from_wire, namespace_to_wire, task_from_wire, task_to_wire,
+    invalid_format, invalid_value, namespace_from_wire, namespace_to_wire, task_from_wire,
+    task_to_wire,
 };
 
 /// Decoded schema-v1/v2 journal record separated into mutually exclusive domain vs owner variants.
@@ -70,8 +71,8 @@ pub struct CommandSessionOwnerTransition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JournalMutationWire {
-    /// Additive section; omitted while empty so authority-free records keep the exact
-    /// Python-reference journal bytes, and defaulted on decode for older records.
+    /// Omitted while empty so authority-free records keep their original bytes; older records decode
+    /// to the default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     authority_fences: Vec<AuthorityFenceWire>,
     /// Present only on one schema-v2 owner acquisition journal record.
@@ -98,46 +99,21 @@ struct CommandSessionOwnerTransitionWire {
     next_owner: CommandSessionOwnerWire,
 }
 
-/// Encode one state-machine change set using the Python journal schema-v1 NDJSON representation.
-///
-/// # Errors
-///
-/// Returns [`StorageError`] if a changed entity is absent from authoritative state, a Task is both
-/// updated and deleted, or JSON serialization fails.
-pub fn encode_journal_mutation(
+/// Encode one state-machine change set as an NDJSON record: schema v2 when it carries a standalone
+/// commit position, schema v1 otherwise.
+pub(crate) fn encode_journal_mutation(
     state: &BrokerState,
     changes: &StateChangeSet,
-) -> Result<Vec<u8>, StorageError> {
-    encode_journal_mutation_with_schema_version(state, changes, SCHEMA_VERSION, None)
-}
-
-pub(crate) fn encode_journal_mutation_with_schema_version(
-    state: &BrokerState,
-    changes: &StateChangeSet,
-    schema_version: u64,
     standalone_commit_position: Option<u64>,
 ) -> Result<Vec<u8>, StorageError> {
-    if !matches!(
-        schema_version,
-        SCHEMA_VERSION | SESSION_OWNER_SCHEMA_VERSION
-    ) {
-        return Err(StorageError::UnsupportedSchemaVersion(schema_version));
-    }
-    if (schema_version == SCHEMA_VERSION && standalone_commit_position.is_some())
-        || (schema_version == SESSION_OWNER_SCHEMA_VERSION && standalone_commit_position.is_none())
-    {
-        return Err(invalid_format(
-            "journal schema and standalone commit position do not match",
-        ));
-    }
-    let updated_tasks = changes.tasks.iter().cloned().collect::<BTreeSet<_>>();
+    let updated_tasks = changes.tasks.iter().collect::<BTreeSet<_>>();
     if changes
         .deleted_tasks
         .iter()
         .any(|task_id| updated_tasks.contains(task_id))
     {
-        return Err(StorageError::InvalidFormat(
-            "journal mutation cannot update and delete the same task".to_owned(),
+        return Err(invalid_format(
+            "journal mutation cannot update and delete the same task",
         ));
     }
 
@@ -212,12 +188,20 @@ pub(crate) fn encode_journal_mutation_with_schema_version(
         namespaces,
         revision: state.revision().get(),
         standalone_commit_position,
-        schema_version,
+        schema_version: if standalone_commit_position.is_some() {
+            SESSION_OWNER_SCHEMA_VERSION
+        } else {
+            SCHEMA_VERSION
+        },
         tasks,
         term: state.term().get(),
     };
-    let mut encoded = serde_json::to_vec(&wire)
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    encode_record(&wire)
+}
+
+fn encode_record(wire: &JournalMutationWire) -> Result<Vec<u8>, StorageError> {
+    let mut encoded =
+        serde_json::to_vec(wire).map_err(|error| StorageError::Serialization(error.to_string()))?;
     encoded.push(b'\n');
     Ok(encoded)
 }
@@ -250,10 +234,7 @@ pub(crate) fn encode_command_session_owner_transition(
         tasks: Vec::new(),
         term: state.term().get(),
     };
-    let mut encoded = serde_json::to_vec(&wire)
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
-    encoded.push(b'\n');
-    Ok(encoded)
+    encode_record(&wire)
 }
 
 /// Decode one strict journal schema-v1/v2 record.
@@ -263,15 +244,8 @@ pub(crate) fn encode_command_session_owner_transition(
 /// Returns [`StorageError`] for malformed JSON, unknown root fields, unsupported schema, invalid
 /// identities/state payloads, non-positive journal revision, or update/delete overlap.
 pub fn decode_journal_mutation(bytes: &[u8]) -> Result<JournalRecord, StorageError> {
-    let mut wire: JournalMutationWire = serde_json::from_slice(bytes).map_err(|error| {
-        StorageError::InvalidFormat(format!("invalid journal record JSON: {error}"))
-    })?;
-    if !matches!(
-        wire.schema_version,
-        SCHEMA_VERSION | SESSION_OWNER_SCHEMA_VERSION
-    ) {
-        return Err(StorageError::UnsupportedSchemaVersion(wire.schema_version));
-    }
+    let mut wire: JournalMutationWire = serde_json::from_slice(bytes)
+        .map_err(|error| invalid_format(format!("invalid journal record JSON: {error}")))?;
     let standalone_commit_position = match (wire.schema_version, wire.standalone_commit_position) {
         (SCHEMA_VERSION, None) => None,
         (SESSION_OWNER_SCHEMA_VERSION, Some(position)) if position > 0 => Some(position),
@@ -302,8 +276,7 @@ pub fn decode_journal_mutation(bytes: &[u8]) -> Result<JournalRecord, StorageErr
         || !wire.deleted_tasks.is_empty()
         || !wire.groups.is_empty()
         || !wire.authority_fences.is_empty();
-    let term = Term::new(wire.term)
-        .map_err(|error| StorageError::InvalidFormat(format!("term is invalid: {error}")))?;
+    let term = Term::new(wire.term).map_err(invalid_value("term"))?;
     let revision = Revision::new(wire.revision);
     if let Some(transition) = command_session_owner_transition {
         if has_domain_changes {
@@ -326,9 +299,7 @@ pub fn decode_journal_mutation(bytes: &[u8]) -> Result<JournalRecord, StorageErr
         ));
     }
     if wire.revision == 0 {
-        return Err(StorageError::InvalidFormat(
-            "journal revision must be positive".to_owned(),
-        ));
+        return Err(invalid_format("journal revision must be positive"));
     }
     decode_domain_journal_mutation(term, revision, standalone_commit_position, wire)
 }
@@ -342,11 +313,7 @@ fn decode_domain_journal_mutation(
     let deleted_tasks = wire
         .deleted_tasks
         .into_iter()
-        .map(|task_id| {
-            TaskId::new(task_id).map_err(|error| {
-                StorageError::InvalidFormat(format!("deleted task ID is invalid: {error}"))
-            })
-        })
+        .map(|task_id| TaskId::new(task_id).map_err(invalid_value("deleted task ID")))
         .collect::<Result<Vec<_>, _>>()?;
     let tasks = wire
         .tasks
@@ -355,14 +322,14 @@ fn decode_domain_journal_mutation(
         .collect::<Result<Vec<_>, _>>()?;
     let updated = tasks
         .iter()
-        .map(|task| task.task_id.clone())
+        .map(|task| &task.task_id)
         .collect::<BTreeSet<_>>();
     if deleted_tasks
         .iter()
         .any(|task_id| updated.contains(task_id))
     {
-        return Err(StorageError::InvalidFormat(
-            "journal record updates and deletes the same task".to_owned(),
+        return Err(invalid_format(
+            "journal record updates and deletes the same task",
         ));
     }
     Ok(JournalRecord::Domain(DomainJournalMutation {
@@ -412,8 +379,7 @@ fn command_session_owner_transition_from_wire(
 
 /// Apply one decoded journal record transactionally to a logical checkpoint.
 ///
-/// Stale pre-compaction records at or below the snapshot revision are ignored like the Python
-/// reference. A forward revision gap, backward term, local entity revision rollback, or invalid
+/// Stale pre-compaction records at or below the snapshot revision are ignored. A forward revision gap, backward term, local entity revision rollback, or invalid
 /// resulting checkpoint fails closed without mutating the caller's checkpoint.
 ///
 /// # Errors
@@ -441,7 +407,7 @@ pub fn apply_journal_mutation(
     let expected = checkpoint
         .revision
         .next()
-        .map_err(|error| StorageError::InvalidFormat(error.to_string()))?;
+        .map_err(|error| invalid_format(error.to_string()))?;
     if mutation.revision != expected {
         return Err(StorageError::RevisionGap {
             expected,
@@ -471,21 +437,39 @@ pub fn apply_journal_mutation(
     let mut authority_fence_keys = BTreeSet::new();
     for fence in &mutation.authority_fences {
         if !authority_fence_keys.insert(&fence.key) {
-            return Err(StorageError::InvalidFormat(
-                "journal mutation contains duplicate authority fence keys".to_owned(),
+            return Err(invalid_format(
+                "journal mutation contains duplicate authority fence keys",
             ));
         }
     }
 
     let mut candidate = checkpoint.clone();
     for namespace in mutation.namespaces {
-        upsert_namespace(&mut candidate.namespaces, namespace)?;
+        upsert(
+            &mut candidate.namespaces,
+            namespace,
+            "namespace",
+            |item| &item.namespace_id,
+            |item| item.revision,
+        )?;
     }
     for group in mutation.groups {
-        upsert_group(&mut candidate.groups, group)?;
+        upsert(
+            &mut candidate.groups,
+            group,
+            "Consumer Group",
+            |item| &item.group_id,
+            |item| item.revision,
+        )?;
     }
     for task in mutation.tasks {
-        upsert_task(&mut candidate.tasks, task)?;
+        upsert(
+            &mut candidate.tasks,
+            task,
+            "task",
+            |item| &item.task_id,
+            |item| item.revision,
+        )?;
     }
     for fence in mutation.authority_fences {
         upsert_authority_fence(&mut candidate.authority_fences, fence)?;
@@ -714,51 +698,21 @@ fn validate_legacy_owner_promotion(
     Ok(())
 }
 
-fn upsert_namespace(
-    values: &mut Vec<NamespaceCheckpoint>,
-    incoming: NamespaceCheckpoint,
+fn upsert<T, K: Eq>(
+    values: &mut Vec<T>,
+    incoming: T,
+    entity: &'static str,
+    key: fn(&T) -> &K,
+    revision: fn(&T) -> Revision,
 ) -> Result<(), StorageError> {
-    if let Some(existing) = values
-        .iter_mut()
-        .find(|item| item.namespace_id == incoming.namespace_id)
-    {
-        ensure_local_revision("namespace", existing.revision, incoming.revision)?;
-        *existing = incoming;
-    } else {
+    let Some(existing) = values.iter_mut().find(|item| key(item) == key(&incoming)) else {
         values.push(incoming);
+        return Ok(());
+    };
+    if revision(&incoming) < revision(existing) {
+        return Err(StorageError::EntityRevisionRollback { entity });
     }
-    Ok(())
-}
-
-fn upsert_group(
-    values: &mut Vec<ConsumerGroupCheckpoint>,
-    incoming: ConsumerGroupCheckpoint,
-) -> Result<(), StorageError> {
-    if let Some(existing) = values
-        .iter_mut()
-        .find(|item| item.group_id == incoming.group_id)
-    {
-        ensure_local_revision("Consumer Group", existing.revision, incoming.revision)?;
-        *existing = incoming;
-    } else {
-        values.push(incoming);
-    }
-    Ok(())
-}
-
-fn upsert_task(
-    values: &mut Vec<TaskCheckpoint>,
-    incoming: TaskCheckpoint,
-) -> Result<(), StorageError> {
-    if let Some(existing) = values
-        .iter_mut()
-        .find(|item| item.task_id == incoming.task_id)
-    {
-        ensure_local_revision("task", existing.revision, incoming.revision)?;
-        *existing = incoming;
-    } else {
-        values.push(incoming);
-    }
+    *existing = incoming;
     Ok(())
 }
 
@@ -839,20 +793,9 @@ fn ensure_authority_transition(
             entity: "authority fence",
         });
     }
-    Err(StorageError::InvalidFormat(
-        "journal authority fence transition is not domain-valid".to_owned(),
+    Err(invalid_format(
+        "journal authority fence transition is not domain-valid",
     ))
-}
-
-fn ensure_local_revision(
-    entity: &'static str,
-    current: Revision,
-    incoming: Revision,
-) -> Result<(), StorageError> {
-    if incoming < current {
-        return Err(StorageError::EntityRevisionRollback { entity });
-    }
-    Ok(())
 }
 
 fn sort_checkpoint(checkpoint: &mut BrokerCheckpoint) {
@@ -879,13 +822,9 @@ fn sort_checkpoint(checkpoint: &mut BrokerCheckpoint) {
 }
 
 fn missing_changed_entity(entity: &'static str) -> StorageError {
-    StorageError::InvalidFormat(format!(
+    invalid_format(format!(
         "changed {entity} is absent from authoritative state"
     ))
-}
-
-fn invalid_format(message: impl Into<String>) -> StorageError {
-    StorageError::InvalidFormat(message.into())
 }
 
 #[cfg(test)]
@@ -894,7 +833,8 @@ mod tests {
     use crate::StorageError;
 
     #[test]
-    fn journal_decoder_rejects_conflicting_owner_transition_priors() {
+    fn journal_decoder_rejects_conflicting_owner_transition_priors() -> Result<(), serde_json::Error>
+    {
         let payload = serde_json::json!({
             "schema_version": 2,
             "term": 1,
@@ -924,16 +864,11 @@ mod tests {
                 }
             }
         });
-        let encoded = match serde_json::to_vec(&payload) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                assert!(error.to_string().is_empty(), "json encode failed: {error}");
-                return;
-            }
-        };
+        let encoded = serde_json::to_vec(&payload)?;
         assert!(matches!(
             decode_journal_mutation(&encoded),
             Err(StorageError::InvalidFormat(_))
         ));
+        Ok(())
     }
 }

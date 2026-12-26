@@ -6,7 +6,7 @@ use agent_broker_domain::{
     LeaseDurationMs, LeaseEpoch, LeaseId, NamespaceId, TaskId, TaskObjective, TaskResult, Term,
 };
 
-/// Stable protocol generation shared with the Python reference Broker.
+/// Protocol generation of the unidentified request surface.
 pub const PROTOCOL_VERSION: u32 = 1;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_DECLARED_CAPABILITIES: usize = 64;
@@ -20,8 +20,8 @@ impl RequestId {
     ///
     /// # Errors
     ///
-    /// Returns [`RequestIdError`] when the identifier is empty, too long, or contains characters
-    /// outside the Python reference protocol contract.
+    /// Returns [`RequestIdError`] when the identifier is empty, too long, or contains unsupported
+    /// characters.
     pub fn new(value: impl Into<String>) -> Result<Self, RequestIdError> {
         let value = value.into();
         let bytes = value.as_bytes();
@@ -72,9 +72,8 @@ impl Error for RequestIdError {}
 
 /// Ordered capability declarations preserved exactly at the wire boundary.
 ///
-/// Python protocol-v1 preserves declaration order and duplicates while the application layer
-/// normalizes the values into the domain [`Capabilities`] set. Keeping those responsibilities
-/// separate is required for byte-level request compatibility during the migration.
+/// Re-encoding must reproduce the original bytes, so order and duplicates survive here and only the
+/// application boundary normalizes them into [`Capabilities`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct DeclaredCapabilities(Box<[String]>);
 
