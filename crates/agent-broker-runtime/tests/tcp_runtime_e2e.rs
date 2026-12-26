@@ -23,7 +23,7 @@ use agent_broker_domain::{
 use agent_broker_protocol::{BrokerRequestDispatcher, DeclaredCapabilities};
 use agent_broker_runtime::{
     BrokerBindPolicy, BrokerServerConfig, BrokerStateProcessLock, RuntimeError, StateOwnerHandle,
-    TcpBrokerServer,
+    TcpBrokerServer, join_until,
 };
 use agent_broker_storage::{JournalCompactionPolicy, JournaledBrokerStateRepository};
 use tempfile::tempdir;
@@ -32,6 +32,7 @@ struct TestServer {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
     handle: thread::JoinHandle<Result<(), RuntimeError>>,
+    state_owner_thread: thread::JoinHandle<()>,
 }
 
 struct BlockingConsensus {
@@ -74,9 +75,14 @@ impl TestServer {
     fn stop(self) -> Result<(), Box<dyn Error>> {
         self.stop.store(true, Ordering::Release);
         match self.handle.join() {
-            Ok(result) => result.map_err(Into::into),
-            Err(_) => Err("Broker server thread panicked".into()),
+            Ok(result) => result?,
+            Err(_) => return Err("Broker server thread panicked".into()),
         }
+        join_until(
+            self.state_owner_thread,
+            Instant::now() + Duration::from_secs(10),
+        )?;
+        Ok(())
     }
 }
 
@@ -88,7 +94,7 @@ fn spawn_test_server(state_path: std::path::PathBuf) -> Result<TestServer, Box<d
     let consensus = StandaloneConsensusAdapter::new(repository)?;
     let service = BrokerApplicationService::new(consensus, BrokerCapacityPolicy::default());
     let dispatcher = BrokerRequestDispatcher::new(service);
-    let state_owner = StateOwnerHandle::spawn(dispatcher, 16)?;
+    let (state_owner, state_owner_thread) = StateOwnerHandle::spawn(dispatcher, 16)?;
     let server = TcpBrokerServer::bind(
         BrokerServerConfig {
             address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -108,6 +114,7 @@ fn spawn_test_server(state_path: std::path::PathBuf) -> Result<TestServer, Box<d
         address,
         stop,
         handle,
+        state_owner_thread,
     })
 }
 
@@ -189,7 +196,7 @@ fn saturated_state_owner_rejects_v3_before_application_and_recovers_after_drain(
         },
         BrokerCapacityPolicy::default(),
     );
-    let owner = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 1)?;
+    let (owner, _thread) = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 1)?;
     let server = TcpBrokerServer::bind(
         BrokerServerConfig {
             address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),

@@ -9,7 +9,7 @@ use agent_broker_application::{
     CommandIdentity, CommandSequence, CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
 use agent_broker_client::{
-    AsyncStaticClusterRouter, StaticClusterNode, StaticClusterRouter, StaticClusterRouterConfig,
+    AsyncStaticClusterRouter, StaticClusterNode, StaticClusterRouterConfig,
     StaticClusterRoutingRetryPolicy,
 };
 use agent_broker_domain::{
@@ -108,16 +108,6 @@ fn build_router(
     ))?)
 }
 
-fn build_sync_router(
-    broker_ports: [u16; 3],
-    operations_ports: [u16; 3],
-) -> Result<StaticClusterRouter, Box<dyn Error>> {
-    Ok(StaticClusterRouter::new(router_config(
-        broker_ports,
-        operations_ports,
-    ))?)
-}
-
 fn router_config(broker_ports: [u16; 3], operations_ports: [u16; 3]) -> StaticClusterRouterConfig {
     StaticClusterRouterConfig {
         nodes: [
@@ -131,23 +121,6 @@ fn router_config(broker_ports: [u16; 3], operations_ports: [u16; 3]) -> StaticCl
     }
 }
 
-fn exercise_sync_authority_router(launch: &ClusterLaunch) -> Result<(), Box<dyn Error>> {
-    let mut router = build_sync_router(launch.broker_ports, launch.operations_ports)?;
-    let key = AuthorityFenceKey::new("leader:rust-sync-cluster-e2e")?;
-    let owner = AuthorityOwnerId::new("rust-sync-cluster-owner")?;
-    let revision = AuthorityRevision::new(3)?;
-    let recorded = router.authority_record(
-        key.clone(),
-        revision,
-        AuthorityId::new("rust-sync-cluster-authority")?,
-        owner.clone(),
-    )?;
-    assert_eq!(recorded, revision);
-    let floor = router.authority_release(key, revision, owner)?;
-    assert_eq!(floor, revision);
-    Ok(())
-}
-
 async fn run_failover_scenario(
     router: &AsyncStaticClusterRouter,
     children: &mut BTreeMap<u64, Child>,
@@ -155,8 +128,6 @@ async fn run_failover_scenario(
 ) -> Result<(), Box<dyn Error>> {
     let leader = wait_for_leader(router, children, None).await?;
     let initial_leader_id = leader.node_id;
-
-    exercise_sync_authority_router(launch)?;
 
     let authority_key = AuthorityFenceKey::new("leader:rust-async-cluster-e2e")?;
     let authority_owner = AuthorityOwnerId::new("rust-async-cluster-owner-a")?;

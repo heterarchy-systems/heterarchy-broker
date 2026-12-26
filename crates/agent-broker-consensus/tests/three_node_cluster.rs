@@ -32,6 +32,8 @@ const SUPPRESSION_PROXY_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const OPAQUE_PROXY_BURST_GAP: Duration = Duration::from_millis(20);
 const OPAQUE_SNAPSHOT_CUT_AFTER_CLIENT_BYTES: usize = 8 * 1024;
 const PROXY_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Mirrors the transport's private `TLS_HANDSHAKE_TIMEOUT`.
+const RAFT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const IDENTIFIED_TIMEOUT_TEST_DEADLINE: Duration = Duration::from_millis(100);
 const IDENTIFIED_TIMEOUT_TEST_ELECTION_MIN_MS: u64 = 3_000;
 const IDENTIFIED_TIMEOUT_TEST_ELECTION_MAX_MS: u64 = 4_000;
@@ -1028,59 +1030,26 @@ fn three_node_cluster_repeated_leader_restart_preserves_idempotent_state()
 fn three_node_cluster_raft_connection_queue_saturates_with_bounded_rejection()
 -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
-    let RunningCluster {
-        bootstrap_config: _,
-        node_two_config: _,
-        node_three_config: _,
-        mut node_one,
-        mut node_two,
-        node_three,
-    } = open_three_node_cluster(directory.path())?;
-    let follower_addr = node_two.progress()?.raft_rpc_addr;
-    let mut held_connections = Vec::with_capacity(72);
-    for _index in 0..72_usize {
-        let stream = TcpStream::connect(follower_addr)?;
-        stream.set_nodelay(true)?;
-        // Hold the accepted socket before ClientHello. Invalid plaintext is rejected immediately
-        // by mandatory mTLS and therefore cannot exercise the bounded handshake worker/queue.
-        held_connections.push(stream);
-    }
+    let (reservations, addresses) = reserve_three_ports()?;
+    let [node_one_config, node_two_config, node_three_config] =
+        three_node_configs(directory.path(), None, addresses, addresses, None, false)?;
+    let [node_one_port, node_two_port, node_three_port]: [TcpListener; 3] = reservations
+        .try_into()
+        .map_err(|_| "expected exactly three port reservations")?;
 
-    wait_for_raft_rpc_saturation(&mut node_two, 8, 64)?;
-    let saturated = node_two.progress()?;
-    assert_eq!(saturated.raft_rpc_active_connections, 8);
-    assert_eq!(saturated.raft_rpc_queued_connections, 64);
-
-    let mut rejected = TcpStream::connect(follower_addr)?;
-    rejected.set_read_timeout(Some(PROXY_IO_TIMEOUT))?;
-    let mut byte = [0_u8; 1];
-    match rejected.read(&mut byte) {
-        Ok(0) => {}
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-            ) => {}
-        Ok(read) => {
-            return Err(
-                format!("saturated Raft RPC queue unexpectedly returned {read} bytes").into(),
-            );
-        }
-        Err(error) => {
-            return Err(format!(
-                "saturated Raft RPC connection was not promptly rejected: {error}"
-            )
-            .into());
-        }
-    }
-
+    // No peer runs yet, so only this test connects to node 2.
+    drop(node_two_port);
+    let mut node_two = ClusterRaftConsensusAdapter::open(node_two_config)?;
+    let held_connections = saturate_raft_rpc(&mut node_two, addresses[1], 8, 64)?;
     for connection in held_connections {
         let _shutdown_result = connection.shutdown(Shutdown::Both);
     }
-    wait_for_raft_rpc_load_at_most(&mut node_two, 1, 0)?;
+    wait_for_raft_rpc_load_at_most(&mut node_two, 0, 0)?;
 
+    drop(node_three_port);
+    let node_three = ClusterRaftConsensusAdapter::open(node_three_config)?;
+    drop(node_one_port);
+    let mut node_one = ClusterRaftConsensusAdapter::open(node_one_config)?;
     node_one.propose(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
         namespace_id: NamespaceId::new("after-raft-connection-saturation")?,
         max_namespaces: 64,
@@ -1296,15 +1265,14 @@ fn open_three_node_cluster_with_append_response_suppression_proxies(
     Ok((cluster, [proxy_one, proxy_two, proxy_three]))
 }
 
-fn open_three_node_cluster_with_topology(
+fn three_node_configs(
     root: &Path,
     snapshot_policy: Option<(u64, u64, u64)>,
-    reservations: Vec<TcpListener>,
     addresses: [SocketAddr; 3],
     advertised_addresses: [SocketAddr; 3],
     identified_write_timeout: Option<Duration>,
     stagger_survivor_elections: bool,
-) -> Result<RunningCluster, Box<dyn Error>> {
+) -> Result<[ClusterRaftConfig; 3], Box<dyn Error>> {
     let tls_directory = root.join("raft-tls");
     tls_fixture::write_cluster_tls_fixture(&tls_directory, &[1, 2, 3])?;
     let tls = ClusterRaftTlsConfig::new(tls_directory)?;
@@ -1353,6 +1321,26 @@ fn open_three_node_cluster_with_topology(
             FAILOVER_TEST_HEARTBEAT_MS,
         );
     }
+    Ok([node_one_config, node_two_config, node_three_config])
+}
+
+fn open_three_node_cluster_with_topology(
+    root: &Path,
+    snapshot_policy: Option<(u64, u64, u64)>,
+    reservations: Vec<TcpListener>,
+    addresses: [SocketAddr; 3],
+    advertised_addresses: [SocketAddr; 3],
+    identified_write_timeout: Option<Duration>,
+    stagger_survivor_elections: bool,
+) -> Result<RunningCluster, Box<dyn Error>> {
+    let [node_one_config, node_two_config, node_three_config] = three_node_configs(
+        root,
+        snapshot_policy,
+        addresses,
+        advertised_addresses,
+        identified_write_timeout,
+        stagger_survivor_elections,
+    )?;
     let mut reservations = reservations.into_iter();
     let node_one_port = reservations
         .next()
@@ -1413,20 +1401,49 @@ fn wait_for_active_raft_rpc(node: &mut ClusterRaftConsensusAdapter) -> Result<()
     .map(|_| ())
 }
 
-fn wait_for_raft_rpc_saturation(
+/// Open idle connections until the node serves `active` and queues `queued` of them and has rejected
+/// one. Every connection whose handshake expires is replaced, so the node stays full.
+fn saturate_raft_rpc(
     node: &mut ClusterRaftConsensusAdapter,
-    expected_active: usize,
-    expected_queued: usize,
-) -> Result<(), Box<dyn Error>> {
-    poll_progress(
-        node,
-        "Raft RPC queue did not saturate at bounded limits",
-        |progress| {
-            progress.raft_rpc_active_connections == expected_active
-                && progress.raft_rpc_queued_connections == expected_queued
-        },
-    )
-    .map(|_| ())
+    address: SocketAddr,
+    active: usize,
+    queued: usize,
+) -> Result<Vec<TcpStream>, Box<dyn Error>> {
+    let deadline = Instant::now() + CLUSTER_WAIT;
+    let mut held = Vec::new();
+    let mut rejected = false;
+    loop {
+        let opened_at = Instant::now();
+        // Invalid plaintext would fail the mandatory TLS handshake at once, so send nothing.
+        let stream = TcpStream::connect(address)?;
+        stream.set_nonblocking(true)?;
+        held.push((opened_at, stream));
+        held.retain(|(opened_at, stream)| {
+            let open = matches!(
+                stream.peek(&mut [0]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock
+            );
+            // A worker keeps an idle connection for the whole handshake deadline.
+            rejected |= !open && opened_at.elapsed() < RAFT_TLS_HANDSHAKE_TIMEOUT;
+            open
+        });
+        let progress = node.progress()?;
+        if rejected
+            && progress.raft_rpc_active_connections == active
+            && progress.raft_rpc_queued_connections == queued
+        {
+            return Ok(held
+                .into_iter()
+                .map(|(_opened_at, stream)| stream)
+                .collect());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Raft RPC queue did not saturate at bounded limits: rejected={rejected} {progress:?}"
+            )
+            .into());
+        }
+    }
 }
 
 fn wait_for_raft_rpc_load_at_most(
@@ -1634,7 +1651,9 @@ fn wait_for_cluster(
         node,
         "cluster membership/leader did not converge",
         |progress| {
-            progress.voters == *expected_voters && progress.current_leader == Some(expected_leader)
+            progress.voters == *expected_voters
+                && !progress.joint
+                && progress.current_leader == Some(expected_leader)
         },
     )
     .map(|_| ())

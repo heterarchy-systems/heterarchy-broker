@@ -167,7 +167,7 @@ impl RunningTcpCluster {
         let service =
             BrokerApplicationService::new(wrap_leader(node_one), BrokerCapacityPolicy::default());
         let dispatcher = BrokerRequestDispatcher::new(service);
-        let state_owner = StateOwnerHandle::spawn(dispatcher, max_inflight_requests)?;
+        let (state_owner, _thread) = StateOwnerHandle::spawn(dispatcher, max_inflight_requests)?;
         let server = TcpBrokerServer::bind(
             BrokerServerConfig {
                 address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1421,7 +1421,7 @@ fn wait_for_cluster(
     leader: u64,
 ) -> Result<(), Box<dyn Error>> {
     poll_progress(node, "cluster did not converge", |progress| {
-        progress.voters == *voters && progress.current_leader == Some(leader)
+        progress.voters == *voters && !progress.joint && progress.current_leader == Some(leader)
     })
 }
 

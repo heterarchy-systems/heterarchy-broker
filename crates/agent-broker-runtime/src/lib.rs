@@ -19,4 +19,5 @@ pub use state_owner::{StateOwnerHandle, StateOwnerLoad};
 pub use state_process_lock::BrokerStateProcessLock;
 pub use tcp_server::{
     BrokerBindPolicy, BrokerServerConfig, BrokerServerLoad, BrokerServerObserver, TcpBrokerServer,
+    join_until,
 };

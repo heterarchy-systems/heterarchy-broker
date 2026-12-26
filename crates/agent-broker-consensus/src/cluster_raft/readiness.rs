@@ -29,6 +29,9 @@ pub struct ClusterRaftProgress {
     pub broker_revision: Revision,
     pub current_leader: Option<AgentBrokerRaftNodeId>,
     pub voters: BTreeSet<AgentBrokerRaftNodeId>,
+    /// Two voter sets are in force until an unfinished membership change completes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub joint: bool,
     pub learners: BTreeSet<AgentBrokerRaftNodeId>,
 }
 

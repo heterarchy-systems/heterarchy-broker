@@ -276,6 +276,7 @@ mod tests {
             broker_revision: Revision::default(),
             current_leader: Some(1),
             voters: BTreeSet::from([1, 2, 3]),
+            joint: false,
             learners: BTreeSet::new(),
         })
     }

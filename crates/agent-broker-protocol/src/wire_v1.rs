@@ -14,9 +14,7 @@ pub use decode::{
 };
 pub(crate) use encode::{request_payload, response_object};
 
-pub use encode::{
-    encode_request, encode_request_with_limit, encode_response, encode_response_with_limit,
-};
+pub use encode::{encode_request, encode_request_with_limit, encode_response_with_limit};
 
 /// Default protocol-v1 NDJSON frame limit.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 128 * 1024;

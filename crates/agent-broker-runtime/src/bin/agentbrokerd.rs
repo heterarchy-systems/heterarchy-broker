@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_broker_application::{BrokerApplicationService, ConsensusAdapter};
 use agent_broker_client::{BrokerClient, BrokerClientConfig};
@@ -21,7 +21,7 @@ use agent_broker_protocol::BrokerRequestDispatcher;
 use agent_broker_runtime::{
     BrokerBindPolicy, BrokerServerConfig, BrokerStateProcessLock, MaintenancePolicy,
     OperationsObserver, OperationsServer, OperationsServerConfig, StateOwnerHandle,
-    TcpBrokerServer, spawn_maintenance,
+    TcpBrokerServer, join_until, spawn_maintenance,
 };
 use agent_broker_storage::{JournalCompactionPolicy, JournaledBrokerStateRepository};
 use clap::{Args, Parser, Subcommand};
@@ -269,22 +269,21 @@ where
     let initial_revision = consensus.revision();
     let service = BrokerApplicationService::new(consensus, BrokerCapacityPolicy::default());
     let dispatcher = BrokerRequestDispatcher::new(service);
-    let state_owner = StateOwnerHandle::spawn(dispatcher, args.max_inflight_requests)?;
+    let (state_owner, state_owner_thread) =
+        StateOwnerHandle::spawn(dispatcher, args.max_inflight_requests)?;
     let bind_policy = if args.container_bridge_bind {
         BrokerBindPolicy::ContainerBridge
     } else {
         BrokerBindPolicy::LocalOnly
     };
-    let server = TcpBrokerServer::bind_with_policy(
-        BrokerServerConfig {
-            address: SocketAddr::new(args.host, args.port),
-            max_frame_bytes: args.max_frame_bytes,
-            max_connections: args.max_connections,
-            ..BrokerServerConfig::default()
-        },
-        state_owner.clone(),
-        bind_policy,
-    )?;
+    let server_config = BrokerServerConfig {
+        address: SocketAddr::new(args.host, args.port),
+        max_frame_bytes: args.max_frame_bytes,
+        max_connections: args.max_connections,
+        ..BrokerServerConfig::default()
+    };
+    let server =
+        TcpBrokerServer::bind_with_policy(server_config, state_owner.clone(), bind_policy)?;
     let operations_server = OperationsServer::bind(
         OperationsServerConfig {
             address: SocketAddr::new(args.host, args.operations_port),
@@ -324,11 +323,16 @@ where
     let server_result = server.serve_until(stop.as_ref());
     stop.store(true, Ordering::Release);
     maintenance.thread().unpark();
-    let maintenance_result = maintenance.join();
     let operations_result = operations.join();
+    // The state owner stops once the server and maintenance have dropped their handles to it.
+    drop(server);
+    let deadline = Instant::now() + server_config.connection_io_timeout;
+    let maintenance_result = join_until(maintenance, deadline);
+    let state_owner_result = join_until(state_owner_thread, deadline);
     server_result?;
-    maintenance_result.map_err(|_| "maintenance thread panicked")?;
     operations_result.map_err(|_| "operations server thread panicked")??;
+    maintenance_result?;
+    state_owner_result?;
     Ok(())
 }
 

@@ -33,7 +33,7 @@ fn state_owner() -> Result<(StateOwnerHandle, TempDir), Box<dyn Error>> {
     );
     let consensus = StandaloneConsensusAdapter::new(repository)?;
     let service = BrokerApplicationService::new(consensus, BrokerCapacityPolicy::default());
-    let owner = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 16)?;
+    let (owner, _thread) = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 16)?;
     Ok((owner, directory))
 }
 
@@ -303,7 +303,7 @@ fn non_leader_maintenance_tick_skips_without_submitting_mutations() -> Result<()
         },
         BrokerCapacityPolicy::default(),
     );
-    let owner = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 4)?;
+    let (owner, _thread) = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 4)?;
     let policy = MaintenancePolicy::new(1_000, 1_000, 100, 1, 1, 1, 1)?;
 
     let result = owner.run_maintenance(policy, TimestampMs::new(10_000))?;

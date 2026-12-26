@@ -184,7 +184,8 @@ impl OperationsServer {
             .map_err(|error| RuntimeError::io("operations TCP local address read failed", error))
     }
 
-    /// Serve bounded read-only operations connections until `stop` is set.
+    /// Serve bounded read-only operations connections until `stop` is set, then close them and wait
+    /// up to `connection_io_timeout` for their threads.
     ///
     /// # Errors
     ///
@@ -197,6 +198,7 @@ impl OperationsServer {
             stop,
             &Arc::new(AtomicUsize::new(0)),
             config.max_connections,
+            config.connection_io_timeout,
             "agent-broker-operations-connection",
             move |stream| handle_operations_connection(stream, &observer, config),
         )
@@ -205,11 +207,11 @@ impl OperationsServer {
 }
 
 fn handle_operations_connection(
-    stream: TcpStream,
+    stream: &TcpStream,
     observer: &OperationsObserver,
     config: OperationsServerConfig,
 ) -> Result<(), RuntimeError> {
-    configure_connection(&stream, config.connection_io_timeout)?;
+    configure_connection(stream, config.connection_io_timeout)?;
     let mut reader = BufReader::new(stream);
     let response = match read_request_frame(&mut reader, config.max_frame_bytes)? {
         FrameRead::Eof => return Ok(()),

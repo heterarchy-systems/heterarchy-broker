@@ -444,9 +444,22 @@ pub fn apply_journal_mutation(
     }
 
     let mut candidate = checkpoint.clone();
+    candidate.command_session_owners.clear();
+    merge_mutation(&mut candidate, mutation.clone(), standalone_commit_position)?;
+    BrokerStateMachine::from_checkpoint(candidate)?;
+    // The merge cannot fail now: the copy above accepted the same mutation.
+    merge_mutation(checkpoint, mutation, standalone_commit_position)?;
+    Ok(true)
+}
+
+fn merge_mutation(
+    checkpoint: &mut BrokerCheckpoint,
+    mutation: DomainJournalMutation,
+    standalone_commit_position: u64,
+) -> Result<(), StorageError> {
     for namespace in mutation.namespaces {
         upsert(
-            &mut candidate.namespaces,
+            &mut checkpoint.namespaces,
             namespace,
             "namespace",
             |item| &item.namespace_id,
@@ -455,7 +468,7 @@ pub fn apply_journal_mutation(
     }
     for group in mutation.groups {
         upsert(
-            &mut candidate.groups,
+            &mut checkpoint.groups,
             group,
             "Consumer Group",
             |item| &item.group_id,
@@ -464,7 +477,7 @@ pub fn apply_journal_mutation(
     }
     for task in mutation.tasks {
         upsert(
-            &mut candidate.tasks,
+            &mut checkpoint.tasks,
             task,
             "task",
             |item| &item.task_id,
@@ -472,21 +485,17 @@ pub fn apply_journal_mutation(
         )?;
     }
     for fence in mutation.authority_fences {
-        upsert_authority_fence(&mut candidate.authority_fences, fence)?;
+        upsert_authority_fence(&mut checkpoint.authority_fences, fence)?;
     }
     let deleted = mutation.deleted_tasks.into_iter().collect::<BTreeSet<_>>();
-    candidate
+    checkpoint
         .tasks
         .retain(|task| !deleted.contains(&task.task_id));
-    candidate.term = mutation.term;
-    candidate.revision = mutation.revision;
-    candidate.standalone_commit_position = standalone_commit_position;
-    sort_checkpoint(&mut candidate);
-    let mut domain_checkpoint = candidate.clone();
-    domain_checkpoint.command_session_owners.clear();
-    BrokerStateMachine::from_checkpoint(domain_checkpoint)?;
-    *checkpoint = candidate;
-    Ok(true)
+    checkpoint.term = mutation.term;
+    checkpoint.revision = mutation.revision;
+    checkpoint.standalone_commit_position = standalone_commit_position;
+    sort_checkpoint(checkpoint);
+    Ok(())
 }
 
 fn apply_command_session_owner_transition(
@@ -521,20 +530,21 @@ fn apply_command_session_owner_transition(
     )?;
     validate_owner_transition_shape(checkpoint, current, &transition)?;
 
-    let mut candidate = checkpoint.clone();
+    let mut domain_checkpoint = checkpoint.clone();
+    domain_checkpoint.command_session_owners.clear();
+    domain_checkpoint.standalone_commit_position = next_commit_position;
+    BrokerStateMachine::from_checkpoint(domain_checkpoint)?;
     if let Some(index) = current_index {
-        candidate.command_session_owners[index] = transition.next_owner;
+        checkpoint.command_session_owners[index] = transition.next_owner;
     } else {
-        candidate.command_session_owners.push(transition.next_owner);
+        checkpoint
+            .command_session_owners
+            .push(transition.next_owner);
     }
-    candidate
+    checkpoint
         .command_session_owners
         .sort_by(|left, right| left.session_id.cmp(&right.session_id));
-    candidate.standalone_commit_position = next_commit_position;
-    let mut domain_checkpoint = candidate.clone();
-    domain_checkpoint.command_session_owners.clear();
-    BrokerStateMachine::from_checkpoint(domain_checkpoint)?;
-    *checkpoint = candidate;
+    checkpoint.standalone_commit_position = next_commit_position;
     Ok(true)
 }
 

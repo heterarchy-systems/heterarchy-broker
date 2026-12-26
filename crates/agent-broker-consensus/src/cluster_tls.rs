@@ -158,6 +158,13 @@ impl LoadedClusterRaftTls {
     ) -> Option<&CertificateDer<'static>> {
         self.pinned_peer_certificates.get(&node_id)
     }
+
+    #[must_use]
+    pub(crate) fn is_pinned(&self, certificate: &CertificateDer<'_>) -> bool {
+        self.pinned_peer_certificates
+            .values()
+            .any(|pinned| pinned == certificate)
+    }
 }
 
 pub(crate) fn peer_server_name(

@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 async = ["dep:tokio"]
+test-support = ["agent-broker-protocol/test-support"]
 
 [dependencies]
 agent-broker-application = { path = "../agent-broker-application" }

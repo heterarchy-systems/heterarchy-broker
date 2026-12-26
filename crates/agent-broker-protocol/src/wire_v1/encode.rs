@@ -154,16 +154,7 @@ fn complete_payload(request: &CompleteTaskRequest) -> Value {
 /// # Errors
 ///
 /// Returns [`ProtocolCodecError`] if an error message is unbounded, serialization fails, or the
-/// encoded response exceeds the default frame bound.
-pub fn encode_response(response: &BrokerResponse) -> Result<Vec<u8>, ProtocolCodecError> {
-    encode_response_with_limit(response, DEFAULT_MAX_FRAME_BYTES)
-}
-
-/// Encode one typed Broker response using an explicit frame limit.
-///
-/// # Errors
-///
-/// Returns [`ProtocolCodecError`] under the same conditions as [`encode_response`].
+/// encoded response exceeds the frame limit.
 pub fn encode_response_with_limit(
     response: &BrokerResponse,
     max_frame_bytes: usize,

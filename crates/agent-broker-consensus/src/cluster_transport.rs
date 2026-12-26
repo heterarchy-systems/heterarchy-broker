@@ -17,6 +17,7 @@ use openraft::raft::{
 };
 use openraft::storage::Snapshot;
 use openraft::{BasicNode, SnapshotMeta, Vote};
+use rustls::pki_types::CertificateDer;
 use rustls::{ClientConnection, ServerConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 
@@ -127,7 +128,7 @@ impl RaftNetwork<AgentBrokerRaftTypeConfig> for TcpRaftNetwork {
         &mut self,
         vote: Vote<AgentBrokerRaftNodeId>,
         snapshot: Snapshot<AgentBrokerRaftTypeConfig>,
-        _cancel: impl Future<Output = ReplicationClosed> + openraft::OptionalSend + 'static,
+        cancel: impl Future<Output = ReplicationClosed> + openraft::OptionalSend + 'static,
         _option: RPCOption,
     ) -> Result<
         SnapshotResponse<AgentBrokerRaftNodeId>,
@@ -139,11 +140,11 @@ impl RaftNetwork<AgentBrokerRaftTypeConfig> for TcpRaftNetwork {
             meta: snapshot.meta,
             data_len: data.len() as u64,
         };
-        let response = self
-            .call(request, data, RPC_IO_TIMEOUT)
-            .await
-            .map_err(|error| StreamingError::Unreachable(Unreachable::new(&error)))?;
-        match response {
+        let response = tokio::select! {
+            closed = cancel => return Err(StreamingError::Closed(closed)),
+            response = self.call(request, data, RPC_IO_TIMEOUT) => response,
+        };
+        match response.map_err(|error| StreamingError::Unreachable(Unreachable::new(&error)))? {
             ClusterRpcResponse::FullSnapshot(Ok(response)) => Ok(response),
             ClusterRpcResponse::FullSnapshot(Err(error)) => Err(StreamingError::RemoteError(
                 RemoteError::new_with_node(self.target, self.node.clone(), error),
@@ -160,8 +161,8 @@ impl RaftNetwork<AgentBrokerRaftTypeConfig> for TcpRaftNetwork {
 }
 
 impl TcpRaftNetwork {
-    /// Exchange one RPC on a fresh mTLS connection. `snapshot` is empty unless the request is a
-    /// `FullSnapshot` header.
+    /// Exchange one RPC on a fresh mTLS connection, which is shut down when this future is dropped.
+    /// `snapshot` is empty unless the request is a `FullSnapshot` header.
     async fn call(
         &self,
         request: ClusterRpcRequest,
@@ -169,14 +170,28 @@ impl TcpRaftNetwork {
         io_timeout: Duration,
     ) -> io::Result<ClusterRpcResponse> {
         let network = self.clone();
+        let mut stream = tokio::task::spawn_blocking(move || {
+            connect_tls_peer(&network.node.addr, network.target, io_timeout, &network.tls)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let _shutdown = ShutdownOnDrop(stream.sock.try_clone()?);
+        let source_node_id = self.source_node_id;
         tokio::task::spawn_blocking(move || {
-            let mut stream =
-                connect_tls_peer(&network.node.addr, network.target, io_timeout, &network.tls)?;
-            write_request(&mut stream, network.source_node_id, &request, &snapshot)?;
+            write_request(&mut stream, source_node_id, &request, &snapshot)?;
             serde_json::from_slice(&read_frame(&mut stream)?).map_err(invalid_data)
         })
         .await
         .map_err(io::Error::other)?
+    }
+}
+
+/// Wakes the blocking thread of a cancelled RPC out of its socket read or write.
+struct ShutdownOnDrop(TcpStream);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        let _shutdown_result = self.0.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -487,6 +502,14 @@ fn accept_tls_peer(
     let mut connection = ServerConnection::new(tls.server_config())
         .map_err(|_error| io::Error::other("Raft TLS server configuration failed"))?;
     complete_tls_handshake(&mut connection, &mut socket)?;
+    // The handshake accepts any certificate the cluster CA signed. Refuse one that no node pinned
+    // before reading a frame whose length the peer chooses.
+    if !tls.is_pinned(leaf_certificate(connection.peer_certificates())?) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Raft TLS peer certificate is not pinned for any configured node",
+        ));
+    }
     socket.set_read_timeout(Some(RPC_IO_TIMEOUT))?;
     socket.set_write_timeout(Some(RPC_IO_TIMEOUT))?;
     Ok(StreamOwned::new(connection, socket))
@@ -523,21 +546,29 @@ fn complete_tls_handshake<Side: rustls::SideData>(
 fn verify_peer_certificate(
     tls: &LoadedClusterRaftTls,
     node_id: AgentBrokerRaftNodeId,
-    peer_certificates: Option<&[rustls::pki_types::CertificateDer<'_>]>,
+    peer_certificates: Option<&[CertificateDer<'_>]>,
 ) -> io::Result<()> {
     let denied = |message| io::Error::new(io::ErrorKind::PermissionDenied, message);
     let pinned = tls
         .pinned_peer_certificate(node_id)
         .ok_or_else(|| denied("Raft TLS peer identity is unknown"))?;
-    let actual = peer_certificates
-        .and_then(<[_]>::first)
-        .ok_or_else(|| denied("Raft TLS peer certificate is missing"))?;
-    if pinned.as_ref() != actual.as_ref() {
+    if pinned != leaf_certificate(peer_certificates)? {
         return Err(denied(
             "Raft TLS peer certificate does not match configured node identity",
         ));
     }
     Ok(())
+}
+
+fn leaf_certificate<'a>(
+    peer_certificates: Option<&'a [CertificateDer<'a>]>,
+) -> io::Result<&'a CertificateDer<'a>> {
+    peer_certificates.and_then(<[_]>::first).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Raft TLS peer certificate is missing",
+        )
+    })
 }
 
 fn connect_peer(address: &str, timeout: Duration) -> io::Result<TcpStream> {
@@ -688,21 +719,24 @@ fn invalid_data(error: impl std::error::Error + Send + Sync + 'static) -> io::Er
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read};
+    use std::io::{self, Cursor, Read};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::Duration;
 
     #[cfg(target_os = "macos")]
     use std::process::Command;
 
-    use openraft::network::RPCOption;
+    use openraft::error::{ReplicationClosed, StreamingError};
+    use openraft::network::{RPCOption, RaftNetwork};
+    use openraft::storage::Snapshot;
     use openraft::{BasicNode, SnapshotMeta, Vote};
 
     use super::{
-        ClusterRpcEnvelope, ClusterRpcRequest, is_retryable_accept_error, read_frame,
-        read_snapshot_body_into, verify_peer_certificate, write_request,
+        ClusterRpcEnvelope, ClusterRpcRequest, TcpRaftNetwork, accept_tls_peer, connect_tls_peer,
+        is_retryable_accept_error, read_frame, read_snapshot_body_into, verify_peer_certificate,
+        write_request,
     };
     use crate::cluster_tls::{ClusterRaftTlsConfig, read_certificates};
 
@@ -760,6 +794,79 @@ mod tests {
             assert!(verify_peer_certificate(&tls, node_id, presented).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_ca_signed_certificate_nobody_pinned_is_refused_before_any_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        tls_fixture::write_cluster_tls_fixture(directory.path(), &[1, 2, 3, 4])?;
+        let config = ClusterRaftTlsConfig::new(directory.path())?;
+        let server_tls = config.load(1, 1..=3)?;
+        let stranger_tls = config.load(4, 1..=4)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?.to_string();
+
+        // The stranger never sends a frame, so a server that waited for one would time out instead.
+        let stranger = thread::spawn(move || {
+            connect_tls_peer(&address, 1, super::RPC_IO_TIMEOUT, &stranger_tls)
+        });
+        let refused = accept_tls_peer(listener.accept()?.0, &server_tls);
+
+        assert_eq!(
+            refused.err().map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert!(stranger.join().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_snapshot_closes_its_blocked_connection() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        tls_fixture::write_cluster_tls_fixture(directory.path(), &[1, 2])?;
+        let config = ClusterRaftTlsConfig::new(directory.path())?;
+        let peer_tls = config.load(2, 1..=2)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut network = TcpRaftNetwork {
+            target: 2,
+            node: BasicNode::new(listener.local_addr()?),
+            source_node_id: 1,
+            tls: Arc::new(config.load(1, 1..=2)?),
+        };
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let (returned_sender, returned) = mpsc::sync_channel(1);
+        let peer = thread::spawn(move || -> io::Result<()> {
+            let stream = accept_tls_peer(listener.accept()?.0, &peer_tls)?;
+            // Nothing past the first byte is read, so the sender blocks in a socket write.
+            stream.sock.peek(&mut [0])?;
+            let _ = cancel.send(());
+            returned.recv().map_err(io::Error::other)?;
+            let mut socket = stream.sock;
+            let received = io::copy(&mut socket, &mut io::sink())?;
+            assert!(received < LARGE_SNAPSHOT_BYTES as u64);
+            Ok(())
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let result = runtime.block_on(network.full_snapshot(
+            Vote::new(1, 1),
+            Snapshot {
+                meta: SnapshotMeta::default(),
+                snapshot: Box::new(Cursor::new(vec![0xA5_u8; LARGE_SNAPSHOT_BYTES])),
+            },
+            async move {
+                let _ = cancelled.await;
+                ReplicationClosed::new("test cancellation")
+            },
+            RPCOption::new(super::RPC_IO_TIMEOUT),
+        ));
+        assert!(matches!(result, Err(StreamingError::Closed(_))));
+        returned_sender.send(())?;
+        join_io_thread(peer, "snapshot peer thread panicked")
     }
 
     #[test]

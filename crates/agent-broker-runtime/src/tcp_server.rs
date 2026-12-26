@@ -1,9 +1,9 @@
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use agent_broker_application::{BrokerError, BrokerErrorCode, BrokerErrorDisposition};
 use agent_broker_consensus::{is_accept_resource_exhaustion, is_retryable_accept_error};
@@ -189,7 +189,8 @@ impl TcpBrokerServer {
         self.observer.clone()
     }
 
-    /// Serve connections until the supplied stop flag becomes true.
+    /// Serve connections until the supplied stop flag becomes true, then close them and wait up to
+    /// `connection_io_timeout` for their threads.
     ///
     /// # Errors
     ///
@@ -205,6 +206,7 @@ impl TcpBrokerServer {
             stop,
             &self.observer.active_connections,
             config.max_connections,
+            config.connection_io_timeout,
             "agent-broker-connection",
             move |stream| handle_connection(stream, &state_owner, &fallback_request_id, config),
         )
@@ -212,15 +214,73 @@ impl TcpBrokerServer {
     }
 }
 
+/// The socket of a connection that is still being served, and its thread.
+type Connection = (Weak<TcpStream>, JoinHandle<()>);
+
 /// Accept connections until `stop` is set, running each on its own thread and closing any beyond
-/// `max_connections`.
+/// `max_connections`. Before returning, close the open ones and wait up to `join_timeout` for their
+/// threads.
 pub(crate) fn serve_connections(
     listener: &TcpListener,
     stop: &AtomicBool,
     active: &Arc<AtomicUsize>,
     max_connections: usize,
+    join_timeout: Duration,
     thread_name: &'static str,
-    handle: impl Fn(TcpStream) -> Result<(), RuntimeError> + Clone + Send + 'static,
+    handle: impl Fn(&TcpStream) -> Result<(), RuntimeError> + Clone + Send + 'static,
+) -> io::Result<()> {
+    let mut connections = Vec::new();
+    let result = accept_connections(
+        listener,
+        stop,
+        active,
+        max_connections,
+        thread_name,
+        &handle,
+        &mut connections,
+    );
+    for (stream, _thread) in &connections {
+        if let Some(stream) = stream.upgrade() {
+            let _shutdown_result = stream.shutdown(Shutdown::Both);
+        }
+    }
+    let deadline = Instant::now() + join_timeout;
+    for (_stream, thread) in connections {
+        if let Err(error) = join_until(thread, deadline) {
+            eprintln!("agentbrokerd {thread_name} shutdown failed: {error}");
+        }
+    }
+    result
+}
+
+/// Join a stopping thread, abandoning it to process exit at `deadline`.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError`] when the thread panicked or was still running at the deadline.
+pub fn join_until(thread: JoinHandle<()>, deadline: Instant) -> Result<(), RuntimeError> {
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            return Err(RuntimeError::io(
+                "Broker thread join failed",
+                io::Error::new(io::ErrorKind::TimedOut, "still running at the deadline"),
+            ));
+        }
+        thread::sleep(ACCEPT_POLL_INTERVAL);
+    }
+    thread
+        .join()
+        .map_err(|_| RuntimeError::io("Broker thread join failed", io::Error::other("panicked")))
+}
+
+fn accept_connections(
+    listener: &TcpListener,
+    stop: &AtomicBool,
+    active: &Arc<AtomicUsize>,
+    max_connections: usize,
+    thread_name: &'static str,
+    handle: &(impl Fn(&TcpStream) -> Result<(), RuntimeError> + Clone + Send + 'static),
+    connections: &mut Vec<Connection>,
 ) -> io::Result<()> {
     let mut exhausted = false;
     while !stop.load(Ordering::Acquire) {
@@ -232,15 +292,20 @@ pub(crate) fn serve_connections(
                 if previous >= max_connections {
                     continue;
                 }
+                connections.retain(|(_stream, thread)| !thread.is_finished());
+                let stream = Arc::new(stream);
+                let open_stream = Arc::downgrade(&stream);
                 let handle = handle.clone();
-                thread::Builder::new()
-                    .name(thread_name.to_owned())
-                    .spawn(move || {
-                        let _guard = guard;
-                        if let Err(error) = handle(stream) {
-                            eprintln!("agentbrokerd {thread_name} failed: {error}");
-                        }
-                    })?;
+                let thread =
+                    thread::Builder::new()
+                        .name(thread_name.to_owned())
+                        .spawn(move || {
+                            let _guard = guard;
+                            if let Err(error) = handle(&stream) {
+                                eprintln!("agentbrokerd {thread_name} failed: {error}");
+                            }
+                        })?;
+                connections.push((open_stream, thread));
             }
             Err(error) if is_retryable_accept_error(&error) => {
                 if !exhausted && is_accept_resource_exhaustion(&error) {
@@ -280,13 +345,13 @@ pub(crate) enum FrameRead {
 }
 
 fn handle_connection(
-    stream: TcpStream,
+    stream: &TcpStream,
     state_owner: &StateOwnerHandle,
     fallback_request_id: &RequestId,
     config: BrokerServerConfig,
 ) -> Result<(), RuntimeError> {
     let max_frame_bytes = config.max_frame_bytes;
-    configure_connection(&stream, config.connection_io_timeout)?;
+    configure_connection(stream, config.connection_io_timeout)?;
     let mut reader = BufReader::new(stream);
     loop {
         let invalid_request = |message: String| {
@@ -370,7 +435,7 @@ pub(crate) fn configure_connection(
 }
 
 pub(crate) fn read_request_frame(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut impl BufRead,
     max_frame_bytes: usize,
 ) -> Result<FrameRead, RuntimeError> {
     let mut frame = Vec::new();
@@ -394,7 +459,7 @@ pub(crate) fn read_request_frame(
     }
 }
 
-pub(crate) fn write_frame(stream: &mut TcpStream, frame: &[u8]) -> Result<(), RuntimeError> {
+pub(crate) fn write_frame(stream: &mut impl Write, frame: &[u8]) -> Result<(), RuntimeError> {
     stream
         .write_all(frame)
         .map_err(|error| RuntimeError::io("Broker response write failed", error))?;
@@ -405,10 +470,69 @@ pub(crate) fn write_frame(stream: &mut TcpStream, frame: &[u8]) -> Result<(), Ru
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use std::net::{TcpListener, TcpStream};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-    use super::{BufReader, configure_connection, read_request_frame};
+    use super::{BufReader, configure_connection, read_request_frame, serve_connections};
+
+    #[test]
+    fn stopping_closes_idle_connections_and_abandons_a_stuck_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const JOIN_TIMEOUT: Duration = Duration::from_millis(200);
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let (entered_sender, entered) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocked = Arc::new(Mutex::new(blocked));
+        let server = {
+            let (stop, active) = (Arc::clone(&stop), Arc::clone(&active));
+            thread::spawn(move || {
+                serve_connections(
+                    &listener,
+                    &stop,
+                    &active,
+                    2,
+                    JOIN_TIMEOUT,
+                    "test-connection",
+                    move |mut stream| {
+                        configure_connection(stream, Duration::from_mins(5))?;
+                        let mut kind = [0];
+                        let _ = stream.read(&mut kind);
+                        let _ = entered_sender.send(());
+                        if kind == *b"s" {
+                            let _ = blocked.lock().map(|blocked| blocked.recv());
+                        } else {
+                            let _ = stream.read(&mut kind);
+                        }
+                        Ok(())
+                    },
+                )
+            })
+        };
+        let mut clients = Vec::new();
+        for kind in [b"s", b"i"] {
+            let mut client = TcpStream::connect(address)?;
+            std::io::Write::write_all(&mut client, kind)?;
+            entered.recv_timeout(Duration::from_secs(10))?;
+            clients.push(client);
+        }
+
+        let stopped_at = Instant::now();
+        stop.store(true, Ordering::Release);
+        server.join().map_err(|_| "server thread panicked")??;
+
+        assert!(stopped_at.elapsed() >= JOIN_TIMEOUT);
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        release.send(())?;
+        Ok(())
+    }
 
     #[test]
     fn idle_connection_read_is_bounded_by_configured_timeout()

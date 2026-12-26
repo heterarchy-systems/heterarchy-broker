@@ -2,8 +2,8 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_broker_application::{
-    BrokerErrorDisposition, BrokerHealth, CommandIdentity, CommandSessionId,
-    CommandSessionOwnerStatus, SessionOwnerEpoch, SessionOwnerInstanceId,
+    BrokerHealth, CommandIdentity, CommandSessionId, CommandSessionOwnerStatus, SessionOwnerEpoch,
+    SessionOwnerInstanceId,
 };
 use agent_broker_domain::results::{
     ConsumerGroupResult, HeartbeatResult, NamespaceResult, TaskClaimResult, TaskCompletedResult,
@@ -23,16 +23,13 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
 
+use crate::ClientError;
 use crate::client::{
     BrokerClientConfig, ClaimInput, CompleteInput, RenewInput, consumer_group_result,
     health_result, heartbeat_result, namespace_result, task_claim_result, task_completed_result,
     task_lease_renewed_result, task_published_result,
 };
-use crate::exchange::{self, Exchange, outcome};
-use crate::{
-    AsyncDurableClientSessionStore, ClientError, ClientSessionStoreError, DurableExecutionError,
-    DurableRetryPolicy, ReservedCommand,
-};
+use crate::exchange::{self, Exchange};
 
 /// Native-Tokio Broker client.
 ///
@@ -68,23 +65,6 @@ impl AsyncBrokerClient {
     /// Returns transport/protocol/Broker errors with the same classification as the sync client.
     pub async fn execute(&self, request: &BrokerRequest) -> Result<SuccessPayload, ClientError> {
         self.run(&exchange::legacy(
-            request,
-            self.config.max_response_frame_bytes,
-        )?)
-        .await
-    }
-
-    /// Execute one protocol-v2 identified mutation without automatic retry.
-    ///
-    /// # Errors
-    /// Returns transport/protocol/Broker errors with caller-owned command identity preserved.
-    pub async fn execute_identified(
-        &self,
-        identity: &CommandIdentity,
-        request: &BrokerRequest,
-    ) -> Result<SuccessPayload, ClientError> {
-        self.run(&exchange::identified(
-            identity,
             request,
             self.config.max_response_frame_bytes,
         )?)
@@ -273,81 +253,6 @@ impl AsyncBrokerClient {
             self.config.max_response_frame_bytes,
         )?)
         .await
-    }
-
-    /// Reserve and execute one protocol-v3 mutation using an async facade over the durable store.
-    ///
-    /// Filesystem locking/fsync remains on Tokio's blocking pool; every Broker network attempt is
-    /// native async and exact-frame retry semantics match the synchronous durable client.
-    ///
-    /// # Errors
-    /// Returns durable reservation/acknowledgment failures or the final Broker/client outcome.
-    pub async fn execute_durable(
-        &self,
-        store: &AsyncDurableClientSessionStore,
-        request: BrokerRequest,
-        policy: DurableRetryPolicy,
-    ) -> Result<SuccessPayload, DurableExecutionError> {
-        let reserved = store.reserve_command(request).await?;
-        self.execute_reserved_durable(store, &reserved, policy)
-            .await
-    }
-
-    /// Retry the exact in-flight command recovered from async durable local state.
-    ///
-    /// # Errors
-    /// Returns durable state failures or the final Broker/client outcome.
-    pub async fn recover_durable_in_flight(
-        &self,
-        store: &AsyncDurableClientSessionStore,
-        policy: DurableRetryPolicy,
-    ) -> Result<SuccessPayload, DurableExecutionError> {
-        let reserved = store.in_flight().await?.ok_or_else(|| {
-            ClientSessionStoreError::InvalidState(
-                "cannot recover durable execution without an in-flight command".to_owned(),
-            )
-        })?;
-        self.execute_reserved_durable(store, &reserved, policy)
-            .await
-    }
-
-    async fn execute_reserved_durable(
-        &self,
-        store: &AsyncDurableClientSessionStore,
-        reserved: &ReservedCommand,
-        policy: DurableRetryPolicy,
-    ) -> Result<SuccessPayload, DurableExecutionError> {
-        let mut remaining = policy.max_attempts().get();
-        loop {
-            remaining -= 1;
-            let error = match self
-                .execute_owned(reserved.identity(), reserved.request())
-                .await
-            {
-                Ok(payload) => {
-                    store
-                        .acknowledge_in_flight_outcome(reserved.identity().clone())
-                        .await?;
-                    return Ok(payload);
-                }
-                Err(error) => error,
-            };
-            match outcome(&error) {
-                Some(BrokerErrorDisposition::Committed) => {
-                    store
-                        .acknowledge_in_flight_outcome(reserved.identity().clone())
-                        .await?;
-                }
-                Some(BrokerErrorDisposition::Rejected) => {
-                    store
-                        .release_rejected_in_flight(reserved.identity().clone())
-                        .await?;
-                }
-                Some(BrokerErrorDisposition::Unknown) if remaining > 0 => continue,
-                Some(BrokerErrorDisposition::Unknown) | None => {}
-            }
-            return Err(error.into());
-        }
     }
 
     /// Read current Broker health.

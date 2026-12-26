@@ -1,11 +1,12 @@
+#[cfg(feature = "test-support")]
+mod test_support;
+
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use agent_broker_application::{
-    BrokerErrorDisposition, BrokerHealth, CommandIdentity, CommandSessionId, SessionOwnerEpoch,
-    SessionOwnerInstanceId,
+    BrokerHealth, CommandIdentity, CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
 use agent_broker_domain::results::{
     ConsumerGroupResult, HeartbeatResult, MutationMetadata, NamespaceResult, TaskClaimResult,
@@ -24,33 +25,17 @@ use agent_broker_protocol::{
     RenewTaskLeaseRequest, RequestId, SuccessPayload,
 };
 
-use crate::exchange::{self, Exchange, invalid_request, outcome};
-use crate::session_store::{DurableClientSessionStore, ReservedCommand};
-use crate::{ClientError, ClientSessionStoreError, DurableExecutionError};
+#[cfg(feature = "test-support")]
+pub use test_support::{DurableExecutionError, DurableRetryPolicy};
+
+use crate::ClientError;
+use crate::exchange::{self, Exchange, invalid_request};
 
 const DEFAULT_MAX_RESPONSE_FRAME_BYTES: usize = 128 * 1024;
 const MIN_FRAME_BYTES: usize = 4_096;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const DEFAULT_PORT: u16 = 8_811;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Explicit bound for synchronous exact-identity retries using a durable protocol-v3 session.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct DurableRetryPolicy {
-    max_attempts: NonZeroUsize,
-}
-
-impl DurableRetryPolicy {
-    #[must_use]
-    pub const fn new(max_attempts: NonZeroUsize) -> Self {
-        Self { max_attempts }
-    }
-
-    #[must_use]
-    pub const fn max_attempts(self) -> NonZeroUsize {
-        self.max_attempts
-    }
-}
 
 /// Connection and response-bound policy for the synchronous Rust Broker client.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -178,9 +163,7 @@ impl CompleteInput {
     }
 }
 
-/// Reusable synchronous protocol-v1/v2/v3 client.
-///
-/// Only the durable protocol-v3 path retries, bounded by the caller's [`DurableRetryPolicy`].
+/// Reusable synchronous protocol-v1/v3 client. No method retries.
 pub struct BrokerClient {
     config: BrokerClientConfig,
     connection: Option<BufReader<TcpStream>>,
@@ -217,91 +200,6 @@ impl BrokerClient {
             request,
             self.config.max_response_frame_bytes,
         )?)
-    }
-
-    /// Send a protocol-v2 mutation with caller-managed durable command identity (no auto-retry).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError`] on invalid request, transport/protocol failure, or Broker error
-    /// (including `COMMIT_OUTCOME_UNKNOWN`).
-    pub fn execute_identified(
-        &mut self,
-        identity: &CommandIdentity,
-        request: &BrokerRequest,
-    ) -> Result<SuccessPayload, ClientError> {
-        self.run(&exchange::identified(
-            identity,
-            request,
-            self.config.max_response_frame_bytes,
-        )?)
-    }
-
-    /// Reserve and execute a protocol-v3 mutation with durable write-ahead state, retrying only
-    /// transport and `UNKNOWN` outcomes up to `policy`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DurableExecutionError`] on store failure or final client/Broker error; unresolved
-    /// ambiguous commands remain persisted for explicit recovery.
-    pub fn execute_durable(
-        &mut self,
-        store: &mut DurableClientSessionStore,
-        request: BrokerRequest,
-        policy: DurableRetryPolicy,
-    ) -> Result<SuccessPayload, DurableExecutionError> {
-        let reserved = store.reserve_command(request)?;
-        self.execute_reserved_durable(store, &reserved, policy)
-    }
-
-    /// Retry the exact in-flight command recovered from a durable session store after process
-    /// restart or previous retry exhaustion.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DurableExecutionError`] when no in-flight command exists, local persistence fails,
-    /// or the bounded exact retry finishes with a client/Broker error.
-    pub fn recover_durable_in_flight(
-        &mut self,
-        store: &mut DurableClientSessionStore,
-        policy: DurableRetryPolicy,
-    ) -> Result<SuccessPayload, DurableExecutionError> {
-        let reserved = store.in_flight()?.ok_or_else(|| {
-            ClientSessionStoreError::InvalidState(
-                "cannot recover durable execution without an in-flight command".to_owned(),
-            )
-        })?;
-        self.execute_reserved_durable(store, &reserved, policy)
-    }
-
-    fn execute_reserved_durable(
-        &mut self,
-        store: &mut DurableClientSessionStore,
-        reserved: &ReservedCommand,
-        policy: DurableRetryPolicy,
-    ) -> Result<SuccessPayload, DurableExecutionError> {
-        let mut remaining = policy.max_attempts.get();
-        loop {
-            remaining -= 1;
-            let error = match self.execute_owned(reserved.identity(), reserved.request()) {
-                Ok(payload) => {
-                    store.acknowledge_in_flight_outcome(reserved.identity())?;
-                    return Ok(payload);
-                }
-                Err(error) => error,
-            };
-            match outcome(&error) {
-                Some(BrokerErrorDisposition::Committed) => {
-                    store.acknowledge_in_flight_outcome(reserved.identity())?;
-                }
-                Some(BrokerErrorDisposition::Rejected) => {
-                    store.release_rejected_in_flight(reserved.identity())?;
-                }
-                Some(BrokerErrorDisposition::Unknown) if remaining > 0 => continue,
-                Some(BrokerErrorDisposition::Unknown) | None => {}
-            }
-            return Err(error.into());
-        }
     }
 
     /// Acquire broker-authoritative ownership for one command session through protocol-v3.
@@ -387,8 +285,7 @@ impl BrokerClient {
     /// Send one owner-aware mutation through protocol-v3.
     ///
     /// The supplied identity must contain the broker-acquired owner epoch and owner-instance ID.
-    /// Sequence advancement and retries remain caller-owned in this low-level method. Use
-    /// [`Self::execute_durable`] only when the caller explicitly opts into durable bounded retry.
+    /// Sequence advancement and retries remain caller-owned.
     ///
     /// # Errors
     ///

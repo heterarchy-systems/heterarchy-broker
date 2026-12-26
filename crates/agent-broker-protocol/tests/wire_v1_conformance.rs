@@ -6,9 +6,10 @@ use agent_broker_domain::{
     TaskObjective, TaskStatus, Term, TimestampMs,
 };
 use agent_broker_protocol::{
-    BrokerRequest, BrokerResponse, ErrorPayload, HealthRequest, MAX_ERROR_MESSAGE_BYTES,
-    ProtocolCodecError, PublishTaskRequest, RequestId, SuccessPayload, decode_request,
-    decode_request_with_limit, encode_request, encode_request_with_limit, encode_response,
+    BrokerRequest, BrokerResponse, DEFAULT_MAX_FRAME_BYTES, ErrorPayload, HealthRequest,
+    MAX_ERROR_MESSAGE_BYTES, ProtocolCodecError, PublishTaskRequest, RequestId, SuccessPayload,
+    decode_request, decode_request_with_limit, encode_request, encode_request_with_limit,
+    encode_response_with_limit,
 };
 
 const REQUEST_CORPUS: &[u8] =
@@ -164,7 +165,10 @@ fn response_encoder_matches_corpus_byte_for_byte() -> Result<(), Box<dyn Error>>
     let responses = reference_responses()?;
     assert_eq!(responses.len(), expected.len());
     for (response, expected_frame) in responses.iter().zip(expected) {
-        assert_eq!(encode_response(response)?, expected_frame);
+        assert_eq!(
+            encode_response_with_limit(response, DEFAULT_MAX_FRAME_BYTES)?,
+            expected_frame
+        );
     }
     Ok(())
 }
@@ -211,7 +215,7 @@ fn codec_enforces_request_response_bounds() -> Result<(), Box<dyn Error>> {
         },
     };
     assert!(matches!(
-        encode_response(&error_response),
+        encode_response_with_limit(&error_response, DEFAULT_MAX_FRAME_BYTES),
         Err(ProtocolCodecError::ErrorMessageTooLarge { .. })
     ));
     Ok(())

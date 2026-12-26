@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use agent_broker_application::{BrokerError, ConsensusAdapter};
 use agent_broker_domain::{ConsumerGroupDirectory, TimestampMs};
@@ -51,7 +51,8 @@ pub struct StateOwnerLoad {
 }
 
 impl StateOwnerHandle {
-    /// Spawn one dedicated state-owner thread around a dispatcher.
+    /// Spawn one dedicated state-owner thread around a dispatcher. The thread ends once every clone
+    /// of the returned handle is dropped.
     ///
     /// # Errors
     ///
@@ -59,7 +60,7 @@ impl StateOwnerHandle {
     pub fn spawn<C>(
         mut dispatcher: BrokerRequestDispatcher<C>,
         max_inflight_requests: usize,
-    ) -> Result<Self, RuntimeError>
+    ) -> Result<(Self, JoinHandle<()>), RuntimeError>
     where
         C: ConsensusAdapter + Send + 'static,
     {
@@ -71,7 +72,7 @@ impl StateOwnerHandle {
         let (sender, receiver) = mpsc::sync_channel::<StateOwnerJob>(max_inflight_requests);
         let load = Arc::new(StateOwnerLoadCounters::default());
         let owner_load = Arc::clone(&load);
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("agent-broker-state-owner".to_owned())
             .spawn(move || {
                 while let Ok(job) = receiver.recv() {
@@ -102,11 +103,12 @@ impl StateOwnerHandle {
                 }
             })
             .map_err(|error| RuntimeError::io("Broker state-owner thread spawn failed", error))?;
-        Ok(Self {
+        let handle = Self {
             sender,
             load,
             capacity: max_inflight_requests,
-        })
+        };
+        Ok((handle, thread))
     }
 
     /// Return instantaneous active/queued work counts for bounded overload and readiness checks.

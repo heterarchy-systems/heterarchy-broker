@@ -40,7 +40,7 @@ fn spawn_test_server(state_path: std::path::PathBuf) -> Result<TestServer, Box<d
     let consensus = StandaloneConsensusAdapter::new(repository)?;
     let service = BrokerApplicationService::new(consensus, BrokerCapacityPolicy::default());
     let dispatcher = BrokerRequestDispatcher::new(service);
-    let state_owner = StateOwnerHandle::spawn(dispatcher, 16)?;
+    let (state_owner, _thread) = StateOwnerHandle::spawn(dispatcher, 16)?;
     let server = TcpBrokerServer::bind(
         BrokerServerConfig {
             address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),

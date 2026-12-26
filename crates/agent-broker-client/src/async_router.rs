@@ -33,7 +33,7 @@ pub struct AsyncStaticClusterRouter {
 }
 
 impl AsyncStaticClusterRouter {
-    /// Construct an async router with the same fail-closed topology constraints as the sync router.
+    /// Construct a router, rejecting an unsafe topology.
     ///
     /// # Errors
     /// Returns a static cluster configuration error for unsafe inputs.

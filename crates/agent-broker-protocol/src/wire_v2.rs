@@ -1,16 +1,20 @@
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
+
 use agent_broker_application::{CommandIdentity, CommandSequence, CommandSessionId};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::wire_v1::{
-    broker_error, decode_request_parts, decode_success_payload, encode_bounded, ensure_frame_limit,
-    invalid_request, object, request_payload, response_object,
+    decode_request_parts, encode_bounded, ensure_frame_limit, invalid_request, response_object,
 };
 use crate::{
     BrokerRequest, BrokerRequestV3, BrokerResponse, Operation, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_V3, ProtocolCodecError, RequestId, ResponseDecodeError, SuccessPayload,
-    decode_request_v3_with_limit, decode_request_with_limit,
+    PROTOCOL_VERSION_V3, ProtocolCodecError, RequestId, decode_request_v3_with_limit,
+    decode_request_with_limit,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::{decode_response_v2_for_operation_with_limit, encode_identified_request};
 
 pub const PROTOCOL_VERSION_V2: u32 = 2;
 
@@ -114,40 +118,13 @@ struct RequestEnvelopeV2 {
     payload: Value,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResponseEnvelopeV2 {
-    version: u32,
-    request_id: String,
-    ok: bool,
-    #[serde(default)]
-    result: Option<Value>,
-    #[serde(default)]
-    error: Option<ResponseErrorV2>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResponseErrorV2 {
-    code: String,
-    message: String,
-}
-
-/// Decode either a strict legacy protocol-v1 request or a strict identified protocol-v2 mutation.
+/// Decode a strict protocol-v1, identified protocol-v2 or owner-aware protocol-v3 request using an
+/// explicit frame bound.
 ///
 /// # Errors
 ///
 /// Returns [`ProtocolCodecError`] for malformed JSON, unsupported versions, schema drift, invalid
 /// identity, invalid Broker payloads, or frame-size violations.
-pub fn decode_wire_request(frame: &[u8]) -> Result<BrokerWireRequest, ProtocolCodecError> {
-    decode_wire_request_with_limit(frame, crate::DEFAULT_MAX_FRAME_BYTES)
-}
-
-/// Decode one request using an explicit shared frame bound.
-///
-/// # Errors
-///
-/// Returns [`ProtocolCodecError`] under the same conditions as [`decode_wire_request`].
 pub fn decode_wire_request_with_limit(
     frame: &[u8],
     max_frame_bytes: usize,
@@ -191,59 +168,12 @@ fn decode_identified_request(frame: &[u8]) -> Result<IdentifiedBrokerRequest, Pr
     IdentifiedBrokerRequest::new(identity, request)
 }
 
-/// Encode one strict protocol-v2 identified mutation request.
-///
-/// # Errors
-///
-/// Returns [`ProtocolCodecError`] when serialization fails or the encoded frame exceeds the
-/// default bound.
-pub fn encode_identified_request(
-    request: &IdentifiedBrokerRequest,
-) -> Result<Vec<u8>, ProtocolCodecError> {
-    encode_identified_request_with_limit(request, crate::DEFAULT_MAX_FRAME_BYTES)
-}
-
-/// Encode one protocol-v2 identified request using an explicit frame bound.
-///
-/// # Errors
-///
-/// Returns [`ProtocolCodecError`] when serialization fails or the encoded frame exceeds the bound.
-pub fn encode_identified_request_with_limit(
-    request: &IdentifiedBrokerRequest,
-    max_frame_bytes: usize,
-) -> Result<Vec<u8>, ProtocolCodecError> {
-    let root = object([
-        (
-            "command_sequence",
-            Value::from(request.identity().sequence().get()),
-        ),
-        (
-            "command_session_id",
-            Value::from(request.identity().session_id().as_str()),
-        ),
-        ("operation", Value::from(request.operation().as_str())),
-        ("payload", request_payload(request.request())),
-        ("request_id", Value::from(request.request_id().as_str())),
-        ("version", Value::from(PROTOCOL_VERSION_V2)),
-    ]);
-    encode_bounded(&root, max_frame_bytes)
-}
-
-/// Encode one Broker response as a protocol-v2 response envelope.
-///
-/// # Errors
-///
-/// Returns [`ProtocolCodecError`] when the underlying response is invalid, serialization fails, or
-/// the encoded frame exceeds the default bound.
-pub fn encode_response_v2(response: &BrokerResponse) -> Result<Vec<u8>, ProtocolCodecError> {
-    encode_response_v2_with_limit(response, crate::DEFAULT_MAX_FRAME_BYTES)
-}
-
 /// Encode one protocol-v2 response using an explicit frame bound.
 ///
 /// # Errors
 ///
-/// Returns [`ProtocolCodecError`] under the same conditions as [`encode_response_v2`].
+/// Returns [`ProtocolCodecError`] when the response is invalid, serialization fails, or the encoded
+/// frame exceeds the bound.
 pub fn encode_response_v2_with_limit(
     response: &BrokerResponse,
     max_frame_bytes: usize,
@@ -254,69 +184,6 @@ pub fn encode_response_v2_with_limit(
     )
 }
 
-/// Decode one correlated protocol-v2 response for the operation that produced it.
-///
-/// # Errors
-///
-/// Returns [`ResponseDecodeError::Protocol`] for malformed/mismatched response frames and
-/// [`ResponseDecodeError::Broker`] for stable Broker application errors.
-pub fn decode_response_v2_for_operation(
-    frame: &[u8],
-    expected_request_id: &RequestId,
-    operation: Operation,
-) -> Result<SuccessPayload, ResponseDecodeError> {
-    decode_response_v2_for_operation_with_limit(
-        frame,
-        expected_request_id,
-        operation,
-        crate::DEFAULT_MAX_FRAME_BYTES,
-    )
-}
-
-/// Decode one correlated protocol-v2 response using an explicit frame bound.
-///
-/// # Errors
-///
-/// Returns the same error categories as [`decode_response_v2_for_operation`].
-pub fn decode_response_v2_for_operation_with_limit(
-    frame: &[u8],
-    expected_request_id: &RequestId,
-    operation: Operation,
-    max_frame_bytes: usize,
-) -> Result<SuccessPayload, ResponseDecodeError> {
-    ensure_frame_limit(frame.len(), max_frame_bytes)?;
-    let envelope: ResponseEnvelopeV2 = serde_json::from_slice(frame).map_err(|error| {
-        invalid_request(format!(
-            "Response frame must be valid protocol-v2 JSON: {error}"
-        ))
-    })?;
-    if envelope.version != PROTOCOL_VERSION_V2 {
-        return Err(invalid_request(format!(
-            "Unsupported response protocol-v2 version {}.",
-            envelope.version
-        ))
-        .into());
-    }
-    if envelope.request_id != expected_request_id.as_str() {
-        return Err(invalid_request("Response request_id does not match the request.").into());
-    }
-    match (envelope.ok, envelope.result, envelope.error) {
-        (true, Some(result), None) => Ok(decode_success_payload(operation, result)?),
-        (false, None, Some(error)) => Err(ResponseDecodeError::Broker(broker_error(
-            &error.code,
-            error.message,
-        )?)),
-        (true, _, _) => Err(invalid_request(
-            "protocol-v2 success response must contain result and no error",
-        )
-        .into()),
-        (false, _, _) => Err(invalid_request(
-            "protocol-v2 error response must contain error and no result",
-        )
-        .into()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use agent_broker_application::{
@@ -325,7 +192,9 @@ mod tests {
     use agent_broker_domain::NamespaceId;
 
     use super::*;
-    use crate::{EnsureNamespaceRequest, HealthRequest};
+    use crate::{
+        DEFAULT_MAX_FRAME_BYTES, EnsureNamespaceRequest, HealthRequest, ResponseDecodeError,
+    };
 
     #[test]
     fn v2_identified_request_round_trips_without_changing_v1_request_shape()
@@ -339,7 +208,7 @@ mod tests {
             }),
         )?;
         let frame = encode_identified_request(&identified)?;
-        let decoded = decode_wire_request(&frame)?;
+        let decoded = decode_wire_request_with_limit(&frame, DEFAULT_MAX_FRAME_BYTES)?;
         assert_eq!(decoded, BrokerWireRequest::V2(identified));
         assert_eq!(decoded.request_id(), &request_id);
         assert_eq!(decoded.protocol_version(), PROTOCOL_VERSION_V2);
@@ -357,7 +226,7 @@ mod tests {
         assert!(health.is_err());
 
         let invalid = br#"{"version":2,"request_id":"req","operation":"namespace.ensure","command_session_id":"client-a","command_sequence":0,"payload":{"namespace_id":"x"}}"#;
-        assert!(decode_wire_request(invalid).is_err());
+        assert!(decode_wire_request_with_limit(invalid, DEFAULT_MAX_FRAME_BYTES).is_err());
         Ok(())
     }
 
@@ -371,9 +240,13 @@ mod tests {
                 "submitted but unresolved",
             ),
         );
-        let frame = encode_response_v2(&response)?;
-        let decoded =
-            decode_response_v2_for_operation(&frame, &request_id, Operation::EnsureNamespace);
+        let frame = encode_response_v2_with_limit(&response, DEFAULT_MAX_FRAME_BYTES)?;
+        let decoded = decode_response_v2_for_operation_with_limit(
+            &frame,
+            &request_id,
+            Operation::EnsureNamespace,
+            DEFAULT_MAX_FRAME_BYTES,
+        );
         let error = match decoded {
             Err(ResponseDecodeError::Broker(error)) => error,
             other => return Err(format!("unexpected v2 response decode result: {other:?}").into()),
