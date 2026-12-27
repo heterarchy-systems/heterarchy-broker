@@ -238,7 +238,8 @@ async fn run_failover_scenario(
     Ok(())
 }
 
-/// Revision 7 is also rejected by the released floor; revision 8 only by authority-b's record.
+/// authority-b's record replaced the released floor under this key, so it is that record which
+/// refuses authority-a at both revisions.
 async fn assert_authority_a_fenced(
     router: &AsyncStaticClusterRouter,
     key: &AuthorityFenceKey,

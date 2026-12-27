@@ -858,55 +858,59 @@ fn journaled_authority_fences_survive_restart_and_keep_their_floor() -> Result<(
             ))
         };
 
-    let directory = tempdir()?;
-    let snapshot_path = directory.path().join("authority-state.json");
-    let policy = JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?;
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
-    let mut adapter = StandaloneConsensusAdapter::new(repository)?;
-    adapter.propose(record(5, "authority-a", "process-a")?)?;
-    let revision_after_record = adapter.revision();
-    adapter.propose(BrokerCommand::ReleaseAuthorityFence(
-        ReleaseAuthorityFenceCommand {
-            key: fence_key.clone(),
-            expected_revision: AuthorityRevision::new(5)?,
-            owner_instance_id: AuthorityOwnerId::new("process-a")?,
-        },
-    ))?;
-    let revision_after_release = adapter.revision();
-    assert_eq!(
-        revision_after_release.get(),
-        revision_after_record.get() + 1
-    );
-    drop(adapter);
+    // With one record per compaction every restart reads the fences back from the snapshot,
+    // not from the journal.
+    for max_records in [10_000, 1] {
+        let directory = tempdir()?;
+        let snapshot_path = directory.path().join("authority-state.json");
+        let policy = JournalCompactionPolicy::new(max_records, 64 * 1024 * 1024)?;
+        let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
+        let mut adapter = StandaloneConsensusAdapter::new(repository)?;
+        adapter.propose(record(5, "authority-a", "process-a")?)?;
+        let revision_after_record = adapter.revision();
+        adapter.propose(BrokerCommand::ReleaseAuthorityFence(
+            ReleaseAuthorityFenceCommand {
+                key: fence_key.clone(),
+                expected_revision: AuthorityRevision::new(5)?,
+                owner_instance_id: AuthorityOwnerId::new("process-a")?,
+            },
+        ))?;
+        let revision_after_release = adapter.revision();
+        assert_eq!(
+            revision_after_release.get(),
+            revision_after_record.get() + 1
+        );
+        drop(adapter);
 
-    // Restart from the same journal: the tombstone floor survives the process.
-    let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
-    let mut restarted = StandaloneConsensusAdapter::new(repository)?;
-    assert_eq!(restarted.revision(), revision_after_release);
+        // Restart from the same journal: the tombstone floor survives the process.
+        let repository = JournaledBrokerStateRepository::new(snapshot_path.clone(), policy);
+        let mut restarted = StandaloneConsensusAdapter::new(repository)?;
+        assert_eq!(restarted.revision(), revision_after_release);
 
-    // ABA protection survives the restart: revision <= floor stays fenced.
-    let stale = restarted.propose(record(5, "authority-a", "process-a")?);
-    let Err(error) = stale else {
-        return Err("released floor must fence an equal revision after restart".into());
-    };
-    assert_eq!(error.code(), BrokerErrorCode::StaleFence);
+        // ABA protection survives the restart: revision <= floor stays fenced.
+        let stale = restarted.propose(record(5, "authority-a", "process-a")?);
+        let Err(error) = stale else {
+            return Err("released floor must fence an equal revision after restart".into());
+        };
+        assert_eq!(error.code(), BrokerErrorCode::StaleFence);
 
-    // Succession above the floor is still accepted and persisted.
-    let succession = restarted.propose(record(6, "authority-b", "process-b")?)?;
-    let BrokerMutationResult::AuthorityRecorded(recorded) = succession else {
-        return Err("expected AuthorityRecorded result".into());
-    };
-    assert_eq!(recorded.recorded_revision, AuthorityRevision::new(6)?);
-    drop(restarted);
+        // Succession above the floor is still accepted and persisted.
+        let succession = restarted.propose(record(6, "authority-b", "process-b")?)?;
+        let BrokerMutationResult::AuthorityRecorded(recorded) = succession else {
+            return Err("expected AuthorityRecorded result".into());
+        };
+        assert_eq!(recorded.recorded_revision, AuthorityRevision::new(6)?);
+        drop(restarted);
 
-    let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
-    let mut final_adapter = StandaloneConsensusAdapter::new(repository)?;
-    let recovered_revision = final_adapter.revision();
-    final_adapter.propose(record(6, "authority-b", "process-b")?)?;
-    assert_eq!(
-        final_adapter.revision(),
-        recovered_revision,
-        "the recovered owner record makes an exact replay a no-op"
-    );
+        let repository = JournaledBrokerStateRepository::new(snapshot_path, policy);
+        let mut final_adapter = StandaloneConsensusAdapter::new(repository)?;
+        let recovered_revision = final_adapter.revision();
+        final_adapter.propose(record(6, "authority-b", "process-b")?)?;
+        assert_eq!(
+            final_adapter.revision(),
+            recovered_revision,
+            "the recovered owner record makes an exact replay a no-op"
+        );
+    }
     Ok(())
 }
