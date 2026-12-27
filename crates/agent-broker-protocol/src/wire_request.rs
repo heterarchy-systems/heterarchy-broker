@@ -7,6 +7,10 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Eq, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "every mutation is V3; boxing it would allocate per mutation to shrink only health"
+)]
 pub enum BrokerWireRequest {
     V1(HealthRequest),
     V3(BrokerRequestV3),
