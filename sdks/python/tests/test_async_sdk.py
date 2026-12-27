@@ -9,7 +9,6 @@ from typing import Self
 from agent_broker import (
     AsyncBrokerClient,
     AsyncClusterBrokerClient,
-    AsyncStandaloneBrokerClient,
     BrokerClientConfig,
     CommandIdentity,
     InvalidOperationsResponse,
@@ -224,28 +223,6 @@ class AsyncBrokerClientTests(unittest.IsolatedAsyncioTestCase):
             )
             with self.assertRaises(ProtocolError):
                 await client.health()
-
-    async def test_standalone_ambiguous_transport_does_not_retry_mutation(self) -> None:
-        observed: list[bytes] = []
-
-        async def handler(
-            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-        ) -> None:
-            try:
-                observed.append(await reader.readuntil(b"\n"))
-            finally:
-                await _close_writer(writer)
-
-        async with _AsyncServerHarness(handler) as server:
-            client = AsyncStandaloneBrokerClient(
-                BrokerClientConfig(port=server.port, timeout_seconds=1.0)
-            )
-            with self.assertRaises(TransportError):
-                await client.ensure_namespace(
-                    namespace_id="ns", request_id="standalone-once"
-                )
-
-        self.assertEqual(len(observed), 1)
 
 
 class AsyncClusterRoutingTests(unittest.IsolatedAsyncioTestCase):

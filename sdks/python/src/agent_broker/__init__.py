@@ -1,7 +1,6 @@
 from .async_client import AsyncBrokerClient
 from .async_cluster import AsyncClusterBrokerClient, AsyncStaticClusterBrokerClient
 from .async_operations import AsyncBrokerOperationsClient
-from .async_standalone import AsyncStandaloneBrokerClient
 from .client import BrokerClient
 from .cluster import ClusterBrokerClient, StaticClusterBrokerClient
 from .errors import (
@@ -39,14 +38,12 @@ from .models import (
     TaskPublishedResult,
 )
 from .operations import BrokerOperationsClient
-from .standalone import StandaloneBrokerClient
 
 __all__ = [
     "AgentBrokerError",
     "AsyncBrokerClient",
     "AsyncBrokerOperationsClient",
     "AsyncClusterBrokerClient",
-    "AsyncStandaloneBrokerClient",
     "AsyncStaticClusterBrokerClient",
     "BrokerClient",
     "BrokerClientConfig",
@@ -73,7 +70,6 @@ __all__ = [
     "OwnerAcquisitionResult",
     "ProtocolError",
     "RetryPolicy",
-    "StandaloneBrokerClient",
     "StaticClusterBrokerClient",
     "StaticClusterConfig",
     "StaticClusterNode",

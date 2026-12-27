@@ -105,16 +105,16 @@ jobs:
       - name: Smoke test wheel
         run: >-
           uv run --isolated --no-project --python 3.11 --with dist/*.whl python -c
-          "import agent_broker; from agent_broker import BrokerClient, StandaloneBrokerClient,
-          StaticClusterBrokerClient, AsyncBrokerClient, AsyncStandaloneBrokerClient,
+          "import agent_broker; from agent_broker import BrokerClient,
+          StaticClusterBrokerClient, AsyncBrokerClient,
           AsyncClusterBrokerClient, BrokerOperationsClient, AsyncBrokerOperationsClient;
           print('wheel imports: PASS')"
 
       - name: Smoke test source distribution
         run: >-
           uv run --isolated --no-project --python 3.11 --with dist/*.tar.gz python -c
-          "import agent_broker; from agent_broker import BrokerClient, StandaloneBrokerClient,
-          StaticClusterBrokerClient, AsyncBrokerClient, AsyncStandaloneBrokerClient,
+          "import agent_broker; from agent_broker import BrokerClient,
+          StaticClusterBrokerClient, AsyncBrokerClient,
           AsyncClusterBrokerClient, BrokerOperationsClient, AsyncBrokerOperationsClient;
           print('sdist imports: PASS')"
 

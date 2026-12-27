@@ -125,35 +125,6 @@ def encode_health(request_id: str) -> bytes:
     )
 
 
-def encode_mutation_v1(
-    request_id: str,
-    operation: Operation,
-    payload: JsonObject,
-) -> bytes:
-    """Encode a protocol-v1 mutation request frame.
-
-    Args:
-            request_id: str
-            operation: Operation
-            payload: JsonObject
-
-    Returns:
-        bytes: Result of the operation.
-    """
-
-    if operation is Operation.HEALTH:
-        raise ValueError("health is read-only and must use encode_health")
-    validate_request_id(request_id)
-    return _serialize(
-        {
-            "version": PROTOCOL_V1,
-            "request_id": request_id,
-            "operation": operation.value,
-            "payload": payload,
-        }
-    )
-
-
 def encode_owner_acquire(
     request_id: str,
     session_id: str,
@@ -302,26 +273,6 @@ def decode_mutation_response(
 
     envelope = _decode_envelope(
         frame, request_id, PROTOCOL_V3, disposition_required=True
-    )
-    return _decode_mutation_result(_success_result(envelope), operation)
-
-
-def decode_mutation_response_v1(
-    frame: bytes, request_id: str, operation: Operation
-) -> BrokerResult:
-    """Decode and validate a protocol-v1 mutation response frame.
-
-    Args:
-            frame: bytes
-            request_id: str
-            operation: Operation
-
-    Returns:
-        BrokerResult: Result of the operation.
-    """
-
-    envelope = _decode_envelope(
-        frame, request_id, PROTOCOL_V1, disposition_required=False
     )
     return _decode_mutation_result(_success_result(envelope), operation)
 

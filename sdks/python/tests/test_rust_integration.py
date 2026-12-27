@@ -10,10 +10,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_broker import (
+    BrokerClient,
     BrokerClientConfig,
     BrokerOperationsClient,
     OperationsClientConfig,
-    StandaloneBrokerClient,
     TransportError,
 )
 
@@ -99,7 +99,7 @@ class RustIntegrationPathTests(unittest.TestCase):
     "set AGENT_BROKER_RUN_RUST_INTEGRATION=1 to run the real Rust broker integration",
 )
 class RustStandaloneIntegrationTests(unittest.TestCase):
-    def test_health_mutation_and_restart_recovery(self) -> None:
+    def test_health_ownership_and_restart_recovery(self) -> None:
         repo = Path(__file__).resolve().parents[3]
         subprocess.run(
             [
@@ -156,9 +156,7 @@ class RustStandaloneIntegrationTests(unittest.TestCase):
                 if process.stderr is not None:
                     process.stderr.close()
 
-            def wait_for_health(
-                process: subprocess.Popen[str], client: StandaloneBrokerClient
-            ):
+            def wait_for_health(process: subprocess.Popen[str], client: BrokerClient):
                 deadline = time.monotonic() + 10.0
                 while True:
                     if process.poll() is not None:
@@ -176,55 +174,35 @@ class RustStandaloneIntegrationTests(unittest.TestCase):
                         time.sleep(0.05)
 
             process = start_broker()
-            client = StandaloneBrokerClient(
-                BrokerClientConfig(port=port, timeout_seconds=1.0)
-            )
+            client = BrokerClient(BrokerClientConfig(port=port, timeout_seconds=1.0))
             operations = BrokerOperationsClient(
                 OperationsClientConfig(port=operations_port, timeout_seconds=1.0)
             )
             try:
                 health = wait_for_health(process, client)
                 self.assertEqual(health.protocol_version, 1)
-                namespace = client.ensure_namespace(
-                    namespace_id="python-sdk-integration",
+                owner = client.acquire_owner(
+                    session_id="python-sdk-integration",
+                    expected_owner_epoch=1,
+                    owner_instance_id="consumer-a",
                 )
-                self.assertEqual(namespace.namespace_id, "python-sdk-integration")
-                self.assertGreaterEqual(namespace.revision, 1)
-                group = client.ensure_group(
-                    namespace_id="python-sdk-integration",
-                    group_id="sdk-company",
-                )
-                client.join_group(
-                    group_id="sdk-company",
-                    member_id="consumer-a",
-                    capabilities=("python", "test"),
-                )
-                description = operations.describe_group("sdk-company")
-                self.assertEqual(description.group.group_id, "sdk-company")
-                self.assertEqual(description.group.consumer_count, 1)
-                page = operations.list_groups(limit=8)
-                self.assertIn(description.group, page.groups)
+                self.assertEqual(owner.owner_epoch, 1)
+                self.assertEqual(operations.list_groups(limit=8).groups, ())
 
-                committed_revision = group.revision + 1
                 client.close()
                 stop_broker(process)
 
                 process = start_broker()
-                client = StandaloneBrokerClient(
+                client = BrokerClient(
                     BrokerClientConfig(port=port, timeout_seconds=1.0)
                 )
-                recovered_health = wait_for_health(process, client)
-                self.assertGreaterEqual(recovered_health.revision, committed_revision)
-                recovered_description = operations.describe_group("sdk-company")
-                self.assertEqual(recovered_description.group.consumer_count, 1)
-
-                recovered_namespace = client.ensure_namespace(
-                    namespace_id="python-sdk-integration",
+                wait_for_health(process, client)
+                successor = client.acquire_owner(
+                    session_id="python-sdk-integration",
+                    expected_owner_epoch=1,
+                    owner_instance_id="consumer-b",
                 )
-                self.assertEqual(
-                    recovered_namespace.namespace_id, "python-sdk-integration"
-                )
-                self.assertEqual(recovered_namespace.revision, committed_revision)
+                self.assertEqual(successor.owner_epoch, 2)
             finally:
                 client.close()
                 if process.poll() is None:

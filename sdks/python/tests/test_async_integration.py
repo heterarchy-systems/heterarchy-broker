@@ -9,8 +9,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from agent_broker import (
+    AsyncBrokerClient,
     AsyncClusterBrokerClient,
-    AsyncStandaloneBrokerClient,
     BrokerClientConfig,
     CommandIdentity,
     NoWriteReadyLeader,
@@ -76,7 +76,7 @@ async def _stop_process(process: asyncio.subprocess.Process) -> None:
     "set AGENT_BROKER_RUN_ASYNC_RUST_INTEGRATION=1 to use prebuilt Rust broker binaries",
 )
 class AsyncRustStandaloneIntegrationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_health_mutation_and_restart_recovery(self) -> None:
+    async def test_health_ownership_and_restart_recovery(self) -> None:
         repo = Path(__file__).resolve().parents[3]
         binary = _agent_brokerd_binary(repo)
         self.assertTrue(binary.is_file(), f"prebuilt Rust Broker is missing: {binary}")
@@ -109,7 +109,7 @@ class AsyncRustStandaloneIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
             async def wait_for_health(
                 process: asyncio.subprocess.Process,
-                client: AsyncStandaloneBrokerClient,
+                client: AsyncBrokerClient,
             ):
                 deadline = asyncio.get_running_loop().time() + 10.0
                 while True:
@@ -133,30 +133,28 @@ class AsyncRustStandaloneIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(0.05)
 
             process = await start_broker()
-            client = AsyncStandaloneBrokerClient(
+            client = AsyncBrokerClient(
                 BrokerClientConfig(port=port, timeout_seconds=1.0)
             )
             try:
                 health = await wait_for_health(process, client)
                 self.assertEqual(health.protocol_version, 1)
-                namespace = await client.ensure_namespace(
-                    namespace_id="python-async-sdk-integration"
+                owner = await client.acquire_owner(
+                    session_id="python-async-sdk-integration",
+                    expected_owner_epoch=1,
+                    owner_instance_id="consumer-a",
                 )
-                self.assertEqual(namespace.namespace_id, "python-async-sdk-integration")
-                committed_revision = namespace.revision
+                self.assertEqual(owner.owner_epoch, 1)
 
                 await _stop_process(process)
                 process = await start_broker()
-                recovered_health = await wait_for_health(process, client)
-                self.assertGreaterEqual(recovered_health.revision, committed_revision)
-
-                recovered_namespace = await client.ensure_namespace(
-                    namespace_id="python-async-sdk-integration"
+                await wait_for_health(process, client)
+                successor = await client.acquire_owner(
+                    session_id="python-async-sdk-integration",
+                    expected_owner_epoch=1,
+                    owner_instance_id="consumer-b",
                 )
-                self.assertEqual(
-                    recovered_namespace.namespace_id, "python-async-sdk-integration"
-                )
-                self.assertEqual(recovered_namespace.revision, committed_revision)
+                self.assertEqual(successor.owner_epoch, 2)
             finally:
                 await _stop_process(process)
 

@@ -21,8 +21,8 @@ The Broker Protocol is the source of truth. This package is an optional typed co
 
 The SDK intentionally mirrors the Rust protocol/client safety boundary:
 
-- standalone mode uses protocol-v1 `health` plus one-attempt mutations with no automatic retry;
-- cluster mode uses owner-aware protocol-v3 mutations;
+- protocol v1 carries only `health`; every mutation is an owner-aware protocol-v3 request;
+- namespace, task and group mutations need a cluster: a standalone Broker serves `health`, command-session ownership, authority fences and operations reads, and rejects owner-aware mutations;
 - `CommandIdentity` is caller-owned and explicitly carries command session, owner epoch, owner instance, and sequence;
 - the SDK never auto-increments a command sequence or performs automatic owner takeover;
 - optional retries resend the exact same serialized frame only after transport failure or a v3 `UNKNOWN` disposition;
@@ -38,17 +38,17 @@ uv sync --locked --dev
 ```
 
 ```python
-from agent_broker import StandaloneBrokerClient
+from agent_broker import BrokerClient
 
-with StandaloneBrokerClient() as client:
+with BrokerClient() as client:
     print(client.health())
-    result = client.ensure_namespace(
-        namespace_id="example",
+    owner = client.acquire_owner(
+        session_id="my-session",
+        expected_owner_epoch=1,
+        owner_instance_id="worker-a",
     )
-    print(result)
+    print(owner)
 ```
-
-Standalone protocol-v1 mutations are sent exactly once. The SDK does not automatically retry an ambiguous standalone mutation.
 
 Broker-authoritative Group inspection is intentionally separate from mutation clients:
 
@@ -103,8 +103,8 @@ Static cluster discovery is intentionally fail-closed: the SDK requires exactly 
 ## Native asyncio
 
 The async surface is exported from the package root and from the convenience namespace
-`agent_broker.aio`. Both import paths resolve to the same canonical native-asyncio direct,
-standalone, and static-cluster implementations; there is no duplicate transport stack and no
+`agent_broker.aio`. Both import paths resolve to the same canonical native-asyncio direct
+and static-cluster implementations; there is no duplicate transport stack and no
 synchronous-client thread wrapper hidden behind these APIs.
 
 ```python
@@ -137,9 +137,9 @@ namespace = await client.ensure_namespace(
 )
 ```
 
-`AsyncBrokerClient` and `AsyncStandaloneBrokerClient` use the same protocol contracts for direct-node and standalone mode. The async implementation uses native `asyncio.open_connection()`, bounded newline framing, `StreamWriter.drain()` backpressure, one end-to-end monotonic deadline, and request-owned TCP connections. It does not use `asyncio.to_thread()`, an executor, or a private socket worker thread for network I/O.
+`AsyncBrokerClient` uses the same protocol contracts for a direct node. The async implementation uses native `asyncio.open_connection()`, bounded newline framing, `StreamWriter.drain()` backpressure, one end-to-end monotonic deadline, and request-owned TCP connections. It does not use `asyncio.to_thread()`, an executor, or a private socket worker thread for network I/O.
 
-Cancellation is deliberately not translated into success or a rejected mutation. If cancellation or a deadline happens after mutation bytes may have reached the Broker, the caller must treat the outcome as potentially ambiguous. Protocol-v3 retries reuse the exact serialized frame/command identity; standalone protocol-v1 still performs no automatic mutation retry.
+Cancellation is deliberately not translated into success or a rejected mutation. If cancellation or a deadline happens after mutation bytes may have reached the Broker, the caller must treat the outcome as potentially ambiguous. Protocol-v3 retries reuse the exact serialized frame/command identity.
 
 ## Tests
 

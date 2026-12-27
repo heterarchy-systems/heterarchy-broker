@@ -28,14 +28,14 @@ Source: `02-folder-module-rules.md`.
 
 Reason:
 - The named ChatToCodex concept packages, `persistence/`, and Chrome extension placement rules do not apply to `agent_broker`.
-- Within the SDK, code remains in responsibility-bearing modules such as `protocol`, `client`, `cluster`, `standalone`, and their async counterparts; no generic `utils.py`, `helpers.py`, or manager layer was added.
+- Within the SDK, code remains in responsibility-bearing modules such as `protocol`, `client`, `cluster`, and their async counterparts; no generic `utils.py`, `helpers.py`, or manager layer was added.
 
 ## Rule 03 — PASS
 
 Source: `03-naming-rules.md`.
 
 Evidence:
-- Public names remain domain-bearing: `CommandIdentity`, `StaticClusterNode`, `BrokerClient`, `AsyncBrokerClient`, `StandaloneBrokerClient`, and cluster/router types.
+- Public names remain domain-bearing: `CommandIdentity`, `StaticClusterNode`, `BrokerClient`, `AsyncBrokerClient`, and cluster/router types.
 - New internal names are role-specific: `JsonValue`, `JsonObject`, `_normalize_json_value`, and `expect_mutation_result_type`.
 - No public API was renamed merely for style; Rust/Broker protocol vocabulary remains aligned.
 - Generic scalar names remain confined to tiny validation/boundary helpers where the concrete domain role is supplied by the helper name and label argument.
@@ -70,7 +70,7 @@ Problem:
 Fix:
 - Added explicit recursive `JsonValue` / `JsonObject` types.
 - Added `_normalize_json_value()` at the stdlib JSON decode boundary.
-- Mutation payloads across sync/async direct, standalone, and cluster clients now use `JsonObject`.
+- Mutation payloads across sync/async direct and cluster clients now use `JsonObject`.
 - Non-finite floats, unsupported decoded values, and non-string object keys fail closed with `ProtocolError`.
 - Short-lived dict literals remain only where they are natural JSON serialization objects; they no longer serve as broad domain DTOs.
 
@@ -102,7 +102,7 @@ Verification:
 Source: `08-class-function-cohesion-rules.md`.
 
 Evidence:
-- Transport, protocol codec, cluster routing, standalone policy, and async transport remain separate responsibilities.
+- Transport, protocol codec, cluster routing, and async transport remain separate responsibilities.
 - Public methods implement complete Broker use cases; callers do not reproduce retry or routing internals.
 - No costly I/O or mutation was hidden behind a property.
 - No speculative factory/plugin/helper layer was added.
