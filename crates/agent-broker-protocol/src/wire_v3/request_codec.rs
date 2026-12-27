@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::wire_v1::{
-    decode_request_parts, encode_bounded, ensure_frame_limit, invalid_request, object,
+    decode_mutation_parts, encode_bounded, ensure_frame_limit, invalid_request, object,
     request_payload,
 };
 use crate::{ProtocolCodecError, RequestId};
@@ -255,7 +255,8 @@ fn decode_owner_mutation(
         valid(SessionOwnerInstanceId::new(envelope.owner_instance_id))?,
         valid(CommandSequence::new(sequence))?,
     );
-    let request = decode_request_parts(envelope.request_id, &envelope.operation, envelope.payload)?;
+    let request =
+        decode_mutation_parts(envelope.request_id, &envelope.operation, envelope.payload)?;
     OwnerIdentifiedBrokerRequestV3::new(identity, request).map(BrokerRequestV3::Mutation)
 }
 

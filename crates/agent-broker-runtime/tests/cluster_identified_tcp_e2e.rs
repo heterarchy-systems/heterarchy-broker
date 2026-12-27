@@ -19,11 +19,18 @@ use agent_broker_consensus::{
 };
 use agent_broker_domain::commands::BrokerCommand;
 use agent_broker_domain::results::BrokerMutationResult;
-use agent_broker_domain::{BrokerCapacityPolicy, NamespaceId, TaskId, TaskObjective, Term};
+use agent_broker_domain::{
+    AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision, BrokerCapacityPolicy,
+    ConsumerGroupId, ConsumerId, LeaseDurationMs, LeaseId, NamespaceId, TaskId, TaskObjective,
+    TaskResult, TaskStatus, Term,
+};
 use agent_broker_protocol::{
-    BrokerRequest, BrokerRequestDispatcher, EnsureNamespaceRequest, OwnerAcquisitionRequestV3,
-    OwnerIdentifiedBrokerRequestV3, PublishTaskRequest, RequestId,
-    encode_owner_acquisition_request_with_limit, encode_owner_mutation_request_with_limit,
+    BrokerRequest, BrokerRequestDispatcher, ClaimTaskRequest, CompleteTaskRequest,
+    DeclaredCapabilities, EnsureConsumerGroupRequest, EnsureNamespaceRequest, HeartbeatRequest,
+    JoinConsumerGroupRequest, LeaveConsumerGroupRequest, OwnerAcquisitionRequestV3,
+    OwnerIdentifiedBrokerRequestV3, PublishTaskRequest, RenewTaskLeaseRequest, RequestId,
+    SuccessPayload, encode_owner_acquisition_request_with_limit,
+    encode_owner_mutation_request_with_limit,
 };
 use agent_broker_runtime::{
     BrokerBindPolicy, BrokerServerConfig, OperationsObserver, OperationsServer,
@@ -293,6 +300,26 @@ fn assert_cluster_saturation_rejected(
     Ok(())
 }
 
+/// One fence record: a mutation that needs no command session, so every topology accepts it.
+fn fence(
+    key: &str,
+) -> Result<
+    (
+        AuthorityFenceKey,
+        AuthorityRevision,
+        AuthorityId,
+        AuthorityOwnerId,
+    ),
+    Box<dyn Error>,
+> {
+    Ok((
+        AuthorityFenceKey::new(key)?,
+        AuthorityRevision::new(1)?,
+        AuthorityId::new("saturation-authority")?,
+        AuthorityOwnerId::new("saturation-owner")?,
+    ))
+}
+
 fn join_client_thread<T>(
     handle: JoinHandle<Result<T, ClientError>>,
     label: &'static str,
@@ -355,26 +382,26 @@ fn cluster_application_queue_saturation_rejects_and_recovers_quorum_progress()
     })?;
     let address = cluster.client_address;
 
-    let first_namespace = NamespaceId::new("cluster-saturation-first")?;
+    let (key, revision, authority_id, owner_id) = fence("cluster-saturation-first")?;
     let first = thread::spawn(move || {
         let mut client = BrokerClient::new(BrokerClientConfig {
             address,
             timeout: CLIENT_TIMEOUT,
             max_response_frame_bytes: MAX_FRAME_BYTES,
         })?;
-        client.ensure_namespace(first_namespace)
+        client.authority_record(key, revision, authority_id, owner_id)
     });
     entered_receiver.recv_timeout(CLIENT_TIMEOUT)?;
     wait_for_state_owner_load(&cluster.state_owner, 1, 0)?;
 
-    let second_namespace = NamespaceId::new("cluster-saturation-second")?;
+    let (key, revision, authority_id, owner_id) = fence("cluster-saturation-second")?;
     let second = thread::spawn(move || {
         let mut client = BrokerClient::new(BrokerClientConfig {
             address,
             timeout: CLIENT_TIMEOUT,
             max_response_frame_bytes: MAX_FRAME_BYTES,
         })?;
-        client.ensure_namespace(second_namespace)
+        client.authority_record(key, revision, authority_id, owner_id)
     });
     wait_for_state_owner_load(&cluster.state_owner, 1, 1)?;
 
@@ -424,7 +451,8 @@ fn cluster_application_queue_saturation_rejects_and_recovers_quorum_progress()
     );
 
     let before = overload_client.health()?;
-    overload_client.ensure_namespace(NamespaceId::new("cluster-saturation-after-drain")?)?;
+    let (key, revision, authority_id, owner_id) = fence("cluster-saturation-after-drain")?;
+    overload_client.authority_record(key, revision, authority_id, owner_id)?;
     let after = overload_client.health()?;
     assert_eq!(after.revision.get(), before.revision.get() + 1);
     wait_for_revision(&mut cluster.node_two, after.revision.get())?;
@@ -585,6 +613,145 @@ fn protocol_v3_distinguishes_committed_business_error_from_rejected_identity_err
     assert_eq!(client.health()?.revision.get(), final_revision);
     wait_for_revision(&mut cluster.node_two, final_revision)?;
     wait_for_revision(&mut cluster.node_three, final_revision)?;
+    client.close();
+    cluster.shutdown()
+}
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "one linear lifecycle")]
+fn one_v3_session_runs_the_full_task_lifecycle_over_tcp() -> Result<(), Box<dyn Error>> {
+    let cluster = RunningTcpCluster::start()?;
+    let mut client = cluster.client()?;
+    let expected_term = client.health()?.term;
+    let session_id = CommandSessionId::new("tcp-v3-lifecycle")?;
+    let owner = SessionOwnerInstanceId::new("tcp-v3-lifecycle-owner")?;
+    let owner_epoch = client.acquire_command_session_owner(
+        session_id.clone(),
+        SessionOwnerEpoch::INITIAL,
+        owner.clone(),
+    )?;
+    let mut sequence = 0;
+    let mut execute = |request: BrokerRequest| -> Result<SuccessPayload, Box<dyn Error>> {
+        sequence += 1;
+        let identity = CommandIdentity::new_with_owner(
+            session_id.clone(),
+            owner_epoch,
+            owner.clone(),
+            CommandSequence::new(sequence)?,
+        );
+        Ok(client.execute_owned(&identity, &request)?)
+    };
+    let request_id = RequestId::new("tcp-v3-lifecycle")?;
+    let namespace_id = NamespaceId::new("project-a")?;
+    let task_id = TaskId::new("task-1")?;
+    let group_id = ConsumerGroupId::new("engineering")?;
+    let member_id = ConsumerId::new("worker-a")?;
+    let lease_id = LeaseId::new("lease-1")?;
+    let lease_duration = LeaseDurationMs::new(60_000)?;
+
+    execute(BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
+        request_id: request_id.clone(),
+        namespace_id: namespace_id.clone(),
+    }))?;
+    execute(BrokerRequest::PublishTask(PublishTaskRequest {
+        request_id: request_id.clone(),
+        namespace_id: namespace_id.clone(),
+        task_id: task_id.clone(),
+        objective: TaskObjective::new("runtime e2e")?,
+    }))?;
+    execute(BrokerRequest::EnsureConsumerGroup(
+        EnsureConsumerGroupRequest {
+            request_id: request_id.clone(),
+            namespace_id,
+            group_id: group_id.clone(),
+        },
+    ))?;
+    let joined = execute(BrokerRequest::JoinConsumerGroup(JoinConsumerGroupRequest {
+        request_id: request_id.clone(),
+        group_id: group_id.clone(),
+        member_id: member_id.clone(),
+        capabilities: DeclaredCapabilities::new(["code", "review", "code"])?,
+    }))?;
+    let SuccessPayload::ConsumerGroup {
+        generation: expected_generation,
+        member_count: 1,
+        ..
+    } = joined
+    else {
+        return Err(format!("unexpected join result: {joined:?}").into());
+    };
+    let claimed = execute(BrokerRequest::ClaimTask(ClaimTaskRequest {
+        request_id: request_id.clone(),
+        group_id: group_id.clone(),
+        member_id: member_id.clone(),
+        expected_term,
+        expected_generation,
+        lease_id: lease_id.clone(),
+        lease_duration,
+    }))?;
+    let SuccessPayload::TaskClaimed {
+        claimed: Some(lease),
+        ..
+    } = claimed
+    else {
+        return Err(format!("unexpected claim result: {claimed:?}").into());
+    };
+    assert_eq!(lease.task_id, task_id);
+    let heartbeat = execute(BrokerRequest::Heartbeat(HeartbeatRequest {
+        request_id: request_id.clone(),
+        group_id: group_id.clone(),
+        member_id: member_id.clone(),
+        expected_generation,
+    }))?;
+    assert!(matches!(heartbeat, SuccessPayload::Heartbeat { .. }));
+    let renewed = execute(BrokerRequest::RenewTaskLease(RenewTaskLeaseRequest {
+        request_id: request_id.clone(),
+        task_id: task_id.clone(),
+        group_id: group_id.clone(),
+        member_id: member_id.clone(),
+        expected_term,
+        expected_generation,
+        expected_lease_epoch: lease.lease_epoch,
+        lease_id: lease_id.clone(),
+        lease_duration,
+    }))?;
+    assert!(matches!(
+        renewed,
+        SuccessPayload::TaskLeaseRenewed { lease_epoch, .. } if lease_epoch == lease.lease_epoch
+    ));
+    let completed = execute(BrokerRequest::CompleteTask(CompleteTaskRequest {
+        request_id: request_id.clone(),
+        task_id,
+        group_id: group_id.clone(),
+        member_id: member_id.clone(),
+        expected_term,
+        expected_generation,
+        expected_lease_epoch: lease.lease_epoch,
+        lease_id,
+        result: TaskResult::new("done")?,
+    }))?;
+    assert!(matches!(
+        completed,
+        SuccessPayload::TaskCompleted {
+            status: TaskStatus::Completed,
+            ..
+        }
+    ));
+    let left = execute(BrokerRequest::LeaveConsumerGroup(
+        LeaveConsumerGroupRequest {
+            request_id,
+            group_id,
+            member_id,
+            expected_generation,
+        },
+    ))?;
+    assert!(matches!(
+        left,
+        SuccessPayload::ConsumerGroup {
+            member_count: 0,
+            ..
+        }
+    ));
     client.close();
     cluster.shutdown()
 }

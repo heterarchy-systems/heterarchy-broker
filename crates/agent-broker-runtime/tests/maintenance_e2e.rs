@@ -7,17 +7,17 @@ use agent_broker_application::{
     BrokerApplicationService, BrokerError, BrokerErrorCode, ConsensusAdapter,
 };
 use agent_broker_consensus::StandaloneConsensusAdapter;
-use agent_broker_domain::commands::BrokerCommand;
-use agent_broker_domain::results::BrokerMutationResult;
+use agent_broker_domain::commands::{
+    BrokerCommand, ClaimTaskCommand, CompleteTaskCommand, EnsureConsumerGroupCommand,
+    EnsureNamespaceCommand, JoinConsumerGroupCommand, PublishTaskCommand,
+};
+use agent_broker_domain::results::{BrokerMutationResult, ClaimedTaskLease};
 use agent_broker_domain::{
-    BrokerCapacityPolicy, ConsumerGroupId, ConsumerId, Generation, LeaseDurationMs, LeaseEpoch,
-    LeaseId, NamespaceId, Revision, TaskId, TaskObjective, TaskResult, Term, TimestampMs,
+    BrokerCapacityPolicy, Capabilities, ConsumerGroupId, ConsumerId, Generation, LeaseEpoch,
+    LeaseId, NamespaceId, Revision, TaskId, TaskObjective, TaskResult, TaskStatus, Term,
+    TimestampMs,
 };
-use agent_broker_protocol::{
-    BrokerRequest, BrokerRequestDispatcher, BrokerResponse, BrokerWireRequest, ClaimTaskRequest,
-    CompleteTaskRequest, DeclaredCapabilities, EnsureConsumerGroupRequest, EnsureNamespaceRequest,
-    JoinConsumerGroupRequest, PublishTaskRequest, RequestId, SuccessPayload,
-};
+use agent_broker_protocol::BrokerRequestDispatcher;
 use agent_broker_runtime::{
     MaintenanceOutcome, MaintenancePolicy, MaintenanceResult, StateOwnerHandle, join_until,
     spawn_maintenance,
@@ -25,17 +25,29 @@ use agent_broker_runtime::{
 use agent_broker_storage::{JournalCompactionPolicy, JournaledBrokerStateRepository};
 use tempfile::{TempDir, tempdir};
 
-fn state_owner() -> Result<(StateOwnerHandle, TempDir), Box<dyn Error>> {
-    let directory = tempdir()?;
-    let state_path = directory.path().join("broker-state.json");
+type Consensus = StandaloneConsensusAdapter<JournaledBrokerStateRepository>;
+
+fn open(directory: &TempDir) -> Result<Consensus, Box<dyn Error>> {
     let repository = JournaledBrokerStateRepository::new(
-        state_path,
+        directory.path().join("broker-state.json"),
         JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?,
     );
-    let consensus = StandaloneConsensusAdapter::new(repository)?;
+    Ok(StandaloneConsensusAdapter::new(repository)?)
+}
+
+/// Run one maintenance tick through the state owner, then reopen what it committed.
+fn maintain(
+    consensus: Consensus,
+    directory: &TempDir,
+    policy: MaintenancePolicy,
+    now_ms: u64,
+) -> Result<(MaintenanceOutcome, Consensus), Box<dyn Error>> {
     let service = BrokerApplicationService::new(consensus, BrokerCapacityPolicy::default());
-    let (owner, _thread) = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 16)?;
-    Ok((owner, directory))
+    let (owner, thread) = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 16)?;
+    let outcome = owner.run_maintenance(policy, TimestampMs::new(now_ms))?;
+    drop(owner);
+    join_until(thread, Instant::now() + Duration::from_secs(10))??;
+    Ok((outcome, open(directory)?))
 }
 
 #[derive(Debug)]
@@ -72,146 +84,93 @@ impl ConsensusAdapter for NonLeaderConsensus {
     }
 }
 
-fn request_id(value: &str) -> Result<RequestId, Box<dyn Error>> {
-    Ok(RequestId::new(value)?)
+fn publish(task_id: &TaskId, created_at_ms: u64) -> Result<BrokerCommand, Box<dyn Error>> {
+    Ok(BrokerCommand::PublishTask(PublishTaskCommand {
+        namespace_id: NamespaceId::new("project-a")?,
+        task_id: task_id.clone(),
+        objective: TaskObjective::new("maintenance")?,
+        created_at_ms: TimestampMs::new(created_at_ms),
+        max_namespace_tasks: 16,
+    }))
 }
 
-fn dispatch(
-    owner: &StateOwnerHandle,
-    request: BrokerRequest,
-    observed_at_ms: u64,
-) -> Result<SuccessPayload, Box<dyn Error>> {
-    match owner.dispatch_wire(
-        BrokerWireRequest::V1(request),
-        TimestampMs::new(observed_at_ms),
-    )? {
-        BrokerResponse::Success { result, .. } => Ok(result),
-        BrokerResponse::Error { error, .. } => Err(format!(
-            "unexpected Broker error {}: {}",
-            error.code.as_str(),
-            error.message
-        )
-        .into()),
-    }
-}
-
-fn bootstrap_member(
-    owner: &StateOwnerHandle,
-) -> Result<(NamespaceId, ConsumerGroupId, ConsumerId, Generation), Box<dyn Error>> {
-    let namespace_id = NamespaceId::new("project-a")?;
-    dispatch(
-        owner,
-        BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-            request_id: request_id("ns")?,
-            namespace_id: namespace_id.clone(),
-        }),
-        500,
-    )?;
+/// Join one member of the `engineering` group and let it claim the oldest ready Task.
+fn join_and_claim(
+    consensus: &mut Consensus,
+    member: &str,
+    lease: &str,
+    now_ms: u64,
+) -> Result<(Generation, ClaimedTaskLease), Box<dyn Error>> {
     let group_id = ConsumerGroupId::new("engineering")?;
-    dispatch(
-        owner,
-        BrokerRequest::EnsureConsumerGroup(EnsureConsumerGroupRequest {
-            request_id: request_id("group")?,
-            namespace_id: namespace_id.clone(),
-            group_id: group_id.clone(),
-        }),
-        600,
-    )?;
-    let member_id = ConsumerId::new("worker-a")?;
-    let joined = dispatch(
-        owner,
-        BrokerRequest::JoinConsumerGroup(JoinConsumerGroupRequest {
-            request_id: request_id("join-a")?,
-            group_id: group_id.clone(),
-            member_id: member_id.clone(),
-            capabilities: DeclaredCapabilities::new(["code"])?,
-        }),
-        1_000,
-    )?;
-    let SuccessPayload::ConsumerGroup { generation, .. } = joined else {
-        return Err("join must return ConsumerGroup payload".into());
+    let member_id = ConsumerId::new(member)?;
+    let joined = consensus.propose(BrokerCommand::JoinConsumerGroup(JoinConsumerGroupCommand {
+        group_id: group_id.clone(),
+        member_id: member_id.clone(),
+        capabilities: Capabilities::new(["code"])?,
+        now_ms: TimestampMs::new(now_ms),
+        max_group_members: 16,
+    }))?;
+    let BrokerMutationResult::ConsumerGroup(joined) = joined else {
+        return Err("join must return a ConsumerGroup result".into());
     };
-    Ok((namespace_id, group_id, member_id, generation))
+    let claim = consensus.propose(BrokerCommand::ClaimTask(ClaimTaskCommand {
+        group_id,
+        member_id,
+        expected_term: Term::INITIAL,
+        expected_generation: joined.generation,
+        lease_id: LeaseId::new(lease)?,
+        now_ms: TimestampMs::new(now_ms),
+        lease_duration_ms: 60_000,
+    }))?;
+    let BrokerMutationResult::TaskClaim(claim) = claim else {
+        return Err("claim must return a TaskClaim result".into());
+    };
+    Ok((
+        joined.generation,
+        claim.claimed.ok_or("claim must return a lease")?,
+    ))
+}
+
+/// Commit one Task that `worker-a` holds under `lease-a`.
+fn seed_claimed_task(
+    consensus: &mut Consensus,
+    task_id: &TaskId,
+) -> Result<(Generation, ClaimedTaskLease), Box<dyn Error>> {
+    let namespace_id = NamespaceId::new("project-a")?;
+    consensus.propose(BrokerCommand::EnsureNamespace(EnsureNamespaceCommand {
+        namespace_id: namespace_id.clone(),
+        max_namespaces: 16,
+    }))?;
+    consensus.propose(BrokerCommand::EnsureConsumerGroup(
+        EnsureConsumerGroupCommand {
+            namespace_id,
+            group_id: ConsumerGroupId::new("engineering")?,
+            max_namespace_groups: 16,
+        },
+    ))?;
+    consensus.propose(publish(task_id, 500)?)?;
+    join_and_claim(consensus, "worker-a", "lease-a", 1_000)
 }
 
 #[test]
 fn maintenance_reaps_stale_member_and_requeues_owned_lease() -> Result<(), Box<dyn Error>> {
-    let (owner, _directory) = state_owner()?;
-    let (namespace_id, group_id, member_a, generation_a) = bootstrap_member(&owner)?;
+    let directory = tempdir()?;
+    let mut consensus = open(&directory)?;
     let task_id = TaskId::new("task-1")?;
-    dispatch(
-        &owner,
-        BrokerRequest::PublishTask(PublishTaskRequest {
-            request_id: request_id("publish")?,
-            namespace_id,
-            task_id: task_id.clone(),
-            objective: TaskObjective::new("requeue after stale member")?,
-        }),
-        1_500,
-    )?;
-    dispatch(
-        &owner,
-        BrokerRequest::ClaimTask(ClaimTaskRequest {
-            request_id: request_id("claim-a")?,
-            group_id: group_id.clone(),
-            member_id: member_a,
-            expected_term: agent_broker_domain::Term::INITIAL,
-            expected_generation: generation_a,
-            lease_id: LeaseId::new("lease-a")?,
-            lease_duration: LeaseDurationMs::new(60_000)?,
-        }),
-        2_000,
-    )?;
+    seed_claimed_task(&mut consensus, &task_id)?;
 
     let policy = MaintenancePolicy::new(24 * 60 * 60 * 1_000, 45_000, 5_000, 1_024, 4, 1_024, 4)?;
-    let result = owner.run_maintenance(policy, TimestampMs::new(50_000))?;
+    let (outcome, mut consensus) = maintain(consensus, &directory, policy, 50_000)?;
     assert_eq!(
-        result,
+        outcome,
         MaintenanceOutcome::Applied(MaintenanceResult {
             pruned_completed_tasks: 0,
             reaped_stale_members: 1,
         })
     );
 
-    let member_b = ConsumerId::new("worker-b")?;
-    let joined_b = dispatch(
-        &owner,
-        BrokerRequest::JoinConsumerGroup(JoinConsumerGroupRequest {
-            request_id: request_id("join-b")?,
-            group_id: group_id.clone(),
-            member_id: member_b.clone(),
-            capabilities: DeclaredCapabilities::new(["code"])?,
-        }),
-        51_000,
-    )?;
-    let SuccessPayload::ConsumerGroup {
-        generation: generation_b,
-        ..
-    } = joined_b
-    else {
-        return Err("second join must return ConsumerGroup payload".into());
-    };
-    assert_eq!(generation_b, Generation::new(3));
-    let reclaimed = dispatch(
-        &owner,
-        BrokerRequest::ClaimTask(ClaimTaskRequest {
-            request_id: request_id("claim-b")?,
-            group_id,
-            member_id: member_b,
-            expected_term: agent_broker_domain::Term::INITIAL,
-            expected_generation: generation_b,
-            lease_id: LeaseId::new("lease-b")?,
-            lease_duration: LeaseDurationMs::new(60_000)?,
-        }),
-        52_000,
-    )?;
-    let SuccessPayload::TaskClaimed {
-        claimed: Some(lease),
-        ..
-    } = reclaimed
-    else {
-        return Err("reclaim must return TaskClaimed payload".into());
-    };
+    let (generation, lease) = join_and_claim(&mut consensus, "worker-b", "lease-b", 51_000)?;
+    assert_eq!(generation, Generation::new(3));
     assert_eq!(lease.task_id, task_id);
     assert_eq!(lease.lease_epoch, LeaseEpoch::new(2));
     Ok(())
@@ -219,78 +178,37 @@ fn maintenance_reaps_stale_member_and_requeues_owned_lease() -> Result<(), Box<d
 
 #[test]
 fn maintenance_prunes_expired_completed_task_and_releases_identity() -> Result<(), Box<dyn Error>> {
-    let (owner, _directory) = state_owner()?;
-    let (namespace_id, group_id, member_id, generation) = bootstrap_member(&owner)?;
+    let directory = tempdir()?;
+    let mut consensus = open(&directory)?;
     let task_id = TaskId::new("task-prune")?;
-    dispatch(
-        &owner,
-        BrokerRequest::PublishTask(PublishTaskRequest {
-            request_id: request_id("publish-prune")?,
-            namespace_id: namespace_id.clone(),
-            task_id: task_id.clone(),
-            objective: TaskObjective::new("prune completed task")?,
-        }),
-        1_500,
-    )?;
-    let lease_id = LeaseId::new("lease-prune")?;
-    let claim = dispatch(
-        &owner,
-        BrokerRequest::ClaimTask(ClaimTaskRequest {
-            request_id: request_id("claim-prune")?,
-            group_id: group_id.clone(),
-            member_id: member_id.clone(),
-            expected_term: agent_broker_domain::Term::INITIAL,
-            expected_generation: generation,
-            lease_id: lease_id.clone(),
-            lease_duration: LeaseDurationMs::new(60_000)?,
-        }),
-        2_000,
-    )?;
-    let SuccessPayload::TaskClaimed {
-        claimed: Some(lease),
-        ..
-    } = claim
-    else {
-        return Err("claim must return lease payload".into());
-    };
-    let lease_epoch = lease.lease_epoch;
-    dispatch(
-        &owner,
-        BrokerRequest::CompleteTask(CompleteTaskRequest {
-            request_id: request_id("complete-prune")?,
-            task_id: task_id.clone(),
-            group_id,
-            member_id,
-            expected_term: agent_broker_domain::Term::INITIAL,
-            expected_generation: generation,
-            expected_lease_epoch: lease_epoch,
-            lease_id,
-            result: TaskResult::new("done")?,
-        }),
-        3_000,
-    )?;
+    let (expected_generation, lease) = seed_claimed_task(&mut consensus, &task_id)?;
+    consensus.propose(BrokerCommand::CompleteTask(CompleteTaskCommand {
+        task_id: task_id.clone(),
+        group_id: ConsumerGroupId::new("engineering")?,
+        member_id: ConsumerId::new("worker-a")?,
+        expected_term: Term::INITIAL,
+        expected_generation,
+        expected_lease_epoch: lease.lease_epoch,
+        lease_id: lease.lease_id,
+        result: TaskResult::new("done")?,
+        completed_at_ms: TimestampMs::new(3_000),
+    }))?;
 
     let policy = MaintenancePolicy::new(1_000, 1_000_000, 5_000, 1_024, 4, 1_024, 4)?;
-    let result = owner.run_maintenance(policy, TimestampMs::new(10_000))?;
+    let (outcome, mut consensus) = maintain(consensus, &directory, policy, 10_000)?;
     assert_eq!(
-        result,
+        outcome,
         MaintenanceOutcome::Applied(MaintenanceResult {
             pruned_completed_tasks: 1,
             reaped_stale_members: 0,
         })
     );
 
-    let republished = dispatch(
-        &owner,
-        BrokerRequest::PublishTask(PublishTaskRequest {
-            request_id: request_id("republish-pruned")?,
-            namespace_id,
-            task_id,
-            objective: TaskObjective::new("identity released after prune")?,
-        }),
-        11_000,
-    )?;
-    assert!(matches!(republished, SuccessPayload::TaskPublished { .. }));
+    let republished = consensus.propose(publish(&task_id, 11_000)?)?;
+    assert!(matches!(
+        republished,
+        BrokerMutationResult::TaskPublished(result) if result.status == TaskStatus::Queued
+    ));
     Ok(())
 }
 
@@ -345,7 +263,9 @@ fn a_failed_consensus_stop_is_the_state_owner_join_result() -> Result<(), Box<dy
 fn unparked_maintenance_thread_stops_without_waiting_for_its_interval() -> Result<(), Box<dyn Error>>
 {
     const INTERVAL: Duration = Duration::from_secs(30);
-    let (owner, _directory) = state_owner()?;
+    let directory = tempdir()?;
+    let service = BrokerApplicationService::new(open(&directory)?, BrokerCapacityPolicy::default());
+    let (owner, _thread) = StateOwnerHandle::spawn(BrokerRequestDispatcher::new(service), 16)?;
     let policy = MaintenancePolicy::new(1_000, 1_000, 30_000, 1, 1, 1, 1)?;
     let stop = Arc::new(AtomicBool::new(false));
     let started = Instant::now();

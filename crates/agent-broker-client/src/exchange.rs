@@ -6,9 +6,9 @@ use agent_broker_application::{BrokerErrorDisposition, CommandSessionOwnerStatus
 use agent_broker_application::{CommandIdentity, SessionOwnerEpoch};
 use agent_broker_domain::AuthorityRevision;
 use agent_broker_protocol::{
-    AuthorityRecordRequestV3, AuthorityReleaseRequestV3, BrokerRequest, OwnerAcquisitionRequestV3,
-    OwnerIdentifiedBrokerRequestV3, ProtocolCodecError, RequestId, ResponseDecodeError,
-    SuccessPayload, decode_authority_record_response_with_limit,
+    AuthorityRecordRequestV3, AuthorityReleaseRequestV3, BrokerRequest, HealthRequest, Operation,
+    OwnerAcquisitionRequestV3, OwnerIdentifiedBrokerRequestV3, ProtocolCodecError, RequestId,
+    ResponseDecodeError, SuccessPayload, decode_authority_record_response_with_limit,
     decode_authority_release_response_with_limit, decode_owner_acquisition_response_with_limit,
     decode_owner_mutation_response_with_limit, decode_response_for_operation_with_limit,
     encode_authority_record_request_with_limit, encode_authority_release_request_with_limit,
@@ -46,14 +46,18 @@ fn exchange<T>(
     })
 }
 
-pub(crate) fn legacy(
-    request: &BrokerRequest,
+pub(crate) fn health(
+    request: &HealthRequest,
     max_bytes: usize,
 ) -> Result<Exchange<SuccessPayload>, ClientError> {
-    let request_id = request.request_id().clone();
-    let operation = request.operation();
+    let request_id = request.request_id.clone();
     exchange(encode_request(request), move |response| {
-        decode_response_for_operation_with_limit(response, &request_id, operation, max_bytes)
+        decode_response_for_operation_with_limit(
+            response,
+            &request_id,
+            Operation::Health,
+            max_bytes,
+        )
     })
 }
 

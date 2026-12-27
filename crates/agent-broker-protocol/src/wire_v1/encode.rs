@@ -6,8 +6,8 @@ use agent_broker_domain::{
 use serde_json::Value;
 
 use crate::{
-    BrokerRequest, BrokerResponse, ClaimTaskRequest, CompleteTaskRequest, PROTOCOL_VERSION,
-    RenewTaskLeaseRequest, SuccessPayload,
+    BrokerRequest, BrokerResponse, ClaimTaskRequest, CompleteTaskRequest, HealthRequest, Operation,
+    PROTOCOL_VERSION, RenewTaskLeaseRequest, SuccessPayload,
 };
 
 use super::{
@@ -15,37 +15,37 @@ use super::{
     invalid_request, object,
 };
 
-/// Encode one validated request with canonical protocol-v1 key ordering and NDJSON framing.
+/// Encode one health request with canonical protocol-v1 key ordering and NDJSON framing.
 ///
 /// # Errors
 ///
 /// Returns [`ProtocolCodecError`] if serialization fails or the encoded frame exceeds the default
 /// bound.
-pub fn encode_request(request: &BrokerRequest) -> Result<Vec<u8>, ProtocolCodecError> {
+pub fn encode_request(request: &HealthRequest) -> Result<Vec<u8>, ProtocolCodecError> {
     encode_request_with_limit(request, DEFAULT_MAX_FRAME_BYTES)
 }
 
-/// Encode one request using an explicit frame limit.
+/// Encode one health request using an explicit frame limit.
 ///
 /// # Errors
 ///
 /// Returns [`ProtocolCodecError`] if serialization fails or the encoded frame exceeds the bound.
 pub fn encode_request_with_limit(
-    request: &BrokerRequest,
+    request: &HealthRequest,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, ProtocolCodecError> {
     let root = object([
-        ("operation", Value::from(request.operation().as_str())),
-        ("payload", request_payload(request)),
-        ("request_id", Value::from(request.request_id().as_str())),
+        ("operation", Value::from(Operation::Health.as_str())),
+        ("payload", object([])),
+        ("request_id", Value::from(request.request_id.as_str())),
         ("version", Value::from(PROTOCOL_VERSION)),
     ]);
     encode_bounded(&root, max_frame_bytes)
 }
 
+/// Encode the payload of a protocol-v3 mutation.
 pub(crate) fn request_payload(request: &BrokerRequest) -> Value {
     match request {
-        BrokerRequest::Health(_) => object([]),
         BrokerRequest::EnsureNamespace(request) => {
             object([("namespace_id", Value::from(request.namespace_id.as_str()))])
         }

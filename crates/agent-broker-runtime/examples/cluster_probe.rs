@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use agent_broker_application::BrokerErrorCode;
 use agent_broker_client::{BrokerClient, BrokerClientConfig, ClientError};
-use agent_broker_domain::NamespaceId;
+use agent_broker_domain::{AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision};
 use serde_json::json;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,14 +30,14 @@ fn main() {
 fn run() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let first = args.next().ok_or(
-        "usage: cluster_probe <namespace> <min-reachable> <host:port>... | expect-rejected <namespace> <host:port> | assert-exact <term> <revision> <min-reachable> <host:port>...",
+        "usage: cluster_probe <fence-key> <min-reachable> <host:port>... | expect-rejected <fence-key> <host:port> | assert-exact <term> <revision> <min-reachable> <host:port>...",
     )?;
     match first.as_str() {
         "expect-rejected" => return expect_rejected_write(args),
         "assert-exact" => return assert_exact_convergence(args),
         _ => {}
     }
-    let namespace = NamespaceId::new(first)?;
+    let key = AuthorityFenceKey::new(first)?;
     let min_reachable = args
         .next()
         .ok_or("cluster_probe min-reachable is missing")?
@@ -53,7 +53,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let committed = loop {
-        if let Some(committed) = try_commit(&namespace, &addresses)? {
+        if let Some(committed) = try_commit(&key, &addresses)? {
             break committed;
         }
         if Instant::now() >= deadline {
@@ -84,9 +84,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn expect_rejected_write(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
-    let namespace = NamespaceId::new(
+    let key = AuthorityFenceKey::new(
         args.next()
-            .ok_or("cluster_probe expect-rejected namespace is missing")?,
+            .ok_or("cluster_probe expect-rejected fence key is missing")?,
     )?;
     let address = args
         .next()
@@ -99,7 +99,7 @@ fn expect_rejected_write(mut args: impl Iterator<Item = String>) -> Result<(), B
     let mut client = new_client(address)?;
     let before = client.health()?;
     let started = Instant::now();
-    match client.ensure_namespace(namespace) {
+    match record(&mut client, key)? {
         Ok(_) => Err("isolated cluster member unexpectedly ACKed a mutation".into()),
         Err(ClientError::Broker(error)) if is_uncommitted(error.code()) => {
             println!(
@@ -206,6 +206,19 @@ fn assert_exact_convergence(mut args: impl Iterator<Item = String>) -> Result<()
     }
 }
 
+/// Commit one replayable fence record: the mutation that needs no command session.
+fn record(
+    client: &mut BrokerClient,
+    key: AuthorityFenceKey,
+) -> Result<Result<AuthorityRevision, ClientError>, Box<dyn Error>> {
+    Ok(client.authority_record(
+        key,
+        AuthorityRevision::new(1)?,
+        AuthorityId::new("cluster-probe")?,
+        AuthorityOwnerId::new("cluster-probe")?,
+    ))
+}
+
 /// Whether a node answered that it could not commit the write.
 fn is_uncommitted(code: BrokerErrorCode) -> bool {
     matches!(
@@ -215,7 +228,7 @@ fn is_uncommitted(code: BrokerErrorCode) -> bool {
 }
 
 fn try_commit(
-    namespace: &NamespaceId,
+    key: &AuthorityFenceKey,
     addresses: &[SocketAddr],
 ) -> Result<Option<CommittedProbe>, Box<dyn Error>> {
     for &address in addresses {
@@ -224,7 +237,7 @@ fn try_commit(
             Err(ClientError::Transport(_)) => continue,
             Err(error) => return Err(error.into()),
         };
-        match client.ensure_namespace(namespace.clone()) {
+        match record(&mut client, key.clone())? {
             Ok(_) => {
                 let health = client.health()?;
                 return Ok(Some(CommittedProbe {

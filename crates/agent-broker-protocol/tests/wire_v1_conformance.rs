@@ -3,12 +3,12 @@ use std::error::Error;
 use agent_broker_application::{BrokerErrorCode, BrokerErrorDisposition};
 use agent_broker_domain::{
     ConsumerGroupId, ConsumerId, Generation, LeaseEpoch, LeaseId, NamespaceId, Revision, TaskId,
-    TaskObjective, TaskStatus, Term, TimestampMs,
+    TaskStatus, Term, TimestampMs,
 };
 use agent_broker_protocol::{
-    BrokerRequest, BrokerResponse, DEFAULT_MAX_FRAME_BYTES, ErrorPayload, HealthRequest,
-    MAX_ERROR_MESSAGE_BYTES, ProtocolCodecError, PublishTaskRequest, RequestId, SuccessPayload,
-    decode_request, decode_request_with_limit, encode_request, encode_request_with_limit,
+    BrokerResponse, DEFAULT_MAX_FRAME_BYTES, ErrorPayload, HealthRequest, MAX_ERROR_MESSAGE_BYTES,
+    ProtocolCodecError, RequestId, SuccessPayload, decode_request, decode_request_with_limit,
+    decode_wire_request_with_limit, encode_request, encode_request_with_limit,
     encode_response_with_limit,
 };
 
@@ -141,18 +141,22 @@ fn lease_reference_responses() -> Result<Vec<BrokerResponse>, Box<dyn Error>> {
 }
 
 #[test]
-fn request_corpus_round_trips_byte_for_byte() -> Result<(), Box<dyn Error>> {
-    let mut frame_count = 0;
-    for frame in REQUEST_CORPUS.split_inclusive(|byte| *byte == b'\n') {
-        if frame.is_empty() {
-            continue;
-        }
-        let request = decode_request(frame)?;
-        let encoded = encode_request(&request)?;
-        assert_eq!(encoded, frame);
-        frame_count += 1;
+fn frozen_health_request_round_trips_and_every_v1_mutation_is_refused() -> Result<(), Box<dyn Error>>
+{
+    let mut frames = REQUEST_CORPUS.split_inclusive(|byte| *byte == b'\n');
+    let health = frames.next().ok_or("missing health corpus frame")?;
+    assert_eq!(encode_request(&decode_request(health)?)?, health);
+
+    let mut refused = 0;
+    for frame in frames {
+        assert!(matches!(
+            decode_wire_request_with_limit(frame, DEFAULT_MAX_FRAME_BYTES),
+            Err(ProtocolCodecError::InvalidRequest(message))
+                if message.starts_with("unsupported Broker operation")
+        ));
+        refused += 1;
     }
-    assert_eq!(frame_count, 10);
+    assert_eq!(refused, 9);
     Ok(())
 }
 
@@ -175,13 +179,12 @@ fn response_encoder_matches_corpus_byte_for_byte() -> Result<(), Box<dyn Error>>
 
 #[test]
 fn strict_request_decoder_rejects_schema_and_type_drift() {
-    let invalid_frames: [&[u8]; 7] = [
+    let invalid_frames: [&[u8]; 6] = [
         br#"{"version":1,"request_id":"x","operation":"health","payload":{},"extra":1}"#,
-        br#"{"version":1,"request_id":"x","operation":"namespace.ensure","payload":{"namespace_id":"project-a","extra":1}}"#,
-        br#"{"version":1,"request_id":"x","operation":"namespace.ensure"}"#,
+        br#"{"version":1,"request_id":"x","operation":"health","payload":{"extra":1}}"#,
+        br#"{"version":1,"request_id":"x","operation":"health"}"#,
         br#"{"version":2,"request_id":"x","operation":"health","payload":{}}"#,
         br#"{"version":1,"request_id":"x","operation":"unknown","payload":{}}"#,
-        br#"{"version":1,"request_id":"x","operation":"group.heartbeat","payload":{"group_id":"engineering","member_id":"worker-a","expected_generation":true}}"#,
         br#"{"version":1,"request_id":"?","operation":"health","payload":{}}"#,
     ];
     for frame in invalid_frames {
@@ -194,9 +197,9 @@ fn strict_request_decoder_rejects_schema_and_type_drift() {
 
 #[test]
 fn codec_enforces_request_response_bounds() -> Result<(), Box<dyn Error>> {
-    let health = BrokerRequest::Health(HealthRequest {
+    let health = HealthRequest {
         request_id: request_id("bound-check")?,
-    });
+    };
     assert!(matches!(
         encode_request_with_limit(&health, 8),
         Err(ProtocolCodecError::FrameTooLarge { .. })
@@ -218,23 +221,5 @@ fn codec_enforces_request_response_bounds() -> Result<(), Box<dyn Error>> {
         encode_response_with_limit(&error_response, DEFAULT_MAX_FRAME_BYTES),
         Err(ProtocolCodecError::ErrorMessageTooLarge { .. })
     ));
-    Ok(())
-}
-
-#[test]
-fn codec_preserves_utf8_without_ascii_escaping() -> Result<(), Box<dyn Error>> {
-    let request = BrokerRequest::PublishTask(PublishTaskRequest {
-        request_id: request_id("utf8")?,
-        namespace_id: NamespaceId::new("project-a")?,
-        task_id: TaskId::new("task-utf8")?,
-        objective: TaskObjective::new("한글 ✓")?,
-    });
-    let encoded = encode_request(&request)?;
-    assert!(
-        encoded
-            .windows("한글 ✓".len())
-            .any(|window| window == "한글 ✓".as_bytes())
-    );
-    assert_eq!(decode_request(&encoded)?, request);
     Ok(())
 }

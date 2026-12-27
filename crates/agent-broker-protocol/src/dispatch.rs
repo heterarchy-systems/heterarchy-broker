@@ -118,50 +118,26 @@ where
             .map(DispatchResult::AuthorityReleased)
     }
 
-    /// Dispatch one validated protocol request using the runtime-supplied observation time.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrokerError`] when application, fencing, capacity, or consensus validation rejects
-    /// the request.
-    pub fn dispatch(
-        &mut self,
-        request: BrokerRequest,
-        observed_at_ms: TimestampMs,
-    ) -> Result<DispatchResult, BrokerError> {
-        match request {
-            BrokerRequest::Health(_) => Ok(DispatchResult::Health(self.service.health())),
-            request => self.dispatch_mutation(None, request, observed_at_ms),
-        }
+    /// Answer the only protocol-v1 request from current health metadata.
+    #[must_use]
+    pub fn dispatch_health(&self) -> DispatchResult {
+        DispatchResult::Health(self.service.health())
     }
 
     /// Dispatch one mutation with a durable command identity.
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] for health, capability normalization, application rejection,
-    /// consensus failure, or `COMMIT_OUTCOME_UNKNOWN` after a post-submit response deadline.
+    /// Returns [`BrokerError`] for capability normalization, application rejection, consensus
+    /// failure, or `COMMIT_OUTCOME_UNKNOWN` after a post-submit response deadline.
     pub fn dispatch_identified(
         &mut self,
         identity: CommandIdentity,
         request: BrokerRequest,
         observed_at_ms: TimestampMs,
     ) -> Result<DispatchResult, BrokerError> {
-        self.dispatch_mutation(Some(identity), request, observed_at_ms)
-    }
-
-    fn dispatch_mutation(
-        &mut self,
-        identity: Option<CommandIdentity>,
-        request: BrokerRequest,
-        observed_at_ms: TimestampMs,
-    ) -> Result<DispatchResult, BrokerError> {
         let service = &mut self.service;
         match request {
-            BrokerRequest::Health(_) => Err(BrokerError::new(
-                BrokerErrorCode::InvalidRequest,
-                "identified protocol requests are mutation-only",
-            )),
             BrokerRequest::EnsureNamespace(request) => service
                 .ensure_namespace(identity, request.namespace_id)
                 .map(DispatchResult::Namespace),

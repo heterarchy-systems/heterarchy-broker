@@ -2,13 +2,13 @@ use serde::Deserialize;
 
 use crate::wire_v1::{ensure_frame_limit, invalid_request};
 use crate::{
-    BrokerRequest, BrokerRequestV3, PROTOCOL_VERSION, PROTOCOL_VERSION_V3, ProtocolCodecError,
+    BrokerRequestV3, HealthRequest, PROTOCOL_VERSION, PROTOCOL_VERSION_V3, ProtocolCodecError,
     RequestId, decode_request_v3_with_limit, decode_request_with_limit,
 };
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum BrokerWireRequest {
-    V1(BrokerRequest),
+    V1(HealthRequest),
     V3(BrokerRequestV3),
 }
 
@@ -23,7 +23,7 @@ impl BrokerWireRequest {
     #[must_use]
     pub fn request_id(&self) -> &RequestId {
         match self {
-            Self::V1(request) => request.request_id(),
+            Self::V1(request) => &request.request_id,
             Self::V3(request) => request.request_id(),
         }
     }
@@ -42,12 +42,12 @@ struct VersionProbe {
     version: u32,
 }
 
-/// Decode a strict protocol-v1 or owner-aware protocol-v3 request using an explicit frame bound.
+/// Decode a strict protocol-v1 health or owner-aware protocol-v3 request using an explicit frame bound.
 ///
 /// # Errors
 ///
-/// Returns [`ProtocolCodecError`] for malformed JSON, unsupported versions, schema drift, invalid
-/// identity, invalid Broker payloads, or frame-size violations.
+/// Returns [`ProtocolCodecError`] for malformed JSON, unsupported versions or operations, schema
+/// drift, invalid identity, invalid Broker payloads, or frame-size violations.
 pub fn decode_wire_request_with_limit(
     frame: &[u8],
     max_frame_bytes: usize,

@@ -16,8 +16,9 @@ use agent_broker_domain::commands::{
 };
 use agent_broker_domain::results::BrokerMutationResult;
 use agent_broker_domain::{
-    BrokerStateMachine, Capabilities, ConsumerGroupId, ConsumerId, LeaseId, NamespaceId, TaskId,
-    TaskObjective, TaskResult, Term, TimestampMs,
+    AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision, BrokerStateMachine,
+    Capabilities, ConsumerGroupId, ConsumerId, LeaseId, NamespaceId, TaskId, TaskObjective,
+    TaskResult, Term, TimestampMs,
 };
 use agent_broker_storage::{
     BrokerStateRepository, JournalCompactionPolicy, JournaledBrokerStateRepository,
@@ -443,22 +444,19 @@ fn measure_protocol(process: &ProcessProbe) -> Result<ProtocolMetrics, Box<dyn E
     let p95 = percentile(&latency_micros, 95) / 1_000.0;
     let p99 = percentile(&latency_micros, 99) / 1_000.0;
 
-    let namespace_id = NamespaceId::new("queue-perf")?;
-    client.ensure_namespace(namespace_id.clone())?;
     let barrier = Arc::new(Barrier::new(QUEUE_SATURATION_CLIENTS));
     let mut handles = Vec::with_capacity(QUEUE_SATURATION_CLIENTS);
     for index in 0..QUEUE_SATURATION_CLIENTS {
         let barrier = Arc::clone(&barrier);
-        let namespace_id = namespace_id.clone();
+        let key = AuthorityFenceKey::new(format!("queue-{index}"))?;
+        let revision = AuthorityRevision::new(1)?;
+        let authority_id = AuthorityId::new("queue-perf")?;
+        let owner_instance_id = AuthorityOwnerId::new("queue-perf")?;
         handles.push(thread::spawn(move || -> Result<(f64, bool), String> {
             let mut client = BrokerClient::new(config).map_err(|error| error.to_string())?;
             barrier.wait();
             let start = Instant::now();
-            let result = client.publish_task(
-                namespace_id,
-                TaskId::new(format!("queue-{index}")).map_err(|error| error.to_string())?,
-                TaskObjective::new("queue saturation").map_err(|error| error.to_string())?,
-            );
+            let result = client.authority_record(key, revision, authority_id, owner_instance_id);
             let rejected = match result {
                 Ok(_) => false,
                 Err(ClientError::Broker(error))

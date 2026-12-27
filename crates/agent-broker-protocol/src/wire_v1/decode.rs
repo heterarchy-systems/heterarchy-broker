@@ -11,8 +11,8 @@ use serde_json::Value;
 use crate::{
     BrokerRequest, ClaimTaskRequest, CompleteTaskRequest, DeclaredCapabilities,
     EnsureConsumerGroupRequest, EnsureNamespaceRequest, HealthRequest, HeartbeatRequest,
-    JoinConsumerGroupRequest, LeaveConsumerGroupRequest, Operation, PROTOCOL_VERSION,
-    PublishTaskRequest, RenewTaskLeaseRequest, RequestId, SuccessPayload,
+    JoinConsumerGroupRequest, LeaveConsumerGroupRequest, Operation, OperationParseError,
+    PROTOCOL_VERSION, PublishTaskRequest, RenewTaskLeaseRequest, RequestId, SuccessPayload,
 };
 
 use super::{
@@ -209,13 +209,13 @@ struct TaskLeaseRenewedResultWire {
     generation: u64,
 }
 
-/// Decode one bounded protocol-v1 JSON/NDJSON request frame.
+/// Decode one bounded protocol-v1 JSON/NDJSON health request frame.
 ///
 /// # Errors
 ///
-/// Returns [`ProtocolCodecError`] for oversize frames, invalid JSON, unknown fields/operations,
-/// version mismatch, wrong JSON types, or values that violate validated Broker input contracts.
-pub fn decode_request(frame: &[u8]) -> Result<BrokerRequest, ProtocolCodecError> {
+/// Returns [`ProtocolCodecError`] for oversize frames, invalid JSON, unknown fields, any operation
+/// other than `health`, version mismatch, wrong JSON types, or an invalid request ID.
+pub fn decode_request(frame: &[u8]) -> Result<HealthRequest, ProtocolCodecError> {
     decode_request_with_limit(frame, DEFAULT_MAX_FRAME_BYTES)
 }
 
@@ -227,7 +227,7 @@ pub fn decode_request(frame: &[u8]) -> Result<BrokerRequest, ProtocolCodecError>
 pub fn decode_request_with_limit(
     frame: &[u8],
     max_frame_bytes: usize,
-) -> Result<BrokerRequest, ProtocolCodecError> {
+) -> Result<HealthRequest, ProtocolCodecError> {
     ensure_frame_limit(frame.len(), max_frame_bytes)?;
     let envelope: RequestEnvelopeWire = serde_json::from_slice(frame).map_err(|error| {
         invalid_request(format!(
@@ -240,11 +240,18 @@ pub fn decode_request_with_limit(
             envelope.version
         )));
     }
-    decode_request_parts(envelope.request_id, &envelope.operation, envelope.payload)
+    let request_id = field("request_id", RequestId::new(envelope.request_id))?;
+    if envelope.operation != Operation::Health.as_str() {
+        return Err(invalid_request(
+            OperationParseError(envelope.operation).to_string(),
+        ));
+    }
+    let EmptyPayload {} = decode_payload(envelope.payload)?;
+    Ok(HealthRequest { request_id })
 }
 
-/// Validate the request fields shared by every protocol version.
-pub(crate) fn decode_request_parts(
+/// Decode the mutation carried by a protocol-v3 envelope.
+pub(crate) fn decode_mutation_parts(
     request_id: String,
     operation: &str,
     payload: Value,
@@ -518,10 +525,9 @@ fn decode_operation(
     payload: Value,
 ) -> Result<BrokerRequest, ProtocolCodecError> {
     match operation {
-        Operation::Health => {
-            let EmptyPayload {} = decode_payload(payload)?;
-            Ok(BrokerRequest::Health(HealthRequest { request_id }))
-        }
+        Operation::Health => Err(invalid_request(
+            "protocol-v3 owner-aware requests are mutation-only; health remains protocol-v1/read-only",
+        )),
         Operation::EnsureNamespace => {
             let wire: NamespacePayload = decode_payload(payload)?;
             Ok(BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {

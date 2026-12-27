@@ -10,30 +10,20 @@ use agent_broker_application::{
     BrokerApplicationService, BrokerError, BrokerErrorCode, BrokerErrorDisposition,
     CommandSessionId, ConsensusAdapter, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
-use agent_broker_client::{
-    BrokerClient, BrokerClientConfig, ClaimInput, ClientError, CompleteInput, RenewInput,
-};
+use agent_broker_client::{BrokerClient, BrokerClientConfig, ClientError};
 use agent_broker_consensus::StandaloneConsensusAdapter;
 use agent_broker_domain::commands::BrokerCommand;
 use agent_broker_domain::results::BrokerMutationResult;
 use agent_broker_domain::{
-    BrokerCapacityPolicy, ConsumerGroupId, ConsumerId, LeaseDurationMs, LeaseId, NamespaceId,
-    TaskId, TaskObjective, TaskResult, TaskStatus, Term,
+    AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision, BrokerCapacityPolicy, Term,
 };
-use agent_broker_protocol::{BrokerRequestDispatcher, DeclaredCapabilities};
+use agent_broker_protocol::BrokerRequestDispatcher;
 use agent_broker_runtime::{
     BrokerBindPolicy, BrokerServerConfig, BrokerStateProcessLock, RuntimeError, StateOwnerHandle,
-    TcpBrokerServer, join_until,
+    TcpBrokerServer,
 };
 use agent_broker_storage::{JournalCompactionPolicy, JournaledBrokerStateRepository};
 use tempfile::tempdir;
-
-struct TestServer {
-    address: SocketAddr,
-    stop: Arc<AtomicBool>,
-    handle: thread::JoinHandle<Result<(), RuntimeError>>,
-    state_owner_thread: thread::JoinHandle<Result<(), BrokerError>>,
-}
 
 struct BlockingConsensus {
     inner: StandaloneConsensusAdapter<JournaledBrokerStateRepository>,
@@ -71,51 +61,24 @@ impl ConsensusAdapter for BlockingConsensus {
     }
 }
 
-impl TestServer {
-    fn stop(self) -> Result<(), Box<dyn Error>> {
-        self.stop.store(true, Ordering::Release);
-        match self.handle.join() {
-            Ok(result) => result?,
-            Err(_) => return Err("Broker server thread panicked".into()),
-        }
-        join_until(
-            self.state_owner_thread,
-            Instant::now() + Duration::from_secs(10),
-        )??;
-        Ok(())
-    }
-}
-
-fn spawn_test_server(state_path: std::path::PathBuf) -> Result<TestServer, Box<dyn Error>> {
-    let repository = JournaledBrokerStateRepository::new(
-        state_path,
-        JournalCompactionPolicy::new(10_000, 64 * 1024 * 1024)?,
-    );
-    let consensus = StandaloneConsensusAdapter::new(repository)?;
-    let service = BrokerApplicationService::new(consensus, BrokerCapacityPolicy::default());
-    let dispatcher = BrokerRequestDispatcher::new(service);
-    let (state_owner, state_owner_thread) = StateOwnerHandle::spawn(dispatcher, 16)?;
-    let server = TcpBrokerServer::bind(
-        BrokerServerConfig {
-            address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            max_frame_bytes: 128 * 1024,
-            max_connections: 16,
-            connection_io_timeout: Duration::from_millis(250),
-        },
-        state_owner,
-    )?;
-    let address = server.local_addr()?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let handle = thread::Builder::new()
-        .name("agent-broker-test-server".to_owned())
-        .spawn(move || server.serve_until(thread_stop.as_ref()))?;
-    Ok(TestServer {
-        address,
-        stop,
-        handle,
-        state_owner_thread,
-    })
+/// One fence record: a mutation that needs no command session, so every topology accepts it.
+fn fence(
+    key: &str,
+) -> Result<
+    (
+        AuthorityFenceKey,
+        AuthorityRevision,
+        AuthorityId,
+        AuthorityOwnerId,
+    ),
+    Box<dyn Error>,
+> {
+    Ok((
+        AuthorityFenceKey::new(key)?,
+        AuthorityRevision::new(1)?,
+        AuthorityId::new("saturation-authority")?,
+        AuthorityOwnerId::new("saturation-owner")?,
+    ))
 }
 
 fn wait_for_state_owner_load(
@@ -213,26 +176,26 @@ fn saturated_state_owner_rejects_v3_before_application_and_recovers_after_drain(
         .name("agent-broker-saturation-server".to_owned())
         .spawn(move || server.serve_until(server_stop.as_ref()))?;
 
-    let first_namespace = NamespaceId::new("saturation-first")?;
+    let (key, revision, authority_id, owner_id) = fence("saturation-first")?;
     let first = thread::spawn(move || {
         let mut client = BrokerClient::new(BrokerClientConfig {
             address,
             timeout: Duration::from_secs(2),
             max_response_frame_bytes: 128 * 1024,
         })?;
-        client.ensure_namespace(first_namespace)
+        client.authority_record(key, revision, authority_id, owner_id)
     });
     entered_receiver.recv_timeout(Duration::from_secs(2))?;
     wait_for_state_owner_load(&owner, 1, 0)?;
 
-    let second_namespace = NamespaceId::new("saturation-second")?;
+    let (key, revision, authority_id, owner_id) = fence("saturation-second")?;
     let second = thread::spawn(move || {
         let mut client = BrokerClient::new(BrokerClientConfig {
             address,
             timeout: Duration::from_secs(2),
             max_response_frame_bytes: 128 * 1024,
         })?;
-        client.ensure_namespace(second_namespace)
+        client.authority_record(key, revision, authority_id, owner_id)
     });
     wait_for_state_owner_load(&owner, 1, 1)?;
 
@@ -256,7 +219,8 @@ fn saturated_state_owner_rejects_v3_before_application_and_recovers_after_drain(
     let _ = join_client(second, "second saturation client")?;
     wait_for_state_owner_load(&owner, 0, 0)?;
 
-    overload_client.ensure_namespace(NamespaceId::new("saturation-after-drain")?)?;
+    let (key, revision, authority_id, owner_id) = fence("saturation-after-drain")?;
+    overload_client.authority_record(key, revision, authority_id, owner_id)?;
     assert_eq!(owner.load().queued_jobs, 0);
     overload_client.close();
     stop.store(true, Ordering::Release);
@@ -304,85 +268,5 @@ fn state_process_lock_excludes_second_owner() -> Result<(), Box<dyn Error>> {
     drop(first);
     let _third = BrokerStateProcessLock::acquire(&state_path)?;
     assert!(directory.path().join("broker-state.json.lock").is_file());
-    Ok(())
-}
-
-#[test]
-fn reusable_tcp_connection_runs_full_typed_lifecycle_through_durable_state_owner()
--> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    let state_path = directory.path().join("broker-state.json");
-    let server = spawn_test_server(state_path)?;
-    let mut client = BrokerClient::new(BrokerClientConfig {
-        address: server.address,
-        timeout: Duration::from_secs(2),
-        max_response_frame_bytes: 128 * 1024,
-    })?;
-
-    let initial = client.health()?;
-    assert_eq!(initial.term.get(), 1);
-    assert_eq!(initial.revision.get(), 0);
-
-    let namespace_id = NamespaceId::new("project-a")?;
-    client.ensure_namespace(namespace_id.clone())?;
-    let task_id = TaskId::new("task-1")?;
-    client.publish_task(
-        namespace_id.clone(),
-        task_id.clone(),
-        TaskObjective::new("runtime e2e")?,
-    )?;
-    let group_id = ConsumerGroupId::new("engineering")?;
-    client.ensure_consumer_group(namespace_id, group_id.clone())?;
-    let member_id = ConsumerId::new("worker-a")?;
-    let joined = client.join_consumer_group(
-        group_id.clone(),
-        member_id.clone(),
-        DeclaredCapabilities::new(["code", "review", "code"])?,
-    )?;
-    assert_eq!(joined.generation.get(), 1);
-
-    let lease_id = LeaseId::new("lease-1")?;
-    let claimed = client.claim_task(ClaimInput {
-        group_id: group_id.clone(),
-        member_id: member_id.clone(),
-        expected_term: initial.term,
-        expected_generation: joined.generation,
-        lease_id: lease_id.clone(),
-        lease_duration: LeaseDurationMs::new(60_000)?,
-    })?;
-    let Some(lease) = claimed.claimed else {
-        return Err("claim must contain a lease payload".into());
-    };
-    assert_eq!(lease.task_id, task_id);
-    let lease_epoch = lease.lease_epoch;
-    let heartbeat = client.heartbeat(group_id.clone(), member_id.clone(), joined.generation)?;
-    assert_eq!(heartbeat.generation, joined.generation);
-    let renewed = client.renew_task_lease(RenewInput {
-        task_id: task_id.clone(),
-        group_id: group_id.clone(),
-        member_id: member_id.clone(),
-        expected_term: initial.term,
-        expected_generation: joined.generation,
-        expected_lease_epoch: lease_epoch,
-        lease_id: lease_id.clone(),
-        lease_duration: LeaseDurationMs::new(60_000)?,
-    })?;
-    assert_eq!(renewed.lease_epoch, lease_epoch);
-    let completed = client.complete_task(CompleteInput {
-        task_id,
-        group_id: group_id.clone(),
-        member_id: member_id.clone(),
-        expected_term: initial.term,
-        expected_generation: joined.generation,
-        expected_lease_epoch: lease_epoch,
-        lease_id,
-        result: TaskResult::new("done")?,
-    })?;
-    assert_eq!(completed.status, TaskStatus::Completed);
-    let left = client.leave_consumer_group(group_id, member_id, joined.generation)?;
-    assert_eq!(left.member_count, 0);
-
-    client.close();
-    server.stop()?;
     Ok(())
 }

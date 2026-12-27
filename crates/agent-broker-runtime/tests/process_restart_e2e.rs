@@ -5,12 +5,11 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use agent_broker_client::{BrokerClient, BrokerClientConfig, ClaimInput, CompleteInput};
+use agent_broker_application::{CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId};
+use agent_broker_client::{BrokerClient, BrokerClientConfig};
 use agent_broker_domain::{
-    ConsumerGroupId, ConsumerId, Generation, LeaseDurationMs, LeaseEpoch, LeaseId, NamespaceId,
-    Revision, TaskId, TaskObjective, TaskResult, TaskStatus, Term,
+    AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision, Revision, Term,
 };
-use agent_broker_protocol::DeclaredCapabilities;
 use serde_json::Value;
 use tempfile::tempdir;
 
@@ -85,70 +84,40 @@ fn acked_mutations_survive_hard_process_kill_and_restart() -> Result<(), Box<dyn
     let initial = first.client.health()?;
     assert_eq!(initial.term, Term::INITIAL);
     assert_eq!(initial.revision, Revision::new(0));
-    let namespace_id = NamespaceId::new("project-a")?;
-    first.client.ensure_namespace(namespace_id.clone())?;
-    let task_id = TaskId::new("task-1")?;
-    first.client.publish_task(
-        namespace_id.clone(),
-        task_id.clone(),
-        TaskObjective::new("survive hard process kill")?,
+    let key = AuthorityFenceKey::new("leadership:survives-kill")?;
+    let revision = AuthorityRevision::new(41)?;
+    let owner = AuthorityOwnerId::new("process-a")?;
+    first.client.authority_record(
+        key.clone(),
+        revision,
+        AuthorityId::new("runtime-a")?,
+        owner.clone(),
     )?;
-    let group_id = ConsumerGroupId::new("engineering")?;
-    first
-        .client
-        .ensure_consumer_group(namespace_id, group_id.clone())?;
-    let member_id = ConsumerId::new("worker-a")?;
-    let joined = first.client.join_consumer_group(
-        group_id.clone(),
-        member_id.clone(),
-        DeclaredCapabilities::new(["code", "review"])?,
+    let session_id = CommandSessionId::new("survives-kill")?;
+    first.client.acquire_command_session_owner(
+        session_id.clone(),
+        SessionOwnerEpoch::INITIAL,
+        SessionOwnerInstanceId::new("process-a")?,
     )?;
-    assert_eq!(joined.generation, Generation::new(1));
-    let lease_id = LeaseId::new("lease-1")?;
-    let claimed = first.client.claim_task(ClaimInput {
-        group_id: group_id.clone(),
-        member_id: member_id.clone(),
-        expected_term: initial.term,
-        expected_generation: joined.generation,
-        lease_id: lease_id.clone(),
-        lease_duration: LeaseDurationMs::new(60_000)?,
-    })?;
-    let Some(lease) = claimed.claimed else {
-        return Err("claim must contain lease payload".into());
-    };
-    let lease_epoch = lease.lease_epoch;
-    assert_eq!(lease_epoch, LeaseEpoch::new(1));
-    let completed = first.client.complete_task(CompleteInput {
-        task_id: task_id.clone(),
-        group_id: group_id.clone(),
-        member_id: member_id.clone(),
-        expected_term: initial.term,
-        expected_generation: joined.generation,
-        expected_lease_epoch: lease_epoch,
-        lease_id: lease_id.clone(),
-        result: TaskResult::new("done")?,
-    })?;
-    assert_eq!(completed.status, TaskStatus::Completed);
     let committed_revision = first.client.health()?.revision;
-    assert!(committed_revision.get() >= 6);
+    assert!(committed_revision > initial.revision);
     first.crash()?;
 
     let mut second = start_broker(&state_path)?;
     let recovered_health = second.client.health()?;
     assert_eq!(recovered_health.term, initial.term);
     assert_eq!(recovered_health.revision, committed_revision);
-    let idempotent = second.client.complete_task(CompleteInput {
-        task_id,
-        group_id,
-        member_id,
-        expected_term: initial.term,
-        expected_generation: joined.generation,
-        expected_lease_epoch: lease_epoch,
-        lease_id,
-        result: TaskResult::new("done")?,
-    })?;
-    assert_eq!(idempotent.status, TaskStatus::Completed);
-    assert_eq!(second.client.health()?.revision, committed_revision);
+    // A lost owner record would bootstrap at epoch 1; a lost fence could not be released.
+    let next_epoch = second.client.acquire_command_session_owner(
+        session_id,
+        SessionOwnerEpoch::INITIAL,
+        SessionOwnerInstanceId::new("process-b")?,
+    )?;
+    assert_eq!(next_epoch.get(), 2);
+    assert_eq!(
+        second.client.authority_release(key, revision, owner)?,
+        revision
+    );
     second.crash()?;
     Ok(())
 }

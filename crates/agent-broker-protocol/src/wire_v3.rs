@@ -227,7 +227,7 @@ impl OwnerIdentifiedBrokerRequestV3 {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolCodecError`] when owner instance metadata is absent or `request` is health.
+    /// Returns [`ProtocolCodecError`] when owner instance metadata is absent.
     pub fn new(
         identity: CommandIdentity,
         request: BrokerRequest,
@@ -235,11 +235,6 @@ impl OwnerIdentifiedBrokerRequestV3 {
         if identity.owner_instance_id().is_none() {
             return Err(invalid_request(
                 "protocol-v3 owner-aware mutation requires command_session_owner_instance_id",
-            ));
-        }
-        if request.operation() == Operation::Health {
-            return Err(invalid_request(
-                "protocol-v3 owner-aware requests are mutation-only; health remains protocol-v1/read-only",
             ));
         }
         Ok(Self { identity, request })

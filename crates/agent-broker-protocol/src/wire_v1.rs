@@ -7,7 +7,7 @@ use std::fmt;
 use agent_broker_application::BrokerError;
 use serde_json::Value;
 
-pub(crate) use decode::{broker_error, decode_request_parts, decode_success_payload};
+pub(crate) use decode::{broker_error, decode_mutation_parts, decode_success_payload};
 pub use decode::{
     decode_request, decode_request_with_limit, decode_response_for_operation,
     decode_response_for_operation_with_limit,

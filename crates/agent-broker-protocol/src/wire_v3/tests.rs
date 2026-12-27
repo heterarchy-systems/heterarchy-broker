@@ -1,19 +1,17 @@
 use agent_broker_application::{
-    BrokerError, BrokerErrorCode, BrokerErrorDisposition, CommandIdentity, CommandSequence,
-    CommandSessionId, CommandSessionOwnerRecord, SessionOwnerBinding, SessionOwnerEpoch,
-    SessionOwnerInstanceId,
+    BrokerError, BrokerErrorCode, BrokerErrorDisposition, CommandSessionId,
+    CommandSessionOwnerRecord, SessionOwnerBinding, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
 use agent_broker_domain::results::{
     AuthorityRecordedResult, AuthorityReleasedResult, MutationMetadata,
 };
 use agent_broker_domain::{
-    AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision, NamespaceId, Revision,
-    Term,
+    AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision, Revision, Term,
 };
 use serde_json::Value;
 
 use super::*;
-use crate::{BrokerRequest, BrokerResponse, EnsureNamespaceRequest, Operation, RequestId};
+use crate::{BrokerResponse, Operation, RequestId};
 
 #[test]
 fn owner_acquisition_round_trips_strict_v3() -> Result<(), Box<dyn std::error::Error>> {
@@ -159,31 +157,37 @@ fn owner_status_response_round_trips_found_absent_and_rejects_malformed()
     Ok(())
 }
 
+/// The mutation payloads of the frozen v1 corpus are the payloads protocol v3 carries.
 #[test]
-fn owner_mutation_round_trips_strict_v3() -> Result<(), Box<dyn std::error::Error>> {
-    let identity = CommandIdentity::new_with_owner(
-        CommandSessionId::new("session-a")?,
-        SessionOwnerEpoch::new(2)?,
-        SessionOwnerInstanceId::new("process-a")?,
-        CommandSequence::new(1)?,
-    );
-    let request = OwnerIdentifiedBrokerRequestV3::new(
-        identity,
-        BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-            request_id: RequestId::new("v3-mutation-1")?,
-            namespace_id: NamespaceId::new("v3-owned")?,
-        }),
-    )?;
-    let frame = encode_owner_mutation_request_with_limit(&request, 16 * 1024)?;
-    let decoded = decode_request_v3_with_limit(&frame, 16 * 1024)?;
-    assert_eq!(decoded, BrokerRequestV3::Mutation(request));
-    let mut health: Value = serde_json::from_slice(&frame)?;
-    health["operation"] = Value::from("health");
-    health["payload"] = serde_json::json!({});
-    assert!(matches!(
-        decode_request_v3_with_limit(&serde_json::to_vec(&health)?, 16 * 1024),
-        Err(ProtocolCodecError::InvalidRequest(message)) if message.contains("mutation-only")
-    ));
+fn every_owner_mutation_round_trips_strict_v3() -> Result<(), Box<dyn std::error::Error>> {
+    let corpus = include_bytes!("../../../../compatibility/wire-v1/request_frames.ndjson");
+    let mut mutations = 0;
+    for frame in corpus.split_inclusive(|byte| *byte == b'\n') {
+        let mut root: Value = serde_json::from_slice(frame)?;
+        root["version"] = Value::from(3);
+        root["command_session_id"] = Value::from("session-a");
+        root["owner_epoch"] = Value::from(2);
+        root["owner_instance_id"] = Value::from("process-a");
+        root["command_sequence"] = Value::from(1);
+        let decoded = decode_request_v3_with_limit(&serde_json::to_vec(&root)?, 16 * 1024);
+        if root["operation"] == "health" {
+            assert!(matches!(
+                decoded,
+                Err(ProtocolCodecError::InvalidRequest(message)) if message.contains("mutation-only")
+            ));
+            continue;
+        }
+        let BrokerRequestV3::Mutation(request) = decoded? else {
+            return Err("expected an owner-aware mutation".into());
+        };
+        let encoded = encode_owner_mutation_request_with_limit(&request, 16 * 1024)?;
+        assert_eq!(serde_json::from_slice::<Value>(&encoded)?, root);
+
+        root["payload"]["extra"] = Value::from(1);
+        assert!(decode_request_v3_with_limit(&serde_json::to_vec(&root)?, 16 * 1024).is_err());
+        mutations += 1;
+    }
+    assert_eq!(mutations, 9);
     Ok(())
 }
 

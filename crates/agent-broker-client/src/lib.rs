@@ -20,7 +20,7 @@ pub use async_client::AsyncBrokerClient;
 pub use async_router::AsyncStaticClusterRouter;
 #[cfg(feature = "async")]
 pub use async_session_store::AsyncDurableClientSessionStore;
-pub use client::{BrokerClient, BrokerClientConfig, ClaimInput, CompleteInput, RenewInput};
+pub use client::{BrokerClient, BrokerClientConfig};
 pub use error::ClientError;
 #[cfg(feature = "async")]
 pub use router::{

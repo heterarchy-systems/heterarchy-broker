@@ -6,7 +6,7 @@ use agent_broker_domain::{
     LeaseDurationMs, LeaseEpoch, LeaseId, NamespaceId, TaskId, TaskObjective, TaskResult, Term,
 };
 
-/// Protocol generation of the unidentified request surface.
+/// Protocol generation without a caller identity. It answers only `health`.
 pub const PROTOCOL_VERSION: u32 = 1;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_DECLARED_CAPABILITIES: usize = 64;
@@ -111,7 +111,7 @@ impl DeclaredCapabilities {
     }
 }
 
-/// Stable protocol-v1 operation names.
+/// Stable operation names. Protocol v1 accepts only [`Operation::Health`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum Operation {
     Health,
@@ -171,7 +171,7 @@ impl TryFrom<&str> for Operation {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub struct OperationParseError(String);
+pub struct OperationParseError(pub(crate) String);
 
 impl fmt::Display for OperationParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -268,10 +268,9 @@ pub struct CompleteTaskRequest {
     pub result: TaskResult,
 }
 
-/// Fully validated protocol request ready to map into the application boundary.
+/// Fully validated mutation, accepted only inside an owner-aware protocol-v3 request.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum BrokerRequest {
-    Health(HealthRequest),
     EnsureNamespace(EnsureNamespaceRequest),
     PublishTask(PublishTaskRequest),
     EnsureConsumerGroup(EnsureConsumerGroupRequest),
@@ -287,7 +286,6 @@ impl BrokerRequest {
     #[must_use]
     pub const fn operation(&self) -> Operation {
         match self {
-            Self::Health(_) => Operation::Health,
             Self::EnsureNamespace(_) => Operation::EnsureNamespace,
             Self::PublishTask(_) => Operation::PublishTask,
             Self::EnsureConsumerGroup(_) => Operation::EnsureConsumerGroup,
@@ -303,7 +301,6 @@ impl BrokerRequest {
     #[must_use]
     pub fn request_id(&self) -> &RequestId {
         match self {
-            Self::Health(request) => &request.request_id,
             Self::EnsureNamespace(request) => &request.request_id,
             Self::PublishTask(request) => &request.request_id,
             Self::EnsureConsumerGroup(request) => &request.request_id,
