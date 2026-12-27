@@ -35,9 +35,9 @@ pub trait ConsensusAdapter {
 
     /// Return whether this adapter currently owns authority to initiate maintenance mutations.
     ///
-    /// Standalone and one-node adapters are always authoritative. Replicated adapters must override
-    /// this method and derive the answer from consensus leader state rather than local process
-    /// liveness or an application-side lease.
+    /// The standalone adapter is always authoritative. Replicated adapters must override this method
+    /// and derive the answer from consensus leader state rather than local process liveness or an
+    /// application-side lease.
     ///
     /// # Errors
     ///

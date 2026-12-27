@@ -6,11 +6,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use agent_broker_application::{
-    CommandIdentity, CommandSequence, CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId,
+    BrokerErrorCode, CommandIdentity, CommandSequence, CommandSessionId, SessionOwnerEpoch,
+    SessionOwnerInstanceId,
 };
 use agent_broker_client::{
-    AsyncStaticClusterRouter, StaticClusterNode, StaticClusterRouterConfig,
-    StaticClusterRoutingRetryPolicy,
+    AsyncStaticClusterRouter, ClientError, StaticClusterNode, StaticClusterRouterConfig,
+    StaticClusterRoutingError, StaticClusterRoutingRetryPolicy,
 };
 use agent_broker_domain::{
     AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision, ConsumerGroupId,
@@ -173,7 +174,7 @@ async fn run_failover_scenario(
         .authority_release(
             authority_key.clone(),
             initial_authority_revision,
-            authority_owner,
+            authority_owner.clone(),
         )
         .await?;
     assert_eq!(floor, initial_authority_revision);
@@ -198,7 +199,7 @@ async fn run_failover_scenario(
     let successor_revision = AuthorityRevision::new(8)?;
     let successor = router
         .authority_record(
-            authority_key,
+            authority_key.clone(),
             successor_revision,
             AuthorityId::new("rust-async-cluster-authority-b")?,
             AuthorityOwnerId::new("rust-async-cluster-owner-b")?,
@@ -218,6 +219,48 @@ async fn run_failover_scenario(
         )
         .await?;
     assert!(matches!(group, SuccessPayload::ConsumerGroup { .. }));
+
+    // With no node left alive, only acknowledged writes that were already durable can come back.
+    stop_all(children);
+    *children = start_cluster(launch).await?;
+    let _restarted_leader = wait_for_leader(router, children, None).await?;
+
+    for revision in [initial_authority_revision, successor_revision] {
+        assert_authority_a_fenced(router, &authority_key, &authority_owner, revision).await?;
+    }
+    let replayed = router
+        .execute_owned(
+            &identity(&session_id, owner_epoch, &owner_instance, 3)?,
+            &group_request,
+        )
+        .await?;
+    assert_eq!(replayed, group);
+    Ok(())
+}
+
+/// Revision 7 is also rejected by the released floor; revision 8 only by authority-b's record.
+async fn assert_authority_a_fenced(
+    router: &AsyncStaticClusterRouter,
+    key: &AuthorityFenceKey,
+    owner: &AuthorityOwnerId,
+    revision: AuthorityRevision,
+) -> Result<(), Box<dyn Error>> {
+    let stale = router
+        .authority_record(
+            key.clone(),
+            revision,
+            AuthorityId::new("rust-async-cluster-authority-a")?,
+            owner.clone(),
+        )
+        .await;
+    assert!(
+        matches!(
+            &stale,
+            Err(StaticClusterRoutingError::Client(ClientError::Broker(error)))
+                if error.code() == BrokerErrorCode::StaleFence
+        ),
+        "authority-a must stay fenced at {revision:?} after a full restart: {stale:?}"
+    );
     Ok(())
 }
 
