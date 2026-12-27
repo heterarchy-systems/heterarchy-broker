@@ -6,7 +6,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     ClientSessionStoreError, DurableClientSessionStore, DurableSessionOwner,
-    PendingOwnerAcquisition, ReservedCommand,
+    PendingOwnerAcquisition,
 };
 
 /// Async facade over the crash-safe local command-session store.
@@ -109,14 +109,6 @@ impl AsyncDurableClientSessionStore {
     ) -> Result<DurableSessionOwner, ClientSessionStoreError> {
         self.with_store(move |store| store.confirm_owner_acquisition(owner_epoch))
             .await
-    }
-
-    /// Read the exact in-flight mutation, if any.
-    ///
-    /// # Errors
-    /// Returns durable store errors or a blocking-task failure.
-    pub async fn in_flight(&self) -> Result<Option<ReservedCommand>, ClientSessionStoreError> {
-        self.with_store(|store| store.in_flight()).await
     }
 
     async fn with_store<T, F>(&self, operation: F) -> Result<T, ClientSessionStoreError>

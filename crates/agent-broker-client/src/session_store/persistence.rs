@@ -4,16 +4,14 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use agent_broker_application::{
-    CommandIdentity, CommandSequence, CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId,
+    CommandSequence, CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
-use agent_broker_protocol::{Operation, decode_request};
 use serde::{Deserialize, Serialize};
 use tempfile::Builder;
 
 use super::{
-    ClientSessionStoreError, DurableSessionOwner, InFlightEntry, OwnedActivity,
-    PendingOwnerAcquisition, ReservedCommand, SESSION_STORE_VERSION, SessionLifecycle,
-    invalid_state,
+    ClientSessionStoreError, DurableSessionOwner, OwnedActivity, PendingOwnerAcquisition,
+    SESSION_STORE_VERSION, SessionLifecycle, invalid_state,
 };
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -24,7 +22,8 @@ pub(super) struct PersistedSessionState {
     owner: Option<PersistedOwner>,
     pending_owner_acquisition: Option<PersistedPendingOwnerAcquisition>,
     next_sequence: u64,
-    in_flight: Option<PersistedInFlight>,
+    /// Always null: this store reserves no commands, so any other value must fail the load.
+    in_flight: Option<()>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -59,54 +58,31 @@ impl From<&PendingOwnerAcquisition> for PersistedPendingOwnerAcquisition {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PersistedInFlight {
-    owner_epoch: u64,
-    owner_instance_id: String,
-    sequence: u64,
-    request_frame: String,
-}
-
 impl SessionLifecycle {
     pub(super) fn to_persisted_state(
         &self,
         session_id: &CommandSessionId,
     ) -> PersistedSessionState {
-        let (owner, pending_owner_acquisition, next_sequence, in_flight) = match self {
+        let (owner, pending_owner_acquisition, next_sequence) = match self {
             Self::Unowned { pending } => (
                 None,
                 pending.as_ref().map(PersistedPendingOwnerAcquisition::from),
                 1,
-                None,
             ),
             Self::Owned {
                 owner,
                 next_sequence,
                 active,
-            } => {
-                let (pending, in_flight) = match active {
-                    OwnedActivity::Idle => (None, None),
+            } => (
+                Some(PersistedOwner::from(owner)),
+                match active {
+                    OwnedActivity::Idle => None,
                     OwnedActivity::PendingTakeover(pending) => {
-                        (Some(PersistedPendingOwnerAcquisition::from(pending)), None)
+                        Some(PersistedPendingOwnerAcquisition::from(pending))
                     }
-                    OwnedActivity::InFlight(entry) => (
-                        None,
-                        Some(PersistedInFlight {
-                            owner_epoch: owner.owner_epoch.get(),
-                            owner_instance_id: owner.owner_instance_id.as_str().to_owned(),
-                            sequence: next_sequence.get(),
-                            request_frame: entry.request_frame.clone(),
-                        }),
-                    ),
-                };
-                (
-                    Some(PersistedOwner::from(owner)),
-                    pending,
-                    next_sequence.get(),
-                    in_flight,
-                )
-            }
+                },
+                next_sequence.get(),
+            ),
         };
         PersistedSessionState {
             version: SESSION_STORE_VERSION,
@@ -114,7 +90,7 @@ impl SessionLifecycle {
             owner,
             pending_owner_acquisition,
             next_sequence,
-            in_flight,
+            in_flight: None,
         }
     }
 }
@@ -153,15 +129,8 @@ fn decode_lifecycle(
         .pending_owner_acquisition
         .map(|pending| decode_pending(expected_session_id, pending))
         .transpose()?;
-    let in_flight = state
-        .in_flight
-        .map(|in_flight| decode_in_flight(expected_session_id, in_flight))
-        .transpose()?;
-    match (owner, pending, in_flight) {
-        (_, Some(_), Some(_)) => Err(invalid_state(
-            "owner acquisition and command cannot both be in flight",
-        )),
-        (None, pending, None) => {
+    match (owner, pending) {
+        (None, pending) => {
             if next_sequence.get() != 1 {
                 return Err(invalid_state(
                     "unowned session must keep next_sequence at 1",
@@ -169,34 +138,11 @@ fn decode_lifecycle(
             }
             Ok(SessionLifecycle::Unowned { pending })
         }
-        (None, None, Some(_)) => Err(invalid_state(
-            "in-flight command requires a confirmed owner",
-        )),
-        (Some(owner), None, None) => Ok(SessionLifecycle::Owned {
+        (Some(owner), pending) => Ok(SessionLifecycle::Owned {
             owner,
             next_sequence,
-            active: OwnedActivity::Idle,
+            active: pending.map_or(OwnedActivity::Idle, OwnedActivity::PendingTakeover),
         }),
-        (Some(owner), Some(pending), None) => Ok(SessionLifecycle::Owned {
-            owner,
-            next_sequence,
-            active: OwnedActivity::PendingTakeover(pending),
-        }),
-        (Some(owner), None, Some(entry)) => {
-            if entry.command.identity().owner_epoch() != owner.owner_epoch
-                || entry.command.identity().owner_instance_id() != Some(&owner.owner_instance_id)
-                || entry.command.identity().sequence() != next_sequence
-            {
-                return Err(invalid_state(
-                    "in-flight command identity does not match durable owner/next sequence",
-                ));
-            }
-            Ok(SessionLifecycle::Owned {
-                owner,
-                next_sequence,
-                active: OwnedActivity::InFlight(Box::new(entry)),
-            })
-        }
     }
 }
 
@@ -218,32 +164,6 @@ fn decode_pending(
             .map_err(invalid_state)?,
         owner_instance_id: SessionOwnerInstanceId::new(pending.owner_instance_id)
             .map_err(invalid_state)?,
-    })
-}
-
-fn decode_in_flight(
-    session_id: &CommandSessionId,
-    in_flight: PersistedInFlight,
-) -> Result<InFlightEntry, ClientSessionStoreError> {
-    let owner_epoch = SessionOwnerEpoch::new(in_flight.owner_epoch).map_err(invalid_state)?;
-    let owner_instance_id =
-        SessionOwnerInstanceId::new(in_flight.owner_instance_id).map_err(invalid_state)?;
-    let sequence = CommandSequence::new(in_flight.sequence).map_err(invalid_state)?;
-    let request = decode_request(in_flight.request_frame.as_bytes())?;
-    if request.operation() == Operation::Health {
-        return Err(invalid_state("in-flight durable command cannot be health"));
-    }
-    Ok(InFlightEntry {
-        command: ReservedCommand {
-            identity: CommandIdentity::new_with_owner(
-                session_id.clone(),
-                owner_epoch,
-                owner_instance_id,
-                sequence,
-            ),
-            request,
-        },
-        request_frame: in_flight.request_frame,
     })
 }
 

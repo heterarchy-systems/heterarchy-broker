@@ -29,5 +29,5 @@ pub use router::{
 };
 pub use session_store::{
     ClientSessionStoreError, DurableClientSessionStore, DurableSessionOwner,
-    PendingOwnerAcquisition, ReservedCommand,
+    PendingOwnerAcquisition,
 };

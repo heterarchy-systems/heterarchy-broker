@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -15,10 +13,7 @@ use agent_broker_application::{
     CommandIdentity, CommandSequence, CommandSessionId, ConsensusAdapter, SessionOwnerEpoch,
     SessionOwnerInstanceId,
 };
-use agent_broker_client::{
-    BrokerClient, BrokerClientConfig, ClientError, ClientSessionStoreError,
-    DurableClientSessionStore,
-};
+use agent_broker_client::{BrokerClient, BrokerClientConfig, ClientError};
 use agent_broker_consensus::{
     ClusterRaftConfig, ClusterRaftConsensusAdapter, ClusterRaftTlsConfig,
 };
@@ -44,11 +39,6 @@ const CLUSTER_WAIT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FRAME_BYTES: usize = 128 * 1024;
-const DURABLE_CLIENT_CHILD_ENV: &str = "AGENT_BROKER_DURABLE_CLIENT_CHILD";
-const DURABLE_CLIENT_BACKEND_ENV: &str = "AGENT_BROKER_DURABLE_CLIENT_BACKEND";
-const DURABLE_CLIENT_PROXY_ENV: &str = "AGENT_BROKER_DURABLE_CLIENT_PROXY";
-const DURABLE_CLIENT_STATE_ENV: &str = "AGENT_BROKER_DURABLE_CLIENT_STATE";
-type ProxyThread = JoinHandle<std::io::Result<()>>;
 
 struct BlockingConsensus<C> {
     inner: C,
@@ -510,104 +500,6 @@ fn cluster_tcp_v3_lost_acquisition_response_recovers_same_owner_epoch() -> Resul
 }
 
 #[test]
-fn durable_client_session_recovers_committed_inflight_after_hard_process_kill()
--> Result<(), Box<dyn Error>> {
-    let mut cluster = RunningTcpCluster::start()?;
-    let mut observer = cluster.client()?;
-    let revision_before = observer.health()?.revision;
-    let directory = tempdir()?;
-    let state_path = directory.path().join("durable-client-session.json");
-    let proxy_marker = directory.path().join("backend-response-ready.txt");
-    let (proxy_address, proxy_thread) =
-        spawn_response_hold_proxy(cluster.client_address, proxy_marker.clone())?;
-
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("--exact")
-        .arg("durable_client_session_process_child")
-        .arg("--nocapture")
-        .env(DURABLE_CLIENT_CHILD_ENV, "1")
-        .env(
-            DURABLE_CLIENT_BACKEND_ENV,
-            cluster.client_address.to_string(),
-        )
-        .env(DURABLE_CLIENT_PROXY_ENV, proxy_address.to_string())
-        .env(DURABLE_CLIENT_STATE_ENV, &state_path)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-
-    if let Err(error) = wait_for_child_marker(&mut child, &proxy_marker, CLUSTER_WAIT) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
-    child.kill()?;
-    let _status = child.wait()?;
-    match proxy_thread.join() {
-        Ok(result) => result?,
-        Err(_) => return Err("durable-client response-hold proxy panicked".into()),
-    }
-
-    let committed_revision = revision_before.get() + 1;
-    wait_for_revision(&mut cluster.node_two, committed_revision)?;
-    wait_for_revision(&mut cluster.node_three, committed_revision)?;
-    assert_eq!(observer.health()?.revision.get(), committed_revision);
-
-    let session_id = CommandSessionId::new("durable-process-session")?;
-    let owner_a = SessionOwnerInstanceId::new("durable-process-owner-a")?;
-    let owner_b = SessionOwnerInstanceId::new("durable-process-owner-b")?;
-    let mut store = DurableClientSessionStore::open_or_create(&state_path, session_id)?;
-    let owner = store
-        .owner()?
-        .ok_or("durable owner missing after child crash")?;
-    assert_eq!(owner.owner_epoch(), SessionOwnerEpoch::INITIAL);
-    assert_eq!(owner.owner_instance_id(), &owner_a);
-    let reserved = store
-        .in_flight()?
-        .ok_or("durable in-flight command missing after child crash")?;
-    assert!(matches!(
-        store.begin_owner_acquisition(owner_b.clone()),
-        Err(ClientSessionStoreError::OperationBlocked(_))
-    ));
-
-    let mut recovery_client = cluster.client()?;
-    let recovered = recovery_client.execute_owned(reserved.identity(), reserved.request())?;
-    assert_eq!(recovery_client.health()?.revision.get(), committed_revision);
-    let exact_retry = recovery_client.execute_owned(reserved.identity(), reserved.request())?;
-    assert_eq!(exact_retry, recovered);
-    assert_eq!(recovery_client.health()?.revision.get(), committed_revision);
-    store.acknowledge_in_flight_outcome(reserved.identity())?;
-    assert!(store.in_flight()?.is_none());
-
-    let takeover = store.begin_owner_acquisition(owner_b.clone())?;
-    assert_eq!(takeover.expected_owner_epoch(), SessionOwnerEpoch::INITIAL);
-    let epoch_two = recovery_client.acquire_command_session_owner(
-        takeover.session_id().clone(),
-        takeover.expected_owner_epoch(),
-        takeover.owner_instance_id().clone(),
-    )?;
-    assert_eq!(epoch_two.get(), 2);
-    let confirmed_owner = store.confirm_owner_acquisition(epoch_two)?;
-    assert_eq!(confirmed_owner.owner_instance_id(), &owner_b);
-
-    let second = store.reserve_command(BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-        request_id: RequestId::new("durable-process-after-takeover")?,
-        namespace_id: NamespaceId::new("durable-process-after-takeover")?,
-    }))?;
-    assert_eq!(second.identity().sequence().get(), 1);
-    let _second_result = recovery_client.execute_owned(second.identity(), second.request())?;
-    store.acknowledge_in_flight_outcome(second.identity())?;
-    let final_revision = committed_revision + 1;
-    assert_eq!(recovery_client.health()?.revision.get(), final_revision);
-    wait_for_revision(&mut cluster.node_two, final_revision)?;
-    wait_for_revision(&mut cluster.node_three, final_revision)?;
-    recovery_client.close();
-    observer.close();
-    drop(store);
-    cluster.shutdown()
-}
-
-#[test]
 fn protocol_v3_distinguishes_committed_business_error_from_rejected_identity_error()
 -> Result<(), Box<dyn Error>> {
     let mut cluster = RunningTcpCluster::start()?;
@@ -701,50 +593,6 @@ fn protocol_v3_distinguishes_committed_business_error_from_rejected_identity_err
     cluster.shutdown()
 }
 
-#[test]
-fn durable_client_session_process_child() -> Result<(), Box<dyn Error>> {
-    if std::env::var_os(DURABLE_CLIENT_CHILD_ENV).is_none() {
-        return Ok(());
-    }
-    let backend_address = std::env::var(DURABLE_CLIENT_BACKEND_ENV)?.parse::<SocketAddr>()?;
-    let proxy_address = std::env::var(DURABLE_CLIENT_PROXY_ENV)?.parse::<SocketAddr>()?;
-    let state_path = std::env::var_os(DURABLE_CLIENT_STATE_ENV)
-        .ok_or("durable client child state path is missing")?;
-    let session_id = CommandSessionId::new("durable-process-session")?;
-    let owner_instance = SessionOwnerInstanceId::new("durable-process-owner-a")?;
-    let mut store = DurableClientSessionStore::open_or_create(&state_path, session_id)?;
-    let pending = store.begin_owner_acquisition(owner_instance)?;
-    let mut backend = BrokerClient::new(BrokerClientConfig {
-        address: backend_address,
-        timeout: CLIENT_TIMEOUT,
-        max_response_frame_bytes: MAX_FRAME_BYTES,
-    })?;
-    let owner_epoch = backend.acquire_command_session_owner(
-        pending.session_id().clone(),
-        pending.expected_owner_epoch(),
-        pending.owner_instance_id().clone(),
-    )?;
-    assert_eq!(owner_epoch, SessionOwnerEpoch::INITIAL);
-    store.confirm_owner_acquisition(owner_epoch)?;
-    let reserved =
-        store.reserve_command(BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-            request_id: RequestId::new("durable-process-before-crash")?,
-            namespace_id: NamespaceId::new("durable-process-before-crash")?,
-        }))?;
-    backend.close();
-
-    let mut response_lost_client = BrokerClient::new(BrokerClientConfig {
-        address: proxy_address,
-        timeout: CLUSTER_WAIT,
-        max_response_frame_bytes: MAX_FRAME_BYTES,
-    })?;
-    let result = response_lost_client.execute_owned(reserved.identity(), reserved.request());
-    Err(
-        format!("durable client child should have been killed while awaiting response: {result:?}")
-            .into(),
-    )
-}
-
 fn verify_lost_response_recovery(
     client_address: SocketAddr,
     observer: &mut BrokerClient,
@@ -815,11 +663,9 @@ fn seed_command_session(
 fn relay_one_ndjson_round_trip(
     listener: &TcpListener,
     backend_address: SocketAddr,
-    client_read_timeout: Duration,
-    label: &str,
-) -> std::io::Result<(BufReader<TcpStream>, Vec<u8>)> {
+) -> std::io::Result<BufReader<TcpStream>> {
     let (client, _peer) = listener.accept()?;
-    client.set_read_timeout(Some(client_read_timeout))?;
+    client.set_read_timeout(Some(CLIENT_TIMEOUT))?;
     client.set_write_timeout(Some(CLIENT_TIMEOUT))?;
     let mut client_reader = BufReader::new(client);
     let mut request = Vec::new();
@@ -827,7 +673,7 @@ fn relay_one_ndjson_round_trip(
     if request.last() != Some(&b'\n') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
-            format!("{label}: incomplete client request frame"),
+            "incomplete client request frame",
         ));
     }
 
@@ -842,62 +688,10 @@ fn relay_one_ndjson_round_trip(
     if response.last() != Some(&b'\n') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
-            format!("{label}: incomplete backend response frame"),
+            "incomplete backend response frame",
         ));
     }
-    Ok((client_reader, response))
-}
-
-fn spawn_response_hold_proxy(
-    backend_address: SocketAddr,
-    marker_path: PathBuf,
-) -> Result<(SocketAddr, ProxyThread), Box<dyn Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let proxy_address = listener.local_addr()?;
-    let proxy = thread::Builder::new()
-        .name("agent-broker-hold-client-response-proxy".to_owned())
-        .spawn(move || -> std::io::Result<()> {
-            let (mut client_reader, _response) =
-                relay_one_ndjson_round_trip(&listener, backend_address, CLUSTER_WAIT, "hold")?;
-            let mut marker = std::fs::File::create(marker_path)?;
-            marker.write_all(b"backend-response-complete\n")?;
-            marker.flush()?;
-            marker.sync_all()?;
-
-            let mut probe = [0_u8; 1];
-            match client_reader.read(&mut probe) {
-                Ok(0) => Ok(()),
-                Ok(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "durable-client child wrote unexpected bytes while awaiting response",
-                )),
-                Err(error) => Err(error),
-            }
-        })?;
-    Ok((proxy_address, proxy))
-}
-
-fn wait_for_child_marker(
-    child: &mut Child,
-    marker_path: &Path,
-    timeout: Duration,
-) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if marker_path.try_exists()? {
-            return Ok(());
-        }
-        if let Some(status) = child.try_wait()? {
-            return Err(format!(
-                "durable-client child exited before backend response barrier: {status}"
-            )
-            .into());
-        }
-        if Instant::now() >= deadline {
-            return Err("durable-client child did not reach backend response barrier".into());
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
+    Ok(client_reader)
 }
 
 fn drop_response_after_backend_completion(
@@ -909,12 +703,7 @@ fn drop_response_after_backend_completion(
     let proxy = thread::Builder::new()
         .name("agent-broker-drop-client-response-proxy".to_owned())
         .spawn(move || -> std::io::Result<()> {
-            let (mut client_reader, _response) = relay_one_ndjson_round_trip(
-                &listener,
-                backend_address,
-                CLIENT_TIMEOUT,
-                "drop-once",
-            )?;
+            let mut client_reader = relay_one_ndjson_round_trip(&listener, backend_address)?;
             client_reader.get_mut().shutdown(Shutdown::Both)
         })?;
 

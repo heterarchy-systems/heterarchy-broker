@@ -9,9 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use agent_broker_application::{
-    CommandIdentity, CommandSequence, CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId,
+    CommandSequence, CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
-use agent_broker_protocol::{BrokerRequest, Operation, ProtocolCodecError, encode_request};
 
 use persistence::{acquire_state_lock, load_state, persist_state};
 
@@ -24,11 +23,9 @@ pub enum ClientSessionStoreError {
         context: &'static str,
         source: io::Error,
     },
-    Protocol(ProtocolCodecError),
     InvalidState(String),
     StateAlreadyOwned,
     OperationBlocked(&'static str),
-    SequenceExhausted,
 }
 
 impl ClientSessionStoreError {
@@ -41,7 +38,6 @@ impl fmt::Display for ClientSessionStoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { context, source } => write!(formatter, "{context}: {source}"),
-            Self::Protocol(error) => error.fmt(formatter),
             Self::InvalidState(message) => {
                 write!(formatter, "invalid client session state: {message}")
             }
@@ -49,7 +45,6 @@ impl fmt::Display for ClientSessionStoreError {
                 formatter.write_str("client session state is already owned by another process")
             }
             Self::OperationBlocked(message) => formatter.write_str(message),
-            Self::SequenceExhausted => formatter.write_str("client command sequence is exhausted"),
         }
     }
 }
@@ -58,18 +53,8 @@ impl Error for ClientSessionStoreError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Protocol(error) => Some(error),
-            Self::InvalidState(_)
-            | Self::StateAlreadyOwned
-            | Self::OperationBlocked(_)
-            | Self::SequenceExhausted => None,
+            Self::InvalidState(_) | Self::StateAlreadyOwned | Self::OperationBlocked(_) => None,
         }
-    }
-}
-
-impl From<ProtocolCodecError> for ClientSessionStoreError {
-    fn from(error: ProtocolCodecError) -> Self {
-        Self::Protocol(error)
     }
 }
 
@@ -98,25 +83,6 @@ impl PendingOwnerAcquisition {
     }
 }
 
-/// Exact owner-aware mutation identity and request durably reserved before network submission.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ReservedCommand {
-    identity: CommandIdentity,
-    request: BrokerRequest,
-}
-
-impl ReservedCommand {
-    #[must_use]
-    pub const fn identity(&self) -> &CommandIdentity {
-        &self.identity
-    }
-
-    #[must_use]
-    pub const fn request(&self) -> &BrokerRequest {
-        &self.request
-    }
-}
-
 /// Current durable owner identity for one logical command session.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct DurableSessionOwner {
@@ -137,16 +103,9 @@ impl DurableSessionOwner {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-struct InFlightEntry {
-    command: ReservedCommand,
-    request_frame: String,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
 enum OwnedActivity {
     Idle,
     PendingTakeover(PendingOwnerAcquisition),
-    InFlight(Box<InFlightEntry>),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -163,8 +122,8 @@ enum SessionLifecycle {
 
 /// Exclusive, crash-recoverable local state for one protocol-v3 command session.
 ///
-/// The store never sends network requests or retries automatically; it persists write-ahead
-/// ordering so callers can safely retry exact persisted identities.
+/// The store never sends network requests or retries automatically; it persists each owner
+/// acquisition before it is sent so callers can safely retry the exact persisted request.
 #[derive(Debug)]
 pub struct DurableClientSessionStore {
     path: PathBuf,
@@ -208,7 +167,7 @@ impl DurableClientSessionStore {
         &self.session_id
     }
 
-    /// Return the next durable command sequence that will be reserved for the confirmed owner.
+    /// Return the durable next command sequence of the confirmed owner.
     ///
     /// # Errors
     ///
@@ -247,7 +206,7 @@ impl DurableClientSessionStore {
                 ..
             } => Some(pending.clone()),
             SessionLifecycle::Owned {
-                active: OwnedActivity::Idle | OwnedActivity::InFlight(_),
+                active: OwnedActivity::Idle,
                 ..
             } => None,
         })
@@ -257,7 +216,7 @@ impl DurableClientSessionStore {
     ///
     /// # Errors
     ///
-    /// Returns operation-blocked while a mutation/acquisition is unresolved or already owned by
+    /// Returns operation-blocked while an acquisition is unresolved or already owned by
     /// `owner_instance_id`, or durability errors.
     pub fn begin_owner_acquisition(
         &mut self,
@@ -271,7 +230,7 @@ impl DurableClientSessionStore {
     ///
     /// # Errors
     ///
-    /// Returns operation-blocked if another operation is unresolved, `owner_instance_id` is already
+    /// Returns operation-blocked if another acquisition is unresolved, `owner_instance_id` is already
     /// confirmed locally, or `observed_owner_epoch` is below the local confirmed epoch.
     pub fn begin_owner_acquisition_at_observed_epoch(
         &mut self,
@@ -294,14 +253,6 @@ impl DurableClientSessionStore {
             } => {
                 return Err(ClientSessionStoreError::OperationBlocked(
                     "session owner acquisition is already pending",
-                ));
-            }
-            SessionLifecycle::Owned {
-                active: OwnedActivity::InFlight(_),
-                ..
-            } => {
-                return Err(ClientSessionStoreError::OperationBlocked(
-                    "cannot acquire a new session owner while an in-flight command is unresolved",
                 ));
             }
             SessionLifecycle::Unowned { pending: None } => {
@@ -394,7 +345,7 @@ impl DurableClientSessionStore {
             }
             SessionLifecycle::Unowned { pending: None }
             | SessionLifecycle::Owned {
-                active: OwnedActivity::Idle | OwnedActivity::InFlight(_),
+                active: OwnedActivity::Idle,
                 ..
             } => {
                 return Err(invalid_state(
@@ -424,7 +375,7 @@ impl DurableClientSessionStore {
             } => (pending.clone(), true),
             SessionLifecycle::Unowned { pending: None }
             | SessionLifecycle::Owned {
-                active: OwnedActivity::Idle | OwnedActivity::InFlight(_),
+                active: OwnedActivity::Idle,
                 ..
             } => {
                 return Err(invalid_state(
@@ -449,156 +400,6 @@ impl DurableClientSessionStore {
         };
         self.commit_lifecycle(next)?;
         Ok(owner)
-    }
-
-    /// Durably reserve one exact owner-aware mutation before network submission.
-    ///
-    /// # Errors
-    ///
-    /// Returns operation-blocked until ownership is confirmed and prior ambiguity is resolved,
-    /// protocol errors while encoding the request, sequence exhaustion, or durability errors.
-    pub fn reserve_command(
-        &mut self,
-        request: BrokerRequest,
-    ) -> Result<ReservedCommand, ClientSessionStoreError> {
-        let (owner, sequence) = match &self.lifecycle {
-            SessionLifecycle::Unowned { pending: Some(_) }
-            | SessionLifecycle::Owned {
-                active: OwnedActivity::PendingTakeover(_),
-                ..
-            } => {
-                return Err(ClientSessionStoreError::OperationBlocked(
-                    "cannot reserve a command while owner acquisition is unresolved",
-                ));
-            }
-            SessionLifecycle::Owned {
-                active: OwnedActivity::InFlight(_),
-                ..
-            } => {
-                return Err(ClientSessionStoreError::OperationBlocked(
-                    "cannot reserve a second command while an in-flight command is unresolved",
-                ));
-            }
-            SessionLifecycle::Unowned { pending: None } => {
-                return Err(ClientSessionStoreError::OperationBlocked(
-                    "cannot reserve a command before Broker owner acquisition",
-                ));
-            }
-            SessionLifecycle::Owned {
-                owner,
-                next_sequence,
-                active: OwnedActivity::Idle,
-            } => (owner.clone(), *next_sequence),
-        };
-        if request.operation() == Operation::Health {
-            return Err(ClientSessionStoreError::OperationBlocked(
-                "durable command sessions are mutation-only",
-            ));
-        }
-        if sequence.get() == u64::MAX {
-            return Err(ClientSessionStoreError::SequenceExhausted);
-        }
-        let identity = CommandIdentity::new_with_owner(
-            self.session_id().clone(),
-            owner.owner_epoch,
-            owner.owner_instance_id.clone(),
-            sequence,
-        );
-        let request_frame = String::from_utf8(encode_request(&request)?).map_err(invalid_state)?;
-        let reserved = ReservedCommand { identity, request };
-        let next = SessionLifecycle::Owned {
-            owner,
-            next_sequence: sequence,
-            active: OwnedActivity::InFlight(Box::new(InFlightEntry {
-                command: reserved.clone(),
-                request_frame,
-            })),
-        };
-        self.commit_lifecycle(next)?;
-        Ok(reserved)
-    }
-
-    /// Recover the exact in-flight mutation identity/request that remains ambiguous after a crash.
-    ///
-    /// # Errors
-    ///
-    /// Infallible in-memory accessor; keeps `Result` for API stability.
-    pub fn in_flight(&self) -> Result<Option<ReservedCommand>, ClientSessionStoreError> {
-        Ok(match &self.lifecycle {
-            SessionLifecycle::Owned {
-                active: OwnedActivity::InFlight(entry),
-                ..
-            } => Some(entry.command.clone()),
-            SessionLifecycle::Unowned { .. }
-            | SessionLifecycle::Owned {
-                active: OwnedActivity::Idle | OwnedActivity::PendingTakeover(_),
-                ..
-            } => None,
-        })
-    }
-
-    /// Acknowledge a definitive Broker outcome for the persisted command and advance the sequence.
-    ///
-    /// # Errors
-    ///
-    /// Returns invalid-state when `identity` does not match the current in-flight command, or on
-    /// durability failure.
-    pub fn acknowledge_in_flight_outcome(
-        &mut self,
-        identity: &CommandIdentity,
-    ) -> Result<(), ClientSessionStoreError> {
-        let (owner, sequence) = self.resolve_in_flight(identity)?;
-        let next_sequence = sequence
-            .get()
-            .checked_add(1)
-            .ok_or(ClientSessionStoreError::SequenceExhausted)?;
-        self.commit_lifecycle(SessionLifecycle::Owned {
-            owner,
-            next_sequence: CommandSequence::new(next_sequence).map_err(invalid_state)?,
-            active: OwnedActivity::Idle,
-        })
-    }
-
-    /// Durably release an in-flight command explicitly classified as `REJECTED` without advancing
-    /// the sequence (must never be called for `UNKNOWN` outcomes).
-    ///
-    /// # Errors
-    ///
-    /// Returns invalid-state when `identity` does not match the current in-flight command, or on
-    /// durability failure.
-    pub fn release_rejected_in_flight(
-        &mut self,
-        identity: &CommandIdentity,
-    ) -> Result<(), ClientSessionStoreError> {
-        let (owner, next_sequence) = self.resolve_in_flight(identity)?;
-        self.commit_lifecycle(SessionLifecycle::Owned {
-            owner,
-            next_sequence,
-            active: OwnedActivity::Idle,
-        })
-    }
-
-    /// Return the owner and sequence of the in-flight command that `identity` must match.
-    fn resolve_in_flight(
-        &self,
-        identity: &CommandIdentity,
-    ) -> Result<(DurableSessionOwner, CommandSequence), ClientSessionStoreError> {
-        let SessionLifecycle::Owned {
-            owner,
-            next_sequence,
-            active: OwnedActivity::InFlight(entry),
-        } = &self.lifecycle
-        else {
-            return Err(invalid_state(
-                "cannot resolve an outcome without an in-flight command",
-            ));
-        };
-        if entry.command.identity() != identity {
-            return Err(invalid_state(
-                "outcome identity does not match durable in-flight command",
-            ));
-        }
-        Ok((owner.clone(), *next_sequence))
     }
 
     fn commit_lifecycle(&mut self, next: SessionLifecycle) -> Result<(), ClientSessionStoreError> {
