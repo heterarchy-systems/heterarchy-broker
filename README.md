@@ -79,6 +79,9 @@ Standalone also exposes the separate read-only `operations-v1` endpoint on `127.
 default. It provides bounded authoritative Group directory reads such as `describe_group` and
 `list_groups`; it is not a mutation endpoint.
 
+Namespace, task and group mutations need a cluster; a standalone Broker serves health,
+session-owner, authority and operations reads.
+
 Check that it is healthy:
 
 ```bash

@@ -3,8 +3,8 @@ use agent_broker_domain::results::BrokerMutationResult;
 use agent_broker_domain::{ConsumerGroupDirectory, Revision, Term};
 
 use crate::{
-    BrokerError, BrokerErrorCode, CommandIdentity, CommandSessionId, CommandSessionOwnerStatus,
-    SessionOwnerEpoch, SessionOwnerInstanceId,
+    BrokerError, BrokerErrorCode, BrokerErrorDisposition, CommandIdentity, CommandSessionId,
+    CommandSessionOwnerStatus, SessionOwnerEpoch, SessionOwnerInstanceId,
 };
 
 /// Provider-neutral proposal boundary between Broker application use cases and consensus/storage.
@@ -75,7 +75,8 @@ pub trait ConsensusAdapter {
         Err(BrokerError::new(
             BrokerErrorCode::InvalidRequest,
             "identified consensus proposals are not supported by this adapter",
-        ))
+        )
+        .with_disposition(BrokerErrorDisposition::Rejected))
     }
 
     /// Acquire or bootstrap broker-authoritative ownership for a command session via CAS on

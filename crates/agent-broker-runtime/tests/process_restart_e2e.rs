@@ -5,11 +5,16 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use agent_broker_application::{CommandSessionId, SessionOwnerEpoch, SessionOwnerInstanceId};
-use agent_broker_client::{BrokerClient, BrokerClientConfig};
-use agent_broker_domain::{
-    AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision, Revision, Term,
+use agent_broker_application::{
+    BrokerErrorCode, BrokerErrorDisposition, CommandIdentity, CommandSequence, CommandSessionId,
+    SessionOwnerEpoch, SessionOwnerInstanceId,
 };
+use agent_broker_client::{BrokerClient, BrokerClientConfig, ClientError};
+use agent_broker_domain::{
+    AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision, NamespaceId, Revision,
+    Term,
+};
+use agent_broker_protocol::{BrokerRequest, EnsureNamespaceRequest, RequestId};
 use serde_json::Value;
 use tempfile::tempdir;
 
@@ -101,6 +106,24 @@ fn acked_mutations_survive_hard_process_kill_and_restart() -> Result<(), Box<dyn
     )?;
     let committed_revision = first.client.health()?.revision;
     assert!(committed_revision > initial.revision);
+    let refused = first.client.execute_owned(
+        &CommandIdentity::new_with_owner(
+            session_id.clone(),
+            SessionOwnerEpoch::INITIAL,
+            SessionOwnerInstanceId::new("process-a")?,
+            CommandSequence::new(1)?,
+        ),
+        &BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
+            request_id: RequestId::new("standalone-refusal")?,
+            namespace_id: NamespaceId::new("project-a")?,
+        }),
+    );
+    assert!(matches!(
+        refused,
+        Err(ClientError::Broker(error))
+            if error.code() == BrokerErrorCode::InvalidRequest
+                && error.disposition() == BrokerErrorDisposition::Rejected
+    ));
     first.crash()?;
 
     let mut second = start_broker(&state_path)?;

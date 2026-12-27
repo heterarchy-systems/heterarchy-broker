@@ -10,9 +10,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from agent_broker import (
+    BrokerOperationsClient,
     ClusterBrokerClient,
     CommandIdentity,
     NoWriteReadyLeader,
+    OperationsClientConfig,
     StaticClusterConfig,
     StaticClusterNode,
 )
@@ -259,6 +261,16 @@ class RustClusterIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual(joined.group_id, group_id)
                 self.assertEqual(joined.member_count, 1)
+
+                description = BrokerOperationsClient(
+                    OperationsClientConfig(
+                        port=operations_ports[failover_leader.node_id - 1]
+                    )
+                ).describe_group(group_id)
+                self.assertEqual(description.group.group_id, group_id)
+                self.assertEqual(description.group.namespace_id, namespace_id)
+                self.assertEqual(description.group.generation, joined.generation)
+                self.assertEqual(description.group.consumer_count, 1)
 
                 heartbeat = client.heartbeat(
                     CommandIdentity(
