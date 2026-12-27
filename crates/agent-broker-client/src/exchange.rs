@@ -1,10 +1,8 @@
 //! Request frames paired with their correlated response decoders, shared by both clients and the
 //! router so sync and async paths cannot drift.
 
-#[cfg(any(feature = "async", feature = "test-support"))]
-use agent_broker_application::BrokerErrorDisposition;
 #[cfg(feature = "async")]
-use agent_broker_application::CommandSessionOwnerStatus;
+use agent_broker_application::{BrokerErrorDisposition, CommandSessionOwnerStatus};
 use agent_broker_application::{CommandIdentity, SessionOwnerEpoch};
 use agent_broker_domain::AuthorityRevision;
 use agent_broker_protocol::{
@@ -33,7 +31,7 @@ pub(crate) struct Exchange<T> {
     pub(crate) decode: ResponseDecoder<T>,
 }
 
-pub(crate) fn exchange<T>(
+fn exchange<T>(
     frame: Result<Vec<u8>, ProtocolCodecError>,
     decode: impl Fn(&[u8]) -> Result<T, ResponseDecodeError> + Send + Sync + 'static,
 ) -> Result<Exchange<T>, ClientError> {
@@ -128,7 +126,7 @@ pub(crate) fn authority_release(
 }
 
 /// What is known about the submitted command: `None` for local failures that are never retried.
-#[cfg(any(feature = "async", feature = "test-support"))]
+#[cfg(feature = "async")]
 pub(crate) fn outcome(error: &ClientError) -> Option<BrokerErrorDisposition> {
     match error {
         ClientError::Transport(_) => Some(BrokerErrorDisposition::Unknown),

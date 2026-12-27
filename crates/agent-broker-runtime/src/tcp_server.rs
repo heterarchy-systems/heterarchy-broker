@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use agent_broker_application::{BrokerError, BrokerErrorCode, BrokerErrorDisposition};
 use agent_broker_consensus::{is_accept_resource_exhaustion, is_retryable_accept_error};
 use agent_broker_protocol::{
-    BrokerResponse, BrokerWireRequest, PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
-    RequestId, decode_wire_request_with_limit, encode_response_v2_with_limit,
-    encode_response_v3_with_limit, encode_response_with_limit, request_version_hint,
+    BrokerResponse, BrokerWireRequest, PROTOCOL_VERSION, PROTOCOL_VERSION_V3, RequestId,
+    decode_wire_request_with_limit, encode_response_v3_with_limit, encode_response_with_limit,
+    request_version_hint,
 };
 
 use crate::clock::system_clock_ms;
@@ -408,7 +408,6 @@ fn encode_for_version(
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, RuntimeError> {
     match version {
-        PROTOCOL_VERSION_V2 => encode_response_v2_with_limit(response, max_frame_bytes),
         PROTOCOL_VERSION_V3 => encode_response_v3_with_limit(response, max_frame_bytes),
         _ => encode_response_with_limit(response, max_frame_bytes),
     }

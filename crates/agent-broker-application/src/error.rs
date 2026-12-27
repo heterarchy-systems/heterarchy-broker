@@ -22,7 +22,7 @@ pub enum BrokerErrorCode {
 /// Whether a client-visible mutation error is a committed command outcome, a definitive
 /// pre-application rejection, or still ambiguous.
 ///
-/// Protocol-v1/v2 intentionally ignore this metadata. Newer owner-aware protocol generations may
+/// Protocol-v1 intentionally ignores this metadata. Newer owner-aware protocol generations may
 /// use it to decide whether a durable local command sequence can advance safely.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default)]
 pub enum BrokerErrorDisposition {

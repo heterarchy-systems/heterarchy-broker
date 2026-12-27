@@ -21,9 +21,9 @@ use agent_broker_domain::commands::BrokerCommand;
 use agent_broker_domain::results::BrokerMutationResult;
 use agent_broker_domain::{BrokerCapacityPolicy, NamespaceId, TaskId, TaskObjective, Term};
 use agent_broker_protocol::{
-    BrokerRequest, BrokerRequestDispatcher, EnsureNamespaceRequest, IdentifiedBrokerRequest,
-    OwnerAcquisitionRequestV3, PublishTaskRequest, RequestId, encode_identified_request,
-    encode_owner_acquisition_request_with_limit,
+    BrokerRequest, BrokerRequestDispatcher, EnsureNamespaceRequest, OwnerAcquisitionRequestV3,
+    OwnerIdentifiedBrokerRequestV3, PublishTaskRequest, RequestId,
+    encode_owner_acquisition_request_with_limit, encode_owner_mutation_request_with_limit,
 };
 use agent_broker_runtime::{
     BrokerBindPolicy, BrokerServerConfig, OperationsObserver, OperationsServer,
@@ -434,23 +434,8 @@ fn cluster_application_queue_saturation_rejects_and_recovers_quorum_progress()
 }
 
 #[test]
-fn cluster_tcp_v2_lost_response_recovers_committed_outcome_without_duplicate_apply()
+fn cluster_tcp_v3_lost_responses_recover_owner_epoch_and_outcome_without_duplicate_apply()
 -> Result<(), Box<dyn Error>> {
-    let mut cluster = RunningTcpCluster::start()?;
-    let mut observer = cluster.client()?;
-    verify_lost_response_recovery(
-        cluster.client_address,
-        &mut observer,
-        &mut cluster.node_two,
-        &mut cluster.node_three,
-    )?;
-    observer.close();
-    cluster.shutdown()
-}
-
-#[test]
-fn cluster_tcp_v3_lost_acquisition_response_recovers_same_owner_epoch() -> Result<(), Box<dyn Error>>
-{
     let mut cluster = RunningTcpCluster::start()?;
     let mut client = cluster.client()?;
     let session_id = CommandSessionId::new("tcp-v3-lost-acquisition")?;
@@ -479,7 +464,18 @@ fn cluster_tcp_v3_lost_acquisition_response_recovers_same_owner_epoch() -> Resul
         request_id: RequestId::new("tcp-v3-lost-acquisition-proof")?,
         namespace_id: NamespaceId::new("tcp-v3-lost-acquisition-proof")?,
     });
-    let first = client.execute_owned(&owned_identity, &owned_request)?;
+    let mutation =
+        OwnerIdentifiedBrokerRequestV3::new(owned_identity.clone(), owned_request.clone())?;
+    let frame = encode_owner_mutation_request_with_limit(&mutation, MAX_FRAME_BYTES)?;
+    // This client closes as soon as it has sent the frame, without waiting for the reply.
+    let mut abandoned = TcpStream::connect(cluster.client_address)?;
+    abandoned.set_write_timeout(Some(CLIENT_TIMEOUT))?;
+    abandoned.write_all(&frame)?;
+    abandoned.shutdown(Shutdown::Both)?;
+    drop(abandoned);
+    wait_for_revision(&mut cluster.node_two, seed_revision + 1)?;
+    wait_for_revision(&mut cluster.node_three, seed_revision + 1)?;
+    let recovered = client.execute_owned(&owned_identity, &owned_request)?;
     let after_owned = client.health()?;
     assert_eq!(after_owned.revision.get(), seed_revision + 1);
 
@@ -491,7 +487,7 @@ fn cluster_tcp_v3_lost_acquisition_response_recovers_same_owner_epoch() -> Resul
     assert_eq!(recovered_epoch.get(), 2);
     assert_eq!(client.health()?.revision, after_owned.revision);
     let exact_retry = client.execute_owned(&owned_identity, &owned_request)?;
-    assert_eq!(exact_retry, first);
+    assert_eq!(exact_retry, recovered);
     assert_eq!(client.health()?.revision, after_owned.revision);
     wait_for_revision(&mut cluster.node_two, after_owned.revision.get())?;
     wait_for_revision(&mut cluster.node_three, after_owned.revision.get())?;
@@ -593,68 +589,29 @@ fn protocol_v3_distinguishes_committed_business_error_from_rejected_identity_err
     cluster.shutdown()
 }
 
-fn verify_lost_response_recovery(
-    client_address: SocketAddr,
-    observer: &mut BrokerClient,
-    node_two: &mut ClusterRaftConsensusAdapter,
-    node_three: &mut ClusterRaftConsensusAdapter,
-) -> Result<(), Box<dyn Error>> {
-    let before = observer.health()?;
-    let identity = CommandIdentity::new(
-        CommandSessionId::new("tcp-lost-response-client")?,
-        CommandSequence::new(1)?,
-    );
-    let request = BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
-        request_id: RequestId::new("identified-tcp-lost-response")?,
-        namespace_id: NamespaceId::new("identified-tcp-lost-response")?,
-    });
-    let wire = IdentifiedBrokerRequest::new(identity.clone(), request.clone())?;
-    let frame = encode_identified_request(&wire)?;
-    let mut abandoned = TcpStream::connect(client_address)?;
-    abandoned.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-    abandoned.write_all(&frame)?;
-    abandoned.flush()?;
-    abandoned.shutdown(Shutdown::Both)?;
-    drop(abandoned);
-
-    let committed_revision = before.revision.get() + 1;
-    wait_for_revision(node_two, committed_revision)?;
-    wait_for_revision(node_three, committed_revision)?;
-    let committed_health = observer.health()?;
-    assert_eq!(committed_health.revision.get(), committed_revision);
-
-    let mut recovery_client = BrokerClient::new(BrokerClientConfig {
-        address: client_address,
-        timeout: CLIENT_TIMEOUT,
-        max_response_frame_bytes: MAX_FRAME_BYTES,
-    })?;
-    let recovered = recovery_client.execute_identified(&identity, &request)?;
-    assert_eq!(
-        recovery_client.health()?.revision,
-        committed_health.revision
-    );
-    let exact_retry = recovery_client.execute_identified(&identity, &request)?;
-    assert_eq!(exact_retry, recovered);
-    assert_eq!(
-        recovery_client.health()?.revision,
-        committed_health.revision
-    );
-    recovery_client.close();
-    Ok(())
-}
-
 fn seed_command_session(
     client: &mut BrokerClient,
     session_id: &CommandSessionId,
     namespace_id: &str,
 ) -> Result<u64, Box<dyn Error>> {
     let before = client.health()?;
-    let identity = CommandIdentity::new(session_id.clone(), CommandSequence::new(1)?);
+    let owner = SessionOwnerInstanceId::new("tcp-v3-seed-owner")?;
+    let owner_epoch = client.acquire_command_session_owner(
+        session_id.clone(),
+        SessionOwnerEpoch::INITIAL,
+        owner.clone(),
+    )?;
+    let identity = CommandIdentity::new_with_owner(
+        session_id.clone(),
+        owner_epoch,
+        owner,
+        CommandSequence::new(1)?,
+    );
     let request = BrokerRequest::EnsureNamespace(EnsureNamespaceRequest {
         request_id: RequestId::new(format!("seed-{namespace_id}"))?,
         namespace_id: NamespaceId::new(namespace_id)?,
     });
-    let _seeded = client.execute_identified(&identity, &request)?;
+    let _seeded = client.execute_owned(&identity, &request)?;
     let after = client.health()?;
     assert_eq!(after.revision.get(), before.revision.get() + 1);
     Ok(after.revision.get())

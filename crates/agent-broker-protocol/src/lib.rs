@@ -6,8 +6,8 @@
 mod dispatch;
 mod request;
 mod response;
+mod wire_request;
 mod wire_v1;
-mod wire_v2;
 mod wire_v3;
 
 pub use dispatch::{BrokerRequestDispatcher, DispatchResult};
@@ -19,18 +19,13 @@ pub use request::{
     PROTOCOL_VERSION, PublishTaskRequest, RenewTaskLeaseRequest, RequestId, RequestIdError,
 };
 pub use response::{BrokerResponse, ErrorPayload, SuccessPayload};
+pub use wire_request::{BrokerWireRequest, decode_wire_request_with_limit, request_version_hint};
 pub use wire_v1::{
     DEFAULT_MAX_FRAME_BYTES, MAX_ERROR_MESSAGE_BYTES, ProtocolCodecError, ResponseDecodeError,
     decode_request, decode_request_with_limit, decode_response_for_operation,
     decode_response_for_operation_with_limit, encode_request, encode_request_with_limit,
     encode_response_with_limit,
 };
-pub use wire_v2::{
-    BrokerWireRequest, IdentifiedBrokerRequest, PROTOCOL_VERSION_V2,
-    decode_wire_request_with_limit, encode_response_v2_with_limit, request_version_hint,
-};
-#[cfg(any(test, feature = "test-support"))]
-pub use wire_v2::{decode_response_v2_for_operation_with_limit, encode_identified_request};
 pub use wire_v3::{
     ACQUIRE_COMMAND_SESSION_OWNER_OPERATION, AUTHORITY_RECORD_OPERATION,
     AUTHORITY_RELEASE_OPERATION, AuthorityRecordRequestV3, AuthorityReleaseRequestV3,

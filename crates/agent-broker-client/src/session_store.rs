@@ -167,18 +167,6 @@ impl DurableClientSessionStore {
         &self.session_id
     }
 
-    /// Return the durable next command sequence of the confirmed owner.
-    ///
-    /// # Errors
-    ///
-    /// Returns invalid-state only if the initial sequence constant cannot be constructed.
-    pub fn next_sequence(&self) -> Result<CommandSequence, ClientSessionStoreError> {
-        match &self.lifecycle {
-            SessionLifecycle::Unowned { .. } => CommandSequence::new(1).map_err(invalid_state),
-            SessionLifecycle::Owned { next_sequence, .. } => Ok(*next_sequence),
-        }
-    }
-
     /// Return the currently confirmed Broker owner, if acquisition has completed locally.
     ///
     /// # Errors

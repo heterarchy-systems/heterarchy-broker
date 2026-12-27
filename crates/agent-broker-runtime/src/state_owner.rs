@@ -198,10 +198,6 @@ fn respond<C: ConsensusAdapter>(
     let request_id = request.request_id().clone();
     let result = match request {
         BrokerWireRequest::V1(request) => dispatcher.dispatch(request, observed_at_ms),
-        BrokerWireRequest::V2(request) => {
-            let (identity, request) = request.into_parts();
-            dispatcher.dispatch_identified(identity, request, observed_at_ms)
-        }
         BrokerWireRequest::V3(BrokerRequestV3::AcquireOwner(request)) => dispatcher
             .dispatch_owner_acquisition(
                 request.session_id().clone(),

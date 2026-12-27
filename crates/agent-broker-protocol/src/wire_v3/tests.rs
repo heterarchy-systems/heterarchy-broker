@@ -177,6 +177,13 @@ fn owner_mutation_round_trips_strict_v3() -> Result<(), Box<dyn std::error::Erro
     let frame = encode_owner_mutation_request_with_limit(&request, 16 * 1024)?;
     let decoded = decode_request_v3_with_limit(&frame, 16 * 1024)?;
     assert_eq!(decoded, BrokerRequestV3::Mutation(request));
+    let mut health: Value = serde_json::from_slice(&frame)?;
+    health["operation"] = Value::from("health");
+    health["payload"] = serde_json::json!({});
+    assert!(matches!(
+        decode_request_v3_with_limit(&serde_json::to_vec(&health)?, 16 * 1024),
+        Err(ProtocolCodecError::InvalidRequest(message)) if message.contains("mutation-only")
+    ));
     Ok(())
 }
 
@@ -188,18 +195,19 @@ fn acquisition_rejects_mutation_only_fields() {
 }
 
 #[test]
-fn v3_error_disposition_round_trips_without_widening_v1_v2()
--> Result<(), Box<dyn std::error::Error>> {
+fn v3_error_code_and_disposition_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let request_id = RequestId::new("v3-disposition")?;
-    for disposition in [
-        BrokerErrorDisposition::Committed,
-        BrokerErrorDisposition::Rejected,
-        BrokerErrorDisposition::Unknown,
+    for (code, disposition) in [
+        (BrokerErrorCode::Conflict, BrokerErrorDisposition::Committed),
+        (BrokerErrorCode::Conflict, BrokerErrorDisposition::Rejected),
+        (
+            BrokerErrorCode::CommitOutcomeUnknown,
+            BrokerErrorDisposition::Unknown,
+        ),
     ] {
         let response = BrokerResponse::error(
             request_id.clone(),
-            BrokerError::new(BrokerErrorCode::Conflict, "disposition-test")
-                .with_disposition(disposition),
+            BrokerError::new(code, "disposition-test").with_disposition(disposition),
         );
         let frame = encode_response_v3_with_limit(&response, 16 * 1024)?;
         let value: Value = serde_json::from_slice(&frame)?;
@@ -217,7 +225,7 @@ fn v3_error_disposition_round_trips_without_widening_v1_v2()
             Err(crate::ResponseDecodeError::Broker(error)) => error,
             other => return Err(format!("expected v3 Broker error, got {other:?}").into()),
         };
-        assert_eq!(error.code(), BrokerErrorCode::Conflict);
+        assert_eq!(error.code(), code);
         assert_eq!(error.disposition(), disposition);
     }
     Ok(())
@@ -262,14 +270,19 @@ fn v3_error_encoding_preserves_v1_message_bound() -> Result<(), Box<dyn std::err
 }
 
 #[test]
-fn frozen_v1_v2_do_not_accept_v3_owner_surface() {
+fn frozen_v1_does_not_accept_v3_owner_surface_and_v2_is_unsupported() {
     let v1_acquisition = br#"{"version":1,"request_id":"v1-reject-v3","operation":"acquire_command_session_owner","payload":{}}
 "#;
     assert!(crate::decode_wire_request_with_limit(v1_acquisition, 16 * 1024).is_err());
 
-    let v2_owner_field = br#"{"version":2,"request_id":"v2-reject-v3","operation":"namespace.ensure","command_session_id":"session-a","command_sequence":1,"owner_instance_id":"process-a","payload":{"namespace_id":"v2-must-reject-owner-field"}}
+    let v2_mutation = br#"{"version":2,"request_id":"v2-removed","operation":"namespace.ensure","command_session_id":"session-a","command_sequence":1,"payload":{"namespace_id":"v2-removed"}}
 "#;
-    assert!(crate::decode_wire_request_with_limit(v2_owner_field, 16 * 1024).is_err());
+    assert_eq!(
+        crate::decode_wire_request_with_limit(v2_mutation, 16 * 1024),
+        Err(ProtocolCodecError::InvalidRequest(
+            "Unsupported protocol version 2.".to_owned()
+        ))
+    );
 }
 
 #[test]

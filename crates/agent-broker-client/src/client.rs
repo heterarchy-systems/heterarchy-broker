@@ -1,6 +1,3 @@
-#[cfg(feature = "test-support")]
-mod test_support;
-
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
