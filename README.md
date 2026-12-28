@@ -11,6 +11,9 @@
 
 # heterarchy-broker
 
+> **Deprecated (2026-12-28).** HETERARCHY no longer uses this Broker. It runs one backend on one server, and that
+> backend is fenced by its data-folder lock and a PostgreSQL session lock. This repository gets no further changes.
+
 `heterarchy-broker` is the coordination broker for the HETERARCHY platform.
 
 It provides a durable, provider-independent place for agents and runtimes to publish work, join consumer groups, claim tasks, renew leases, complete work, and recover safely after failures.
